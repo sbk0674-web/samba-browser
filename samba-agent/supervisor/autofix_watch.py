@@ -94,15 +94,27 @@ def release_lock() -> None:
 
 
 def code_recently_edited(minutes: int = 10) -> bool:
-    """다른 세션이 코드를 만지는 중인가 — 최근 N분 안에 바뀐 소스·스크립트가 있으면 이번 회차는 쉰다(동시 수정 충돌 방지)."""
+    """다른 세션이 코드를 만지는 중인가 — 커밋 안 된 수정이 있고 최근 N분 안에 바뀐 소스·스크립트가 있을 때만 쉰다.
+
+    이미 커밋된 수정은 진행 중인 작업이 아니다(2026-11-29: 커밋한 뒤에도 10분 가드가 수리를 계속 거부했다).
+    """
     cutoff = now_utc().timestamp() - minutes * 60
-    for base, pattern in ((ROOT / 'src', '*.py'), (ROOT / 'site-scripts', '*.js'), (ROOT, 'sources.yaml')):
-        for f in base.rglob(pattern) if base.is_dir() else [base / pattern]:
-            try:
-                if f.is_file() and f.stat().st_mtime > cutoff and '__pycache__' not in f.parts:
-                    return True
-            except OSError:
-                continue
+    try:
+        out = subprocess.run(
+            ['git', 'status', '--porcelain', '--untracked-files=no', '--', 'src', 'site-scripts', 'sources.yaml'],
+            cwd=str(ROOT), capture_output=True, text=True, encoding='utf-8', timeout=30,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    for line in out.splitlines():
+        rel = line[3:].strip().strip('"')
+        if not rel or rel.endswith('.bak') or '.bak_' in rel:
+            continue
+        try:
+            if (ROOT.parent / rel).stat().st_mtime > cutoff or (ROOT / rel).stat().st_mtime > cutoff:
+                return True
+        except OSError:
+            continue
     return False
 
 
