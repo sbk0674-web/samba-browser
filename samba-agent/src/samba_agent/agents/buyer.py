@@ -1629,6 +1629,40 @@ const sheet = (String((await page.get({})).tree).split('PAGE TEXT:')[1] || '').r
 const m = sheet.match(/배송지\s+(?:배송지\s+)?(.{0,90}?)\s*변경/)
 return JSON.stringify({ ok: !!m, name: h.text, zip: m ? ((m[1].match(/^\[(\d{5})\]/) || [])[1] || null) : null, address: m ? m[1].replace(/^\[\d{5}\]\s*/, '').replace(/01\d[-\d*]+.*/, '').trim() : null, note: m ? null : '주문서 배송지 못 읽음' })
 """
+_PICK_LOTTEON_SLOT_JS = r"""
+const tab = __TAB__
+if (tab) { try { await tabs.switch(tab) } catch (e) {} }
+const NSx = s => String(s || '').replace(/\s+/g, '').toUpperCase()
+const pn = __NAMES__.map(NSx), pk = __KEYS__.map(NSx)
+const dlg = async o => String((await page.get({ selector: '[role=dialog]', ...o })).tree || '')
+const radiosOf = t => [...t.matchAll(/^\[(\d+)\]\s+radio\s+"([^"]*)"\s+name=(?:deliveryAddress|memberDeliveryRadio)/gm)].map(m => ({ id: +m[1], name: m[2] }))
+let rad = radiosOf(await dlg({ interactive: true }))
+if (!rad.length) {
+  const tr = String((await page.get({ query: '변경' })).tree || '')
+  const ch = tr.split('\n').map(l => l.match(/^\[(\d+)\]\s+button\s+"((?:배송지\s*)?변경)"/)).filter(Boolean)[0]
+  if (!ch) return JSON.stringify({ ok: false, note: '배송지 변경 버튼 없음' })
+  await page.click(+ch[1])
+  for (let i = 0; i < 8 && !rad.length; i++) { await sleep(700); rad = radiosOf(await dlg({ interactive: true })) }
+}
+if (!rad.length) return JSON.stringify({ ok: false, note: '배송지 목록 안 열림' })
+const T = ((await dlg({})).split('PAGE TEXT:')[1] || '').replace(/\s+/g, ' ')
+let pos = 0, target = -1
+const rows = []
+rad.forEach((r, i) => {
+  let a = T.indexOf(r.name + ' [', pos)
+  if (a < 0) a = T.indexOf(r.name, pos)
+  a = Math.max(a, 0)
+  const m = T.slice(a + 1).match(/01\d-[\d*]{3,4}-[\d*]{4}/)
+  const row = NSx(T.slice(a, m ? a + 1 + m.index : T.length))
+  pos = a + 1
+  const prot = pn.includes(NSx(r.name)) || pk.some(k => k && row.includes(k))
+  rows.push(prot ? 'P' : 'F')
+  if (!prot && target < 0) target = i
+})
+return JSON.stringify({ ok: true, target, rows: rows.join(''), count: rad.length })
+"""
+
+
 # 레인 보기에서는 제 레인이 연 탭만 보인다 — 전부 닫으면 그 레인 탭만 닫힌다
 _CLOSE_LANE_TABS_JS = (
     'for (const t of await tabs.list()) { try { await tabs.close(t.id) } catch (e) {} } return "ok"'
@@ -5734,6 +5768,32 @@ try {
         self.note('배송지', '목록의 기존 배송지를 골라 주문서에 반영')
         return True
 
+    def _pick_lotteon_slot(self) -> int | None:
+        """롯데온 주소록에서 덮어써도 되는 첫 칸 번호(0부터). 사무실·포이즌 줄은 이름이나 주소 열쇠로 알아보고 건너뛴다.
+
+        순서가 아니라 내용으로 고른다 — 직원이 주문하다 주소록 순서가 바뀐다(사용자 2026-11-29). 읽지 못하면 None(스크립트 기본 칸).
+        보호 줄뿐이면 -1.
+        """
+        names = [str(OFFICE_SHIPPING.get('name') or ''), 'POIZON KR']
+        keys = [road_key(OFFICE_SHIPPING.get('address')), *sorted(road_key_variants('원석로196'))]
+        code = (
+            _PICK_LOTTEON_SLOT_JS.replace('__TAB__', json.dumps(getattr(self, '_ship_tab', '')))
+            .replace('__NAMES__', json.dumps(names, ensure_ascii=False))
+            .replace('__KEYS__', json.dumps(keys, ensure_ascii=False))
+        )
+        try:
+            raw = self.tool('run_js', code=code, safety='no_pay')
+            out = json.loads(split_page_dialogs(raw)[0])
+        except (AgentFailure, ValueError) as e:
+            self.note('배송지', mask_text(f'덮어쓸 칸 고르기 불가({str(e)[:60]}) — 기본 칸으로'))
+            return None
+        if not isinstance(out, dict) or not out.get('ok'):
+            self.note('배송지', mask_text(f'주소록 목록을 못 읽음({str((out or {}).get("note") if isinstance(out, dict) else out)[:60]}) — 기본 칸으로'))
+            return None
+        self.note('배송지', f'주소록 {out.get("count")}줄 중 덮어쓸 칸 {out.get("target")} (보호 P·자유 F: {out.get("rows")})')
+        target = out.get('target')
+        return int(target) if isinstance(target, int) else None
+
     def _apply_shipping(self, a: Assignment, shipping: dict[str, object], account: str) -> None:
         """이름·주소를 배송지 스크립트로 넣고 되읽어 대조한다. 원문은 이 함수 밖으로 나가지 않는다."""
         # 동 이름 + 번지 상세주소는 번지를 주소로 옮겨 검색한다(오배송 방지 2026-11-09)
@@ -5752,10 +5812,15 @@ try {
                 args['name'] = clean_name
         if source_of(self.spec.name).key == 'lotteon':
             # 덮어쓸 칸은 순서가 아니라 내용으로 고른다(직원이 주문하다 순서가 바뀐다 — 사용자 2026-11-29). 사무실·포이즌 줄은 보호한다
-            args['protect'] = {
-                'names': [str(OFFICE_SHIPPING.get('name') or ''), 'POIZON KR'],
-                'keys': [road_key(OFFICE_SHIPPING.get('address')), *sorted(road_key_variants('원석로196'))],
-            }
+            picked = self._pick_lotteon_slot()
+            if picked is not None and picked < 0:
+                raise AgentFailure(
+                    'needs_ai',
+                    '주소록에 덮어써도 되는 줄이 없다(사무실·포이즌 줄뿐) — 결제하지 않음',
+                    FailReason.UNKNOWN,
+                )
+            if picked is not None:
+                args['target'] = picked
         if account:
             args['profile'] = account
         if getattr(self, '_ship_tab', ''):
