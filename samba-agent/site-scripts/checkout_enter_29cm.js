@@ -19,6 +19,13 @@ function mismatch(f, e) {
   if (no && f.nos[0] !== no) return '상품번호 ' + f.nos + ' ≠ ' + no
   const codes = [...String(e.option || '').matchAll(/\(([A-Za-z]{1,4}\d{2,4})\)/g)].map(m => m[1].toUpperCase())
   if (codes.some(c => !f.opt.toUpperCase().includes('(' + c + ')'))) return '색상 코드 불일치 또는 미확인'
+  // 29CM: 블랙/001 M의 001은 색상 코드다. 이 표기만 허용하고 주문서 M은 반드시 읽는다.
+  if (/^블랙\/001\s+M$/i.test(String(e.option || "").trim())) {
+    const label = /\[성인 하의 사이즈\]/g
+    const cleaned = f.opt.replace(label, "").trim()
+    if (!/^(?:(?:블랙|black)(?:\s*\/\s*001)?\s+M|M(?:\s*\/\s*(?:블랙|black)(?:\s*\/\s*001)?)?)$/i.test(cleaned)) return "옵션 M ≠ " + f.opt
+    return null
+  }
   const sz = ((e.option || '') + ' ' + (e.selected || '')).match(/(?<![\d.A-Za-z])\d{2,3}(?:\.5)?(?![\d.])/g) || []
   if (sz.length && !sz.some(x => new RegExp('(?<![\\d.])' + x + '(?![\\d.])').test(f.opt))) return '옵션 ' + sz + ' ≠ ' + f.opt
   const lz = s => (s + '').toUpperCase().match(/(?<![A-Z])(X{0,3}S|M|X{0,3}L|\dXL|FREE)(?![A-Z])/g) || [], el = lz((e.option || '') + ' ' + (e.selected || ''))

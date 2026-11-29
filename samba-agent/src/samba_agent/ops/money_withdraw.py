@@ -22,6 +22,21 @@ LANE = 'money-withdraw'
 TOOLS = ('run_js', 'find_elements', 'fill_secret', 'close_tab', 'list_tabs', 'switch_tab', 'get_page')
 _LOCK = threading.Lock()  # 한 번에 한 계정씩 — 같은 앱·같은 키패드
 
+
+def _auto_on() -> bool:
+    """.env 의 SAMBA_MONEY_AUTO_WITHDRAW=1 확인 — pydantic 은 .env 를 os.environ 에 넣지 않아 직접 읽는다."""
+    if os.environ.get('SAMBA_MONEY_AUTO_WITHDRAW') == '1':
+        return True
+    try:
+        env = Path(__file__).resolve().parents[3] / '.env'
+        for line in env.read_text(encoding='utf-8').splitlines():
+            k, _, v = line.strip().partition('=')
+            if k == 'SAMBA_MONEY_AUTO_WITHDRAW':
+                return v.strip().strip('"').strip("'") == '1'
+    except OSError:
+        pass
+    return False
+
 OPEN_JS = r'''
 const PROFILE = __PROFILE__
 const out = {}
@@ -68,6 +83,19 @@ return JSON.stringify({text:tx.slice(0,300), url:await page.url()})
 '''
 
 
+BALANCE_JS = r'''
+const PROFILE = __PROFILE__
+const id = (String(await tabs.open({url:'https://www.musinsa.com/mypage',profile:PROFILE})).match(/tab (\S+)/)||[])[1]
+if (!id) return JSON.stringify({ok:false})
+await tabs.switch(id)
+try { await page.waitFor('무신사머니',10000) } catch(e) {}
+await sleep(2000)
+const tr = String((await page.get({})).tree||'')
+const m = tr.match(/button \"무신사머니\s*([\d,]+)\s*원/)
+return JSON.stringify({ok:!!m, tab:id, balance: m ? Number(m[1].replace(/,/g,'')) : null})
+'''
+
+
 WINDOW = 'withdraw'  # 주문처리 창(기본 창)과 떼어 낸 별도 앱 창 — 거기 탭 정리가 닿지 않는다(docs/bridge.md 다중 창)
 
 
@@ -108,6 +136,25 @@ def _json_list(raw: str) -> list[dict]:
         return [t for t in v if isinstance(t, dict)] if isinstance(v, list) else []
     except ValueError:
         return []
+
+
+def _balance_after(c: BridgeClient, account: str) -> str:
+    """인출 뒤 마이페이지 무신사머니 잔액을 다시 읽는다(상품권 등 인출 불가분이 남아 있을 수 있음)."""
+    t = None
+    try:
+        r = _json(c.call('run_js', code=BALANCE_JS.replace('__PROFILE__', json.dumps(account))).result)
+        t = r.get('tab')
+        if r.get('ok') and r.get('balance') is not None:
+            return f'{int(r["balance"]):,}원'
+        return '확인 못 함'
+    except Exception:  # noqa: BLE001
+        return '확인 못 함'
+    finally:
+        if t:
+            try:
+                c.call('close_tab', id=t)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def withdraw_all(account: str, bridge: BridgeClient | None = None) -> str:
@@ -159,7 +206,8 @@ def withdraw_all(account: str, bridge: BridgeClient | None = None) -> str:
         ok = bool(re.search(r'완료|인출이 (신청|접수)|성공', text))
         head = '✅' if ok else '❓'
         tail = '' if ok else ' (완료 문구 확인 못 함 — 이용내역 확인 필요)'
-        return f'{head} {account} 무신사머니 {avail:,}원 → {dest} 인출{tail}'
+        rest = _balance_after(c, account)
+        return f'{head} {account} 무신사머니 {avail:,}원 → {dest} 인출{tail} · 인출 후 잔액 {rest}'
     except BridgeError as e:
         return f'⚠️ {account} 출금 중단: {e}'
     except Exception as e:  # noqa: BLE001 — 출금 실패가 알림·결제를 막으면 안 된다
@@ -183,7 +231,7 @@ def withdraw_after_alert(account: str, send: Callable[[str], object]) -> None:
 
 
 def start_after_alert(account: str, send: Callable[[str], object]) -> None:
-    if os.environ.get('SAMBA_MONEY_AUTO_WITHDRAW') != '1':
+    if not _auto_on():
         return
     threading.Thread(
         target=withdraw_after_alert, args=(account, send), name='money-withdraw', daemon=True
@@ -211,7 +259,7 @@ def _check_and_withdraw(account: str, send: Callable[[str], object]) -> None:
 
 
 def start_after_payment(account: str, send: Callable[[str], object]) -> None:
-    if os.environ.get('SAMBA_MONEY_AUTO_WITHDRAW') != '1':
+    if not _auto_on():
         return
     if account in _RUNNING or time.monotonic() - _LAST.get(account, -1e9) < MIN_GAP_S:
         return

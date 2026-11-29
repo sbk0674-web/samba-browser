@@ -762,6 +762,14 @@ def main() -> None:
             except WaveError:
                 return None
 
+        # 교차 검증 알림은 #samba-wave 로 (사장님 지시 2026-11-26) — 주문 채널에는 올리지 않는다
+        _cc_poster = (SlackChannelPoster(slack_app, settings.crosscheck_slack_channel)
+                      if slack_app is not None else None)
+
+        def _cc_post(text: str) -> None:
+            if _cc_poster is not None:
+                _cc_poster.post(text)
+
         source_audit = SourceAudit(
             accounts=lambda: sorted(
                 {
@@ -773,12 +781,12 @@ def main() -> None:
             list_orders=_musinsa_orders,
             detail=_musinsa_detail,
             known_numbers=_known_numbers,
-            alert=lambda text: bot.post_new(text),
+            alert=lambda text: _cc_post(text),
         )
         checker = CrossChecker(
             crosscheck_ledger,
             wave,
-            lambda text: bot.post_new(text),
+            lambda text: _cc_post(text),
             source_status=_source_status,
             source_detail=lambda row: (
                 _musinsa_detail(row.account, row.source_order_no)
@@ -789,9 +797,10 @@ def main() -> None:
             # 주문 작업이 도는 동안에는 브라우저를 건드리지 않는다
             idle=lambda: not any(j.state in ('queued', 'running') for j in queue.live()),
         )
-        threading.Thread(
-            target=checker.run_forever, args=(stop.is_set,), daemon=True, name='crosscheck'
-        ).start()
+        if not settings.crosscheck_off:  # 사장님 지시 2026-11-27: 교차검증 통째로 끔(SAMBA_CROSSCHECK_OFF=1)
+            threading.Thread(
+                target=checker.run_forever, args=(stop.is_set,), daemon=True, name='crosscheck'
+            ).start()
 
     if intake is not None:
         threading.Thread(

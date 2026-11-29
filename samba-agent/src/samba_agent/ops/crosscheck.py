@@ -47,6 +47,8 @@ SOURCE_CHECKS_PER_CYCLE = 3
 SOURCE_RECHECK_HOURS = 6
 # 주문접수로 이만큼 넘게 남으면 방치로 보고 알린다
 STALE_PENDING_HOURS = 6
+# 하네스 시작 직후엔 자동 취소중 처리가 한 바퀴 돌 시간을 준다(재시작 때 쌓인 주문이 한꺼번에 보고되던 문제)
+STALE_STARTUP_GRACE_MIN = 20
 # 로그에서 되살린 줄의 restored_at 표시 — 자동으로 되돌리지 않는다
 BACKFILLED = 'backfill'
 DEFAULT_INTERVAL_S = 600.0
@@ -324,6 +326,7 @@ class CrossChecker:
         self._told: set[tuple[str, str, str]] = set()
         # 결제 시각이 날짜만 들어오는 주문(플레이오토)을 처음 본 시각 — 경과 시간을 여기서부터 잰다
         self._first_seen: dict[str, datetime] = {}
+        self._started_at = datetime.now(UTC)
 
     def run_once(self) -> list[Finding]:
         from samba_agent.wave.client import WaveError
@@ -393,6 +396,8 @@ class CrossChecker:
         """
         from samba_agent.wave.client import WaveError
 
+        if datetime.now(UTC) - self._started_at < timedelta(minutes=STALE_STARTUP_GRACE_MIN):
+            return
         try:
             pending = self._wave.pending_orders(days=7)
         except WaveError:

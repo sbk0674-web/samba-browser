@@ -62,6 +62,12 @@ def money_band(value: object) -> int | None:
     return next((index for index, (low, high) in enumerate(BANDS) if low < amount <= high), None)
 
 
+def _withdraw_on() -> bool:
+    from samba_agent.ops.money_withdraw import _auto_on
+
+    return _auto_on()
+
+
 class MoneyBalanceAlerts:
     def __init__(
         self, path: Path, send: Callable[[str], object],
@@ -76,7 +82,7 @@ class MoneyBalanceAlerts:
 
         사용자 2026-11-08: 밤에 61만원대로 떨어진 계정 알림이 아침 이후에도 안 왔다(그 뒤 결제가 없어서).
         """
-        if self.now().astimezone(KST).hour < 7:
+        if self.now().astimezone(KST).hour < 7 or _withdraw_on():
             return 0
         try:
             with sqlite3.connect(self.path, timeout=30) as db:
@@ -112,6 +118,9 @@ class MoneyBalanceAlerts:
         from samba_agent.ops.money_withdraw import start_after_payment
 
         start_after_payment(account, self.send)
+        if _withdraw_on():
+            # 사용자 2026-11-27: 잔액 알림 대신 인출 가능 금액이 있으면 인출하고 성공/실패만 시간 상관없이 보고한다
+            return False
         now = self.now().astimezone(KST)
         quiet = now.hour < 7
         try:

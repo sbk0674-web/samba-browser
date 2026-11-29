@@ -366,6 +366,16 @@ class VerifierAgent(AgentBase):
                          'unverified': list(unverified), 'identity_unverified': identity_missing},
                 evidence=tuple(self.evidence),
             )
+        # 주문 후 결제내역 주소 확인 결과를 근거로 남긴다(사장님 2026-11-27) — 주소가 화면에 있어 대조했는지,
+        # 선물 상세처럼 이름만 보여 이름만 대조했는지 구분해 적는다(위 _identity_check 를 통과한 경우만 여기 온다)
+        _shown = source.get('shipping')
+        _addr_shown = isinstance(_shown, dict) and bool(str(_shown.get('address') or '').strip())
+        self.note(
+            '주문 후 주소 확인',
+            '결제내역의 수취인·주소가 고객 정보와 일치'
+            if _addr_shown
+            else '결제내역에 이름만 표시 — 수취인 이름 일치(주소는 결제 직전 재확인으로 보증)',
+        )
         return AgentResult(
             status='ok',
             reason=(

@@ -62,6 +62,15 @@ if(!found)return{ok:false,note:'저장한 배송지 줄 없음('+dbg+')'};
 if(!r){const wt=String((await page.get({selector:DSEL})).tree||'');const wl=String((await page.get({selector:DSEL,interactive:true})).tree||'').split(String.fromCharCode(10));return{ok:false,note:'검색창'+(/주소 검색/.test(wt)?1:0)+' 결과'+wl.filter(l=>/\[[0-9]{5}\]/.test(l)).length+' 사용'+wl.filter(l=>/"사용"/.test(l)).length+' 줄'+parseRows(wt.split('PAGE TEXT:')[1]||'').filter(x=>x.name===norm).map(x=>x.seg.slice(0,6)).join('/')+' '+dbg+' ¦ '+wl.filter(l=>!/dialog/.test(l)&&/[0-9]{5}|사용|검색/.test(l)).map(l=>l.trim().slice(0,70)).join(' ¦ ').slice(0,450)}}
 await page.click(r.id);await sleep(600);
 if(!(await RQ()).some(e=>e.id===r.id&&e.value==='on'))return{ok:false,note:'배송지 줄 선택 안 됨'};
+// 선물 결제 직전 검증(사장님 2026-11-27): '빠른 선물'을 켜기 전에 목록에서 선택된 줄을 한 번 더 읽어 이름과 도로명 주소가 고객 것과 같은지 본다 — 다르면 켜지 않고 멈춘다
+if(A.gift){const g1=(await RQ()).filter(e=>e.value==='on');const rd=(await RQ()).map(e=>({id:e.id,text:generic(e.text)?null:nm(e.text),value:e.value}));
+const tx2=String((await page.get({selector:DSEL})).tree).split('PAGE TEXT:')[1]||'';const rw2=parseRows(tx2);
+const ix=rd.findIndex(e=>e.value==='on');const row=ix>=0?rw2[ix]:null;
+if(g1.length!==1||!row)return{ok:false,note:'선물 선택 줄 재확인 불가(선택 '+g1.length+'·줄 '+rw2.length+') — 빠른 선물 안 켬'};
+if(row.name!==norm)return{ok:false,note:'선물 선택 줄 재확인: 이름 불일치 — 빠른 선물 안 켬'};
+const dist=words.filter(w=>/(시|군|구)$/.test(w));
+const addrOk=road?row.seg.includes(road):(dist.length>0&&dist.every(d=>row.seg.includes(nm(d))));
+if(!addrOk)return{ok:false,note:'선물 선택 줄 재확인: '+(road?'도로명':'시군구')+' 주소 불일치 — 빠른 선물 안 켬'};}
 const ok=pe((await page.get({query:'선택완료'})).tree).concat(pe((await page.get({query:'확인'})).tree)).filter(e=>e.role==='button'&&/^(선택완료|확인)$/.test(e.text))[0];
 if(!ok)return{ok:false,note:'확인 버튼 없음'};
 await page.click(ok.id);
