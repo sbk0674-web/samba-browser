@@ -32,13 +32,19 @@ if(!pp){
 if(!pp){out.note='배송지 팝업 못 찾음';return out;}
 await tabs.switch(pp.id);await W('배송지',6000);
 let g=await G();
-// 직배는 목록 셋째 칸을 '수정'으로 덮어쓴다 — 1번 사무실·2번 포이즌 주소는 건드리지 않는다(사용자 2026-11-29). 새 배송지 추가 금지. 셋째 칸이 없을 때만 추가
+// 직배는 목록에서 '보호 줄(사무실·포이즌)이 아닌 첫 칸'을 '수정'으로 덮어쓴다 — 순서가 아니라 내용(이름·주소 열쇠)으로 고른다(직원이 주문하다 순서가 바뀐다, 사용자 2026-11-29). 새 배송지 추가 금지. 쓸 칸이 없을 때만 추가
 let edit=false;
 if(!/name=address1/.test(g.tree)){
   const ed=[...g.tree.matchAll(/^\[(\d+)\] (?:button|clickable) "수정"/gm)];
-  let m=ed[2]?[0,ed[2][1]]:g.tree.match(/^\[(\d+)\] (?:link|button) "[^"]*배송지 추가[^"]*"/m);
+  const NS=s=>String(s||'').replace(/\s+/g,'').toUpperCase(),Pt=args.protect||{},pn=(Pt.names||[]).map(NS),pk=(Pt.keys||[]).map(NS);
+  let tx=g.tree.split('PAGE TEXT:')[1]||'';const a0=tx.indexOf('배송지 추가하기');if(a0>=0)tx=tx.slice(a0+8);
+  const chunks=tx.split(/(?<![가-힣])수정(?![가-힣])/).map(s=>NS(s.replace(/^\s*삭제/,'')));
+  let tg=-1;for(let i=0;i<ed.length&&i<chunks.length;i++){const row=chunks[i];if(!(pn.some(n=>n&&row.startsWith(n))||pk.some(k=>k&&row.includes(k)))){tg=i;break}}
+  if(!ed.length||chunks.length<ed.length)tg=ed[2]?2:-1;
+  out.row_index=tg;
+  let m=tg>=0?[0,ed[tg][1]]:g.tree.match(/^\[(\d+)\] (?:link|button) "[^"]*배송지 추가[^"]*"/m);
   if(!m){out.note='배송지 추가하기 링크 없음';return out;}
-  edit=!!ed[2];out.edited=edit;
+  edit=tg>=0;out.edited=edit;
   await C(parseInt(m[1]));g=await P(/name=address1/,8000);
 }
 const nM=g.tree.match(/^\[(\d+)\] textbox name=name/m);

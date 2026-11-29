@@ -5810,6 +5810,12 @@ try {
             clean_name = re.sub(r'[^가-힣A-Za-z0-9 ]', '', str(args['name'])).strip()
             if clean_name:
                 args['name'] = clean_name
+        if source_of(self.spec.name).key == 'musinsa':
+            # 덮어쓸 칸은 순서가 아니라 내용으로 고른다 — 사무실·포이즌 줄은 이름이나 주소 열쇠로 보호한다(사용자 2026-11-29)
+            args['protect'] = {
+                'names': [str(OFFICE_SHIPPING.get('name') or ''), 'POIZON KR'],
+                'keys': [road_key(OFFICE_SHIPPING.get('address')), *sorted(road_key_variants('원석로196'))],
+            }
         if source_of(self.spec.name).key == 'lotteon':
             # 덮어쓸 칸은 순서가 아니라 내용으로 고른다(직원이 주문하다 순서가 바뀐다 — 사용자 2026-11-29). 사무실·포이즌 줄은 보호한다
             picked = self._pick_lotteon_slot()
