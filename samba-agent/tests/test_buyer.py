@@ -2665,3 +2665,14 @@ def test_포이즌_수령지_옛지번과_새도로명은_같은_곳이다():
     other = {'name': 'POIZON KR', 'address': '인천 서해구 원석로 197', 'address_detail': '9층910호'}
     assert not shipping_matches(old, other)
     assert not key_in_text('원창동488', '배송정보인천서해구원석로197')
+
+
+def test_포이즌_수령지는_기존_주소록_칸을_고른다():
+    """POIZON KR·원창동 488·원석로 196 은 포이즌 수령지다 — 롯데온 주소록 2번 칸을 입력 없이 고른다(사용자 2026-11-29)."""
+    from samba_agent.agents.buyer import is_poizon_destination
+
+    assert is_poizon_destination({'name': 'POIZON KR', 'address': '아무 주소'})
+    assert is_poizon_destination({'name': 'POIZONKR', 'address': '인천광역시 서구 원창동 488'})
+    assert is_poizon_destination({'name': '홍길동', 'address': '인천 서해구 원석로 196'})
+    assert not is_poizon_destination({'name': '홍길동', 'address': '서울 중구 세종대로 110'})
+    assert not is_poizon_destination({'name': '', 'address': ''})

@@ -202,6 +202,16 @@ def key_in_text(key: str, text: str) -> bool:
     return any(k in text for k in road_key_variants(key))
 
 
+def is_poizon_destination(shipping: dict[str, object]) -> bool:
+    """받는 곳이 포이즌 수령지(POIZON KR · 인천 서해구 원석로 196 = 옛 원창동 488)인가.
+
+    롯데온 주소록 2번 칸에 포이즌 주소가 이미 들어 있다(사용자 2026-11-29) — 이 주문은 입력하지 않고 그 칸을 고른다.
+    """
+    name = ''.join(str(shipping.get('name') or '').split()).upper()
+    key = road_key(shipping.get('address'))
+    return name == 'POIZONKR' or key in road_key_variants('원석로196')
+
+
 def shipping_for_source(shipping: dict[str, object], source: str) -> dict[str, object]:
     if source.lower() == 'lotteon':
         # 롯데온 배송지 목록은 받는 분 이름을 띄어쓰기 없는 한 덩어리로만 읽는다 — 'Mike Jackson' 은 끝 단어만 읽혀
@@ -5411,7 +5421,8 @@ try {
         # 직배·선물도 같은 배송지가 이미 목록에 있으면 고른다 — 재시도마다 같은 주소가 새로 저장되던 것을 막는다
         # (실기 2026-09-27: 29CM·무신사 주소록에 같은 고객 주소가 4개 쌓임)
         # 롯데온은 목록을 뒤지지 않고 셋째 항목을 덮어쓴다(사용자 지시 2026-11-29 — 1번 사무실·2번 포이즌 주소는 건드리지 않는다)
-        overwrite = source_of(self.spec.name).key == 'lotteon'
+        # 단 포이즌 수령지는 주소록 2번에 이미 있다 — 입력하지 않고 그 칸을 고른다(사용자 2026-11-29 "기존 주소 사용"). 못 고르면 아래 입력 경로로 간다
+        overwrite = source_of(self.spec.name).key == 'lotteon' and not is_poizon_destination(shipping)
         if overwrite:
             try:
                 closed = self.tool(
