@@ -73,13 +73,13 @@ def log(entry: dict) -> None:
         f.write(json.dumps(entry, ensure_ascii=False) + '\n')
 
 
-def acquire_lock() -> bool:
+def acquire_lock(order_no: str = '') -> bool:
     """한 번에 하나만 돈다. 40분 넘은 잠금은 죽은 것으로 보고 치운다."""
     try:
         if LOCK_FILE.exists() and (now_utc().timestamp() - LOCK_FILE.stat().st_mtime) > RUN_TIMEOUT_S + 300:
             LOCK_FILE.unlink()
         fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.write(fd, str(os.getpid()).encode())
+        os.write(fd, f'{os.getpid()}|{order_no}'.encode('utf-8'))  # 수리 중인 주문번호 — 재큐 도구는 이 주문만 막는다
         os.close(fd)
         return True
     except OSError:
@@ -326,7 +326,7 @@ def main() -> int:
     if code_recently_edited():
         print('거부: 최근 10분 안에 다른 세션이 코드를 고쳤다 — 잠시 뒤 다시')
         return 3
-    if not acquire_lock():
+    if not acquire_lock(order_no):
         print('거부: 다른 자동 수리가 돌고 있다')
         return 3
     try:
