@@ -38,7 +38,7 @@ LOCK_FILE = ROOT / 'supervisor' / 'autofix.lock'
 from samba_agent.queue import pay_guard  # noqa: E402
 
 SETTLE_S = 90  # 잡이 멈춘 뒤 이만큼 지나야 손댄다(하네스가 스스로 재시도·마무리하는 시간)
-LOOKBACK_H = 6  # 이 시간 안에 멈춘 잡만 본다
+LOOKBACK_H = 72  # 이 시간 안에 멈춘 잡만 본다(6시간이던 것을 늘림 — 6시간 지난 나이키 스트럭처 3485200516 2914928204 가 후보에서 빠져 방치됐다, 사용자 2026-11-29)
 MAX_ATTEMPTS_PER_ORDER = 1  # 최강 모델·최대 추론으로 한 번 해 보고 실패하면 포기하고 보고한다(사용자 2026-11-29)
 RETRY_GAP_MIN = 10  # 같은 주문 재시도 간격
 MAX_RUNS_PER_DAY = 40
