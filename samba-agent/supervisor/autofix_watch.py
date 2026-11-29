@@ -40,7 +40,11 @@ LOOKBACK_H = 6  # 이 시간 안에 멈춘 잡만 본다
 MAX_ATTEMPTS_PER_ORDER = 6  # 2번 실패해도 계속 고친다(사용자 2026-11-29) — 무한 반복만 막는 상한
 RETRY_GAP_MIN = 10  # 같은 주문 재시도 간격
 MAX_RUNS_PER_DAY = 40
-RUN_TIMEOUT_S = 40 * 60
+RUN_TIMEOUT_S = 60 * 60
+# 수리는 가장 강한 모델·최대 추론으로 돌린다(사용자 2026-11-29). 시험: claude-fable-5-2·claude-opus-5-5 모두 이 계정에서 실행됨
+REPAIR_MODEL = 'claude-fable-5-2'
+REPAIR_FALLBACK_MODEL = 'claude-opus-5-5'
+REPAIR_EFFORT = 'max'
 # 일본 주문(JP_MANUAL) 말고는 전부 본다(사용자 2026-11-29). 마진 미달·품절은 '판정이 맞는지' 먼저 확인한다 — 진짜면 취소(하네스가 이미 취소중으로 둔다),
 # 29CM 처럼 쿠폰·적립금·가격을 잘못 읽어 틀린 판정이면 코드를 고치고 되살린다. 삼바에서 이미 끝난 잡(WAVE_DONE)은 닫기만 하면 된다
 ALLOWED_CATEGORIES = {'OPTION', 'OTHER', 'LOGIN', 'LOTTE_PROFILE_REVIEW', 'PAY_UNKNOWN', 'KAKAO_EXPIRED', 'RUN_STUCK', 'MARGIN', 'WAVE_CANCEL'}
@@ -219,8 +223,14 @@ def run_claude(order_no: str, agent: str, reason: str, category: str, attempt: i
         'Grep',
         'Glob',
         'Bash',
+        '--model',
+        REPAIR_MODEL,
+        '--effort',
+        REPAIR_EFFORT,
+        '--fallback-model',
+        REPAIR_FALLBACK_MODEL,
         '--max-turns',
-        '80',
+        '150',
     ]
     last = (1, '')
     for tok in tokens[:1] or ['']:  # 첫 토큰만 쓴다(나머지는 조직이 막아 둔 계정)
