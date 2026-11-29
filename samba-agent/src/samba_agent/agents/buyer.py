@@ -5750,6 +5750,12 @@ try {
             clean_name = re.sub(r'[^가-힣A-Za-z0-9 ]', '', str(args['name'])).strip()
             if clean_name:
                 args['name'] = clean_name
+        if source_of(self.spec.name).key == 'lotteon':
+            # 덮어쓸 칸은 순서가 아니라 내용으로 고른다(직원이 주문하다 순서가 바뀐다 — 사용자 2026-11-29). 사무실·포이즌 줄은 보호한다
+            args['protect'] = {
+                'names': [str(OFFICE_SHIPPING.get('name') or ''), 'POIZON KR'],
+                'keys': [road_key(OFFICE_SHIPPING.get('address')), *sorted(road_key_variants('원석로196'))],
+            }
         if account:
             args['profile'] = account
         if getattr(self, '_ship_tab', ''):
@@ -5799,8 +5805,11 @@ try {
         # 수정 칸 저장 스크립트(<key>_save_edited)는 롯데온만 있다 — 무신사는 배송지 스크립트가 수정까지 저장한다
         # (실기 2026-11-05 750492699099163: 'no saved script named musinsa_save_edited' 로 무신사 구매가 멈췄다)
         if applied.get('edited') and source_of(self.spec.name).key == 'lotteon':
-            self._save_edited_shipping(shipping, {**args, 'gift': bool(applied.get('gift'))})
-            self.note('배송지', '목록 셋째 칸을 덮어씀(새 배송지 추가 없음)')
+            self._save_edited_shipping(
+                shipping,
+                {**args, 'gift': bool(applied.get('gift')), 'row_index': applied.get('row_index')},
+            )
+            self.note('배송지', '보호 줄(사무실·포이즌)이 아닌 칸을 덮어씀(새 배송지 추가 없음)')
         else:
             self._confirm_shipping(shipping, args)
         # 결제 직전 주문서 대조용 열쇠(도로명+번호) — 전체 주소는 남기지 않는다
@@ -5951,7 +5960,7 @@ try {
         self._gift_quick_saved = False
         saved = self.script_json(
             f'{source_of(self.spec.name).key}_save_edited',
-            {k: v for k, v in args.items() if k in ('name', 'address', 'tab', 'gift')},
+            {k: v for k, v in args.items() if k in ('name', 'address', 'tab', 'gift', 'row_index') and v is not None},
             goal='배송지 수정 창을 저장하고 그 줄을 골라 주문서에서 되읽은 이름·주소를 ok:true 와 함께 돌려준다.',
             check=lambda o: (
                 None

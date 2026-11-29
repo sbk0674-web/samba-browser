@@ -48,7 +48,7 @@ dbg=`라디오${radios.length}·줄${rows.length}·이름같은줄${rows.filter(
 const cands=[];
 for(let i=0;i<radios.length&&i<rows.length;i++){
 if(radios[i].text!==null&&radios[i].text!==rows[i].name)continue;
-if(rows[i].name===norm){found++;if(okRow(rows[i].seg))cands.push(radios[i]);else if(i===2&&!road)second=radios[i];}
+if(rows[i].name===norm){found++;if(okRow(rows[i].seg))cands.push(radios[i]);else if(i===(Number.isInteger(A.row_index)?A.row_index:2)&&!road)second=radios[i];}
 }
 // 라디오 글자가 고객 이름이 되고 '배송지' 글자 필터에 안 걸려 라디오0·줄 순서 어긋남(2026-11-12) — 이름이 하나뿐인 줄이면 그 라디오
 if(!cands.length){const rr=rows.filter(x=>x.name===norm),rd=radios.filter(x=>x.text===norm);if(rr.length===1&&rd.length===1&&(okRow(rr[0].seg)||!road))cands.push(rd[0]);}
