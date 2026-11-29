@@ -207,6 +207,12 @@
     ]
   },
   {
+    "name": "cm29_coupon_download",
+    "host": "29cm.co.kr",
+    "description": "29CM 상품 페이지(profile 계정)에서 '쿠폰받기' → '쿠폰 모두 받기'로 받을 수 있는 쿠폰을 받고 닫는다. {ok, clicked, issued, note} 반환. 결제 없음.",
+    "params": "['sku — 상품번호 또는 URL', 'profile — 계정']"
+  },
+  {
     "name": "cm29_find_product",
     "host": "",
     "description": "source_url(다른 쇼핑몰 상품 페이지)을 열어 브랜드·품번(모델코드)·상품명을 읽고 www.29cm.co.kr 검색에서 같은 상품(품번 일치 우선, 없으면 브랜드+상품명 일치)을 찾아 {found, product_url, name, model} 을 돌려준다. 같은 상품이 없으면 found:false. 다른 상품을 같은 것으로 치지 않는다. 결제·장바구니는 누르지 않는다.",
@@ -251,6 +257,12 @@
     "params": [
       "profile"
     ]
+  },
+  {
+    "name": "cm29_order_prep",
+    "host": "29cm.co.kr",
+    "description": "29CM 주문서 정돈 — 보유 적립금 모두 사용(29CM 은 5만원 미만 0원 규칙 없음). 결제하기는 누르지 않는다. {ok,total,coupon,cart_coupon,points_balance,points_used} 반환.",
+    "params": "['profile — 계정', 'tab — 주문서 탭(선택)']"
   },
   {
     "name": "cm29_pay_card_quote",
@@ -859,6 +871,14 @@
     ]
   },
   {
+    "name": "musinsa_signed_in",
+    "host": "musinsa.com",
+    "description": "무신사 로그인 여부(로그인 주소로 갔을 때 로그인 화면이 남으면 비로그인) — {signed_in, note}",
+    "params": [
+      "profile — 계정 프로필"
+    ]
+  },
+  {
     "name": "naver_login_diag",
     "host": "pay.naver.com",
     "description": "진단용: 네이버페이 로그인 여부만 본다(입력 없음)",
@@ -1209,14 +1229,6 @@
       "address_detail — 선택, 상세주소",
       "memo — 선택, 배송 요청사항",
       "phone — 선택. 없으면 비워두고 phone_field_ids 반환"
-    ]
-  },
-  {
-    "name": "musinsa_signed_in",
-    "host": "musinsa.com",
-    "description": "무신사 로그인 여부(로그인 주소로 갔을 때 로그인 화면이 남으면 비로그인) — {signed_in, note}",
-    "params": [
-      "profile — 계정 프로필"
     ]
   }
 ]

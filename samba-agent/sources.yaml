@@ -32,6 +32,8 @@ sources:
     normal_price: true  # 2026-09-25 cm29_normal_price(정가 → 포이즌 외 마켓 직배/까대기 판정)
     payment_quotes: true  # 2026-09-23 cm29_payment_quotes
     shipping_confirm: true  # 2026-09-26 cm29_set_shipping 은 저장하지 않는다 — 전화 채운 뒤 cm29_confirm_shipping 이 저장·선택
+    coupon_download: true   # cm29_coupon_download — 상품 페이지 '쿠폰받기'→'쿠폰 모두 받기'(2026-11-29: 안 받아 장바구니 쿠폰 없이 79,200 원 결제)
+    order_prep: true   # cm29_order_prep — 보유 적립금 모두 사용(2026-11-29: 29CM 은 5만원 미만 0원 규칙 없음, 4만원을 안 쓰고 결제)
     label: 29CM
     home: https://www.29cm.co.kr/
     login_host: 29cm.co.kr
