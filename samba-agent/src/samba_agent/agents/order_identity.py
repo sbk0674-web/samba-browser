@@ -25,7 +25,7 @@ _KO_COLOR = {
     '민트': 'mint', '실버': 'silver', '골드': 'gold', 'gray': 'grey',
     '올리브': 'olive', '라임': 'lime', '라일락': 'lilac', '라벤더': 'lavender', '코랄': 'coral', '버건디': 'burgundy',
     '와인': 'wine', '카멜': 'camel', '머스타드': 'mustard', '틸': 'teal', '터쿼이즈': 'turquoise', '아쿠아': 'aqua',
-    '인디고': 'indigo', '데님': 'denim', '피치': 'peach', '살몬': 'salmon', '레몬': 'lemon', '마룬': 'maroon', '바이올렛': 'violet',
+    '슬레이트': 'slate', '인디고': 'indigo', '데님': 'denim', '피치': 'peach', '살몬': 'salmon', '레몬': 'lemon', '마룬': 'maroon', '바이올렛': 'violet',
 }
 
 
@@ -40,6 +40,12 @@ def _tokens(value: object) -> list[str]:
     text = re.sub(r'(?<!\S)옵션\s*[:：]', ' ', text)
     # 원사이즈 표기 ONE·OS·F·프리는 FREE 와 같다(실기 2026-11-04 롯데온 4133 'WHS(WHITE SAND) FREE' ↔ 'ONE')
     # 무신사 모자의 OSFM(One Size Fits Most)도 원사이즈다(실기 2026-11-07 뉴에라 '블랙 프리 사이즈' ↔ 'OSFM')
+    # 전각 괄호 '（L 사이즈）' 는 일반 괄호와 같다. 숫자 사이즈 뒤 괄호 안의 '글자 사이즈' 표기('100（L 사이즈）')는 '100 L' 이다
+    # (실기 2026-11-26 무신사 21315231064333299 '다크그레이 100（L 사이즈）' ↔ 'DARK GRAY · 100' 을 맞게 샀는데 불일치로 멈춤)
+    text = text.replace('（', '(').replace('）', ')')
+    text = re.sub(r'(\d{2,3})\s*\(\s*([a-z0-9]{1,3})\s+(?:사이즈|size)\s*\)', r'\1 \2', text)
+    # '다크그레이'·'라이트블루' 는 '다크 그레이'·'라이트 블루' 와 같다 — 수식어를 떼어 영문 색과 맞춘다
+    text = re.sub(r'(?<![가-힣])(다크|라이트)(?=[가-힣])', r'\1 ', text)
     one = {'one', 'onesize', 'os', 'osfm', 'f', '프리', 'fr'}
     # 한글 색은 영문 선택지와 같은 색이다(실기 2026-11-09 무신사 4730 '코코아 230' ↔ 'COCOA · 230', '블랙' ↔ 'BLACK')
     return [
@@ -72,6 +78,10 @@ def paid_option_matches(wanted: object, actual: object) -> bool:
     # 노스페이스 여성 '085(WS)' 의 W 는 여성 표시 — S 로 본다(실기 2026-11-15 21315226315593299 '핑크 S')
     actual = re.sub(r'(?<=\()W(?=(?:XS|S|M|L|XL|XXL)\))', '', str(actual or ''))
     got, want = _tokens(actual), _tokens(wanted)
+    # SSG 선물 주문 상세는 선택란 없는 단일 상품('대표단품 FREE')의 옵션 자리에 '쇼핑백' 을 적는다 — 같은 상품이다
+    # (실기 2026-11-26 SSG 선물 758216774238208 결제액은 견적과 같은 수준이라 추가 결제 아님)
+    if got == ['쇼핑백'] and want and all(t in ('대표단품', 'free', '단일상품') for t in want):
+        return True
     # 옵션이 하나뿐인 상품은 상세에 '단일상품'으로만 나온다 — 주문 옵션이 색 + FREE(사이즈 숫자 없음)면 같은 것이다
     # (실기 2026-11-16 롯데온 754370006007813 '블랙(000) FREE'·754456014405654 '블랙 FREE' ↔ '단일상품')
     if got == ['단일상품'] and 'free' in want and not any(re.fullmatch(r'\d{2,3}', t) for t in want):
@@ -87,6 +97,13 @@ def paid_option_matches(wanted: object, actual: object) -> bool:
     want2 = [mod.get(t, t) for t in want if not (t.upper() in _LETTER_KR_SIZES and nums_w & _LETTER_KR_SIZES[t.upper()])]
     if got and want2 != want and sorted(got) == sorted(want2):
         return True
+    # 같은 규칙인데 상세 숫자가 앞에 0 이 붙은 꼴('085') — 주문 '슬레이트 85/XS' ↔ 상세 'SLATE · 085'. 앞 0 만 무시하고 낱말은
+    # 그대로 비교한다(색 낱말이 다르면 여전히 다르다)
+    # (실기 2026-11-28 무신사 노스페이스 21315231705123299 맞게 샀는데 verifier 가 '불일치 option' 으로 멈춤)
+    if got and want2 != want:
+        got_z = [t.lstrip('0') if re.fullmatch(r'0\d{2}', t) else t for t in got]
+        if got_z != got and sorted(got_z) == sorted(want2):
+            return True
     # 상세가 한국 숫자 사이즈 하나('085')뿐이고 주문은 글자 사이즈('다크그레이 S') — 글자↔숫자 표에 맞으면 같다(색은 지정 상품이 정한다)
     # (실기 2026-11-14 롯데온 나이키 21315225647113299 'S' ↔ '085' 를 맞게 샀는데 불일치로 멈춤)
     if len(got) == 1 and re.fullmatch(r'\d{2,3}', got[0]):

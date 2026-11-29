@@ -81,6 +81,29 @@ def agent(reg, decide) -> BuyerAgent:
     )
 
 
+@pytest.mark.parametrize('signed_in', [True, False])
+def test_lotteon_login_does_not_submit_password(reg, monkeypatch, signed_in):
+    spec = reg['buyer.lotteon']
+    b = BuyerAgent(spec, BridgeClient(URL, 'a' * 64, allowed=spec.tools), lambda *_: None)
+    monkeypatch.setattr(b, 'step', lambda *_: None)
+    monkeypatch.setattr(b, 'note', lambda *_: None)
+    calls = []
+
+    def tool(name, **kwargs):
+        calls.append(name)
+        if name == 'run_js':
+            assert kwargs['safety'] == 'no_pay'
+            return json.dumps({'signed_in': signed_in})
+        return 'already signed in'
+
+    monkeypatch.setattr(b, 'tool', tool)
+    if signed_in:
+        b._login_as('test-profile')
+    else:
+        with pytest.raises(AgentFailure):
+            b._login_as('test-profile')
+    assert calls == ['run_js']
+
 def page(text: str) -> httpx.Response:
     return httpx.Response(200, json={'ok': True, 'result': text, 'steps': []})
 
@@ -2574,3 +2597,50 @@ def test_SSG_선물포장_쇼핑백_신청_칸은_옵션_후보가_아니다():
 
     assert _ADDON_OPTION_RE.search('신세계백화점 엠포리오아르마니 남성 도트 패턴 실크 타이/A516151007 선물포장 & 쇼핑백 신청')
     assert not _ADDON_OPTION_RE.search('BLACK 270')
+
+
+def test_number_letter_size_matches_zero_padded_option() -> None:
+    """주문 '슬레이트 85/XS' ↔ 선택지 '085' — 숫자/글자 사이즈를 앞에 0 붙은 숫자와 맞춘다(2026-11-28 노스페이스)."""
+    from samba_agent.agents.buyer import number_letter_size_options
+
+    opts = ['085', '090', '095', '100', '105', '110']
+    assert number_letter_size_options(opts, '슬레이트 85/XS') == ['085']
+    assert number_letter_size_options(opts, '95/M') == ['095']
+    # 품절 표시가 붙은 후보는 고르지 않는다
+    assert number_letter_size_options(['085 품절', '090'], '85/XS') == []
+    # 숫자만 있는 주문 옵션이나 글자만 있는 옵션은 이 규칙이 아니다
+    assert number_letter_size_options(opts, '85') == []
+    assert number_letter_size_options(opts, 'XS') == []
+    # 같은 숫자가 여러 후보에 걸리면 고르지 않는다
+    assert number_letter_size_options(['085', '85'], '85/XS') == []
+    # 다른 숫자에 걸리지 않는다(185 ≠ 85)
+    assert number_letter_size_options(['185', '090'], '85/XS') == []
+
+
+def test_롯데온_무신사_포이즌은_늘_직배다() -> None:
+    """사용자 2026-11-29: 사무실 까대기·롯데온 선물하기 없이 해당 주소지로 직접 보낸다."""
+    from samba_agent.agents.buyer import ships_direct_always
+
+    assert ships_direct_always('lotteon', '쿠팡')
+    assert ships_direct_always('musinsa', 'KT알파쇼핑(441399)')
+    assert ships_direct_always('lotteon', 'poison(enclehhg@naver.com)')
+    assert ships_direct_always('ssg', 'poison(enclehhg@naver.com)')  # 포이즌 판매건은 소싱처와 무관
+    assert ships_direct_always('abcmart', '포이즌')
+    # 그 밖의 소싱처·판매자는 기존 규칙(정가 비교·브랜드·선물)을 그대로 따른다
+    assert not ships_direct_always('ssg', '쿠팡')
+    assert not ships_direct_always('abcmart', 'KT알파쇼핑(441399)')
+    assert ships_direct_always('lotteon', None)  # 롯데온은 판매자가 비어도 직배
+
+
+@pytest.fixture(autouse=True)
+def _legacy_order_type_rules(request, monkeypatch):
+    """까대기·선물·정가 비교 규칙 시험은 '항상 직배' 규칙(2026-11-29)이 걸리지 않는 소싱처 기준으로 남겨 둔다.
+
+    롯데온·무신사 소싱 주문과 포이즌 판매 주문은 이제 늘 직배라 이 시험들의 대상이 아니다(SSG·ABC마트 등은 그대로).
+    새 규칙 시험(이름에 '늘_직배')만 규칙을 켠 채로 돈다.
+    """
+    if '늘_직배' in request.node.name:
+        return
+    import samba_agent.agents.buyer as buyer_mod
+
+    monkeypatch.setattr(buyer_mod, 'ships_direct_always', lambda source_key, seller: False)

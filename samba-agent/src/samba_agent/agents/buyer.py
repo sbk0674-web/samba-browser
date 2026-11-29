@@ -809,6 +809,14 @@ LOTTEHOME_SELLER_RE = re.compile(r'롯데홈쇼핑|롯데아이몰|lottehome', r
 DIRECT_BRANDS_RE = re.compile(r'나이키|아디다스|nike|adidas', re.IGNORECASE)
 
 
+def ships_direct_always(source_key: str, seller: str | None) -> bool:
+    """항상 직배(해당 주소지로 직접)로 보내는 주문인가 — 롯데온·무신사 소싱 주문, 포이즌 판매 주문.
+
+    사용자 2026-11-29: 사무실 까대기를 더 하지 않고, 롯데온은 선물하기 없이 배송지를 직접 넣는다.
+    """
+    return source_key in ('lotteon', 'musinsa') or is_poison_seller(seller)
+
+
 def decide_order_type(
     order: OrderRef, normal_price: float | None, forced: str | None = None, forwarder: bool = False
 ) -> tuple[str, str]:
@@ -1241,6 +1249,24 @@ def single_digit_code_options(options: list[str], wanted: str | None) -> list[st
     return out
 
 
+_NUM_LETTER_SIZE_RE = re.compile(r'(?<![\d.])(\d{2,3})\s*/\s*[A-Za-z]{1,3}(?![A-Za-z])')
+
+
+def number_letter_size_options(options: list[str], wanted: str | None) -> list[str]:
+    """주문 옵션이 '숫자/글자' 사이즈('슬레이트 85/XS')이고 선택지는 앞에 0 이 붙은 숫자('085')뿐일 때 숫자가 같은 후보 하나.
+
+    숫자만 같은 규칙('85' ↔ '085')은 있었지만 '85/XS' 처럼 글자가 붙으면 못 맞췄다
+    (실기 2026-11-28 무신사 노스페이스 에이블 자켓 21315231705123299: 선택지 085~110 중 085 가 있는데 '옵션 불일치').
+    품절 표시가 붙은 후보는 뺀다. 숫자가 같은 후보가 정확히 하나일 때만 돌려준다(여럿이면 고르지 않는다).
+    """
+    m = _NUM_LETTER_SIZE_RE.search(wanted or '')
+    if not m:
+        return []
+    n = int(m.group(1))
+    out = [o for o in options if not _sold_out(o) and re.match(rf'\s*0*{n}(?!\d)', o)]
+    return out if len(out) == 1 else []
+
+
 _CAP_FRACTION_RE = re.compile(r'(?<![\d/])([5-8])\s+([1357])\s*/\s*(2|4|8)(?![\d/])')
 _NO_MATCH_REASON_RE = re.compile(r'(일치|해당)하는 (후보|옵션|선택지)[이가은는도]? ?없')
 _CAP_OPTION_RE = re.compile(r'^(\d{3})(?=\(|\s|$)')
@@ -1309,11 +1335,15 @@ def musinsa_color_en(option: str) -> str:
     """주문 옵션의 한글 색 낱말(8 기본색 밖)을 무신사 영문 선택지 표기로 바꾼다. 나머지 글자는 그대로."""
     # 바꾸지 않고 옆에 덧붙인다 — 한글 이름 선택지('03브라운')도 그대로 맞아야 한다
     # (실기 2026-11-10 20261109101655987:002 지오다노: 'BROWN' 으로 바꿔 '03브라운 / S' 를 못 골랐다)
-    return re.sub(
-        '|'.join(_MUSINSA_COLOR_EN),
-        lambda m: f'{m.group(0)} {_MUSINSA_COLOR_EN[m.group(0)]}',
-        str(option or ''),
-    )
+    # 한 옵션 안에 색 낱말이 둘 이상('02코코아브라운' = 코코아+브라운)이면 마지막 낱말만 덧붙인다 — 둘 다 붙이면
+    # '02코코아 COCOA브라운 BROWN / L' 이 돼 스크립트가 선택지를 못 골라 '옵션 불일치 []' 로 멈췄다
+    # (실기 2026-11-27 지오다노 가디건 20261127102987274:001 — 재고 있는 옵션인데 6회 실패)
+    text = str(option or '')
+    found = list(re.finditer('|'.join(_MUSINSA_COLOR_EN), text))
+    if not found:
+        return text
+    m = found[-1]
+    return f'{text[: m.end()]} {_MUSINSA_COLOR_EN[m.group(0)]}{text[m.end():]}'
 
 
 def lotteon_title_of_head(head: str) -> str:
@@ -2219,6 +2249,40 @@ class BuyerAgent(AgentBase):
 
     def _login_check(self, account: str, opened: list[str]) -> None:
         self.step(f'{self.spec.name}: 로그인 확인({account})')
+        if source_of(self.spec.name).key == 'lotteon':
+            code = r"""
+const profile=__PROFILE__;
+const before=await tabs.list();
+const lotto=(u)=>/^https:\/\/www\.lotteon\.com(?:[/?#]|$)/i.test(u||'');
+const existing=before.find(t=>t.kind==='tab'&&t.profile===profile&&lotto(t.url)&&!/login/i.test(t.url));
+const previous=before.find(t=>t.active);
+let owned;
+try {
+  if(!existing){
+    const opened=String(await tabs.open({url:'https://www.lotteon.com/',profile}));
+    owned=(opened.match(/^ok: tab (\S+)/)||[])[1];
+    if(!owned)return {signed_in:false};
+  }
+  if(!String(await tabs.switch(existing?.id||owned)).startsWith('ok:'))return {signed_in:false};
+  for(let n=0;n<6;n++){
+    const u=String(await page.url());
+    if(lotto(u)&&!/login/i.test(u)){
+      const id=await page.idOf('로그아웃');
+      if(typeof id==='number'&&id>=0)return {signed_in:true};
+    }
+    await sleep(500);
+  }
+  return {signed_in:false};
+}finally{if(owned)await tabs.close(owned).catch(()=>{});if(previous)await tabs.switch(previous.id).catch(()=>{});}
+""".replace('__PROFILE__', json.dumps(account), 1)
+            result = self.json_tool('run_js', code=code, safety='no_pay')
+            if result.get('signed_in') is not True:
+                raise AgentFailure(
+                    'needs_ai', '롯데온 주문 프로필의 기존 로그인 미확인 — 비밀번호 재입력 안 함',
+                    FailReason.PERMISSION_DENIED,
+                )
+            self.note('로그인', '롯데온 주문 프로필의 기존 로그인 재사용')
+            return
         # 같은 사이트에서 직전에 다른 계정으로 로그인했으면 간격을 둔다(연달아 바꾸면 차단)
         last = self._last_login
         # 프로필 탭으로 계정을 나누는 소싱처(buy_accounts)는 로그아웃·재로그인이 없어 간격이 필요 없다
@@ -2746,6 +2810,11 @@ class BuyerAgent(AgentBase):
                     source.snapshot_script, {**args, 'size': chosen}, goal=goal, check=base_check
                 )
                 snap = self._finish_orders_wizard(snap, {**args, 'size': chosen})
+        if snapshot_login_required(snap) and source.key == 'lotteon':
+            raise AgentFailure(
+                'needs_ai', '롯데온 상품 또는 주문서가 로그인을 요구함 — 비밀번호 재입력 안 함',
+                FailReason.PERMISSION_DENIED,
+            )
         if snapshot_login_required(snap) and snap.get('login_popup'):
             # 바로구매가 띄운 로그인 팝업에서 키마스터 계정으로 로그인하고 한 번만 다시 연다
             # (실기 2026-11-03 4085 신세계백화점: 홈·도메인 로그인됨인데도 바로구매가 팝업을 띄움 — 선물 진입과 같은 처리)
@@ -3819,6 +3888,14 @@ class BuyerAgent(AgentBase):
         picked = getattr(self, '_reselected', {}).get(wanted)
         if picked and ''.join(picked.split()).lower() in ''.join(selected.split()).lower():
             return True
+        # 29CM 주문의 블랙/001은 색상 코드다. 주문서가 글자 사이즈만
+        # 표시하는 경우에만 제거하여 실제 숫자 사이즈와 색상 검증은 유지한다.
+        if (
+            getattr(getattr(self, 'spec', None), 'name', None) == 'buyer.cm29'
+            and wanted.startswith('블랙/001 ')
+            and not size_numbers(selected)
+        ):
+            wanted = '블랙 ' + wanted[len('블랙/001 '):]
         sizes = size_numbers(wanted)
         if sizes and not (size_numbers(selected) & sizes):
             return False
@@ -3861,6 +3938,13 @@ class BuyerAgent(AgentBase):
                 mask_text(f'[{wanted}] → {by_letter[0]} (사이즈 글자 일치, 선택지에 색 표기 없음)'),
             )
             return by_letter
+        by_num_letter = number_letter_size_options(options, wanted)
+        if by_num_letter:
+            self.note(
+                '옵션 선택',
+                mask_text(f'[{wanted}] → {by_num_letter[0]} (숫자/글자 사이즈 ↔ 앞에 0 붙은 숫자 선택지)'),
+            )
+            return by_num_letter
         by_men = men_size_table_options(options, wanted, getattr(self, '_sku_name', ''))
         if by_men:
             self.note(
@@ -5090,6 +5174,10 @@ class BuyerAgent(AgentBase):
         # 주소 없는 당근 주문은 사무실로 받는 까대기다(실기 2026-11-25 FMIB261125061555PGJD7P, 앞 주문 FMIB…ET0C 도 까대기)
         if not forced and order.order_type == 'direct' and self._daangn_without_address(order):
             return 'kkadaegi'
+        # 사용자 2026-11-29: 롯데온·무신사 주문과 포이즌 판매 주문은 사무실 까대기·선물하기 없이 해당 주소지로 직접 보낸다
+        # (롯데온은 선물하기 흐름 없이 주문서에 배송지를 직접 넣는다). 아래 브랜드·정가·선물 규칙보다 먼저 정해진다
+        if ships_direct_always(source.key, order.seller):
+            return 'direct'
         # 판매 상품명에 브랜드가 빠져도(스케쳐스 '남녀 4종 울트라 플렉스 4 0 슬립인') 소싱처 상품명 줄로 고정 브랜드를 안다
         # (실기 2026-11-05 2026110557B626: 상품명만 보고 선물로 보냈다)
         head = lotteon_title_of_head(str(snap.get('product_head') or '')) if snap else ''
@@ -5745,9 +5833,18 @@ class BuyerAgent(AgentBase):
             check=lambda o: (
                 None
                 if o.get('ok') and shipping_matches(shipping, o)
+                # 선물 결제 직전 재확인이 '다른 줄'이라 막은 것은 스크립트 고장이 아니다 — AI 수리가 검증을 우회하지
+                # 못하게 수리로 보내지 않고 바로 멈춘다(사장님 2026-11-27)
+                or '빠른 선물 안 켬' in str(o.get('note') or '')
                 else f'확정 실패: note={o.get("note")}'
             ),
         )
+        if '빠른 선물 안 켬' in str(saved.get('note') or ''):
+            raise AgentFailure(
+                'needs_ai',
+                f'선물 배송지 재확인 실패 — 결제하지 않음: {mask_text(str(saved.get("note") or "")[:120])}',
+                FailReason.UNKNOWN,
+            )
         if not saved.get('ok') or not shipping_matches(shipping, saved):
             raise AgentFailure(
                 'needs_ai',

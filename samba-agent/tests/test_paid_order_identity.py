@@ -266,3 +266,28 @@ def test_주문이_사이즈숫자뿐이면_상세의_색_낱말은_무시한다
     assert paid_option_matches('095+095', 'DARKGREEN · 095+095')
     assert not paid_option_matches('095+095', 'DARKGREEN · 100+100')
 
+
+
+def test_전각괄호_글자사이즈와_붙은_색이름은_맞게_본다():
+    # 실기 2026-11-26 무신사 21315231064333299 — '다크그레이 100（L 사이즈）' ↔ 'DARK GRAY · 100'
+    assert paid_option_matches('다크그레이 100（L 사이즈）', 'DARK GRAY · 100')
+    assert not paid_option_matches('다크그레이 100（L 사이즈）', 'DARK GRAY · 95')
+    assert not paid_option_matches('다크그레이 100（L 사이즈）', 'LIGHT GRAY · 100')
+
+
+def test_SSG_선물_단일상품의_상세_옵션_쇼핑백은_같은_상품으로_본다():
+    # 실기 2026-11-26 SSG 선물 758216774238208 — 주문 '대표단품 FREE' ↔ 상세 '쇼핑백'
+    assert paid_option_matches('대표단품 FREE', '쇼핑백')
+    assert not paid_option_matches('BLACK 270', '쇼핑백')
+
+
+def test_숫자_글자_사이즈는_앞에_0_붙은_상세_숫자와_같다() -> None:
+    """주문 '슬레이트 85/XS' ↔ 상세 'SLATE · 085' (2026-11-28 노스페이스 맞게 샀는데 verifier 가 멈춤)."""
+    from samba_agent.agents.order_identity import paid_option_matches
+
+    assert paid_option_matches('슬레이트 85/XS', 'SLATE · 085')
+    assert paid_option_matches('블랙 95/M', 'BLACK · 095')
+    # 숫자가 다르면 같지 않다
+    assert not paid_option_matches('슬레이트 85/XS', 'SLATE · 090')
+    # 글자가 표에 안 맞는 숫자면 이 규칙이 아니다(XS 표에 90 은 없다)
+    assert not paid_option_matches('슬레이트 90/XS', 'SLATE · 090')
