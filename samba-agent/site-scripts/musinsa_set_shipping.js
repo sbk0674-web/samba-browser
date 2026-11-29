@@ -32,13 +32,13 @@ if(!pp){
 if(!pp){out.note='배송지 팝업 못 찾음';return out;}
 await tabs.switch(pp.id);await W('배송지',6000);
 let g=await G();
-// 직배는 목록 둘째 칸을 '수정'으로 덮어쓴다 — 새 배송지 추가 금지(사용자 규칙, 2026-11-04). 둘째 칸이 없을 때만 추가
+// 직배는 목록 셋째 칸을 '수정'으로 덮어쓴다 — 1번 사무실·2번 포이즌 주소는 건드리지 않는다(사용자 2026-11-29). 새 배송지 추가 금지. 셋째 칸이 없을 때만 추가
 let edit=false;
 if(!/name=address1/.test(g.tree)){
   const ed=[...g.tree.matchAll(/^\[(\d+)\] (?:button|clickable) "수정"/gm)];
-  let m=ed[1]?[0,ed[1][1]]:g.tree.match(/^\[(\d+)\] (?:link|button) "[^"]*배송지 추가[^"]*"/m);
+  let m=ed[2]?[0,ed[2][1]]:g.tree.match(/^\[(\d+)\] (?:link|button) "[^"]*배송지 추가[^"]*"/m);
   if(!m){out.note='배송지 추가하기 링크 없음';return out;}
-  edit=!!ed[1];out.edited=edit;
+  edit=!!ed[2];out.edited=edit;
   await C(parseInt(m[1]));g=await P(/name=address1/,8000);
 }
 const nM=g.tree.match(/^\[(\d+)\] textbox name=name/m);

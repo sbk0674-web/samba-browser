@@ -5388,7 +5388,7 @@ try {
         shipping = self._fetch_shipping(a, snap)
         # 직배·선물도 같은 배송지가 이미 목록에 있으면 고른다 — 재시도마다 같은 주소가 새로 저장되던 것을 막는다
         # (실기 2026-09-27: 29CM·무신사 주소록에 같은 고객 주소가 4개 쌓임)
-        # 롯데온은 목록을 뒤지지 않고 둘째 항목을 덮어쓴다(사용자 지시 — 주소록에 고객 주소를 쌓지 않는다)
+        # 롯데온은 목록을 뒤지지 않고 셋째 항목을 덮어쓴다(사용자 지시 2026-11-29 — 1번 사무실·2번 포이즌 주소는 건드리지 않는다)
         overwrite = source_of(self.spec.name).key == 'lotteon'
         if overwrite:
             try:
@@ -5683,7 +5683,7 @@ try {
         # (실기 2026-11-05 750492699099163: 'no saved script named musinsa_save_edited' 로 무신사 구매가 멈췄다)
         if applied.get('edited') and source_of(self.spec.name).key == 'lotteon':
             self._save_edited_shipping(shipping, {**args, 'gift': bool(applied.get('gift'))})
-            self.note('배송지', '목록 둘째 칸을 덮어씀(새 배송지 추가 없음)')
+            self.note('배송지', '목록 셋째 칸을 덮어씀(새 배송지 추가 없음)')
         else:
             self._confirm_shipping(shipping, args)
         # 결제 직전 주문서 대조용 열쇠(도로명+번호) — 전체 주소는 남기지 않는다
@@ -5808,7 +5808,7 @@ try {
         self, shipping: dict[str, object], args: dict[str, object]
     ) -> dict[str, object]:
         """배송지 입력 스크립트를 한 번 돌린다."""
-        # 롯데온은 주소록에 새 배송지를 만들지 않는다 — 둘째 칸 '수정'으로 덮어쓴다(사용자 지시).
+        # 롯데온은 주소록에 새 배송지를 만들지 않는다 — 셋째 칸 '수정'으로 덮어쓴다(사용자 지시 2026-11-29: 1번 사무실·2번 포이즌 주소).
         # 수리 AI 가 '새 배송지 추가'로 고쳐 쓰지 않게 목표에 못 박는다(2026-11-04 주소록 누적)
         lotteon = source_of(self.spec.name).key == 'lotteon'
         return self.script_json(
@@ -5816,8 +5816,8 @@ try {
             args,
             goal=(
                 (
-                    '롯데온: 배송지 목록의 둘째 줄 수정 버튼으로 그 칸을 덮어쓴다. 새 배송지 추가·등록은 절대 하지 않는다 — '
-                    '둘째 줄이 없으면 error 로 멈춘다. '
+                    '롯데온: 배송지 목록의 셋째 줄 수정 버튼으로 그 칸을 덮어쓴다(1번 사무실·2번 포이즌 주소는 건드리지 않는다). 새 배송지 추가·등록은 절대 하지 않는다 — '
+                    '셋째 줄이 없으면 error 로 멈춘다. '
                     if lotteon
                     else ''
                 )
@@ -5830,7 +5830,7 @@ try {
         )
 
     def _save_edited_shipping(self, shipping: dict[str, object], args: dict[str, object]) -> None:
-        """덮어쓴 둘째 배송지를 저장하고 골라 주문서에 반영한다. 주문서에서 되읽은 값이 달라야 멈춘다."""
+        """덮어쓴 셋째 배송지를 저장하고 골라 주문서에 반영한다. 주문서에서 되읽은 값이 달라야 멈춘다."""
         self._gift_quick_saved = False
         saved = self.script_json(
             f'{source_of(self.spec.name).key}_save_edited',

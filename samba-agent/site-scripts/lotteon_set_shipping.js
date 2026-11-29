@@ -26,7 +26,7 @@ let ch=null;for(let i=0;i<10&&!add&&!ch;i++){add=await fa();if(!add)ch=await fc(
 if(!add){if(!ch)return F('chg');await C(ch.id);for(let i=0;i<8&&!add;i++){await S(800);add=await fa()}}
 if(!add)return F('add');
 }
-if(add){let ed=[];for(let i=0;i<8&&ed.length<2;i++){ed=(await E('수정')).filter(e=>B(e)&&e.text==='수정');if(ed.length<2)await S(700)}if(ed.length<2)return F('2nd-nf');add=ed[1];R.edited=true}let n=n0;if(add){await C(add.id);await S(1000);n=null}
+if(add){let ed=[];for(let i=0;i<8&&ed.length<3;i++){ed=(await E('수정')).filter(e=>B(e)&&e.text==='수정');if(ed.length<3)await S(700)}if(ed.length<3)return F('3rd-nf');add=ed[2];R.edited=true}let n=n0;if(add){await C(add.id);await S(1000);n=null}
 let nameQ=R.gift?'받는 분':'받는 분을 입력';
 for(let i=0;i<6&&!n;i++){n=L(await E(nameQ),J('textbox',/받는 분/));if(!n)await S(700)}
 if(!n)return F('nm');
