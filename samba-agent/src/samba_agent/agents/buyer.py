@@ -5627,6 +5627,12 @@ try {
         }
         if not (args.get('name') and args.get('address')):
             raise AgentFailure('needs_ai', '배송지를 받지 못했다', FailReason.UNKNOWN)
+        if source_of(self.spec.name).key == 'lotteon':
+            # 롯데온 받는 분 칸은 한글·영문·숫자만 받는다 — '천서O(이영희)' 의 괄호가 빨간 오류로 저장을 막았다
+            # (실기 2026-11-29 20261127075442). 괄호·기호를 빼고 넣는다(대조는 _norm 이 괄호를 무시해 그대로 맞는다)
+            clean_name = re.sub(r'[^가-힣A-Za-z0-9 ]', '', str(args['name'])).strip()
+            if clean_name:
+                args['name'] = clean_name
         if account:
             args['profile'] = account
         if getattr(self, '_ship_tab', ''):
