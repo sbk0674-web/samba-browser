@@ -2988,6 +2988,14 @@ try {
                 ),
                 FailReason.UNKNOWN,
             )
+        if snap.get('error') == 'seller-read-failed' and '/member/login' in str(snap.get('product_url') or ''):
+            # 판매자 칸이 아니라 롯데온 로그인 화면을 읽은 것이다(실기 2026-11-29 21315232161013299: 롯데백화점 몰 상품은
+            # 구매 진입에서 재로그인을 요구해 login/common 이 떴다). 비밀번호는 하네스가 넣지 않는다 — 사람이 주문 프로필에서 로그인한다
+            raise AgentFailure(
+                'needs_ai',
+                f'{account}: 롯데온이 구매 진입에서 로그인 화면을 띄웠다 — 주문 프로필({account})에서 사람이 로그인해야 한다(비밀번호는 하네스가 입력하지 않는다)',
+                FailReason.PERMISSION_DENIED,
+            )
         if snap.get('error') == 'seller-read-failed':
             raise AgentFailure(
                 'needs_ai',
