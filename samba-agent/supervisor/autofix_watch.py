@@ -257,7 +257,8 @@ def run_claude(order_no: str, agent: str, reason: str, category: str, attempt: i
         env = {**os.environ, 'CLAUDE_CODE_OAUTH_TOKEN': tok} if tok else dict(os.environ)
         try:
             r = subprocess.run(
-                cmd, cwd=str(ROOT), env=env, capture_output=True, text=True, encoding='utf-8', timeout=RUN_TIMEOUT_S
+                cmd, cwd=str(ROOT), env=env, capture_output=True, text=True, encoding='utf-8', timeout=RUN_TIMEOUT_S,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),  # 검은 콘솔 창이 뜨지 않게(2026-11-29)
             )
             last = (r.returncode, (r.stdout or '') + (('\n[stderr]\n' + r.stderr) if r.stderr else ''))
         except subprocess.TimeoutExpired as e:
