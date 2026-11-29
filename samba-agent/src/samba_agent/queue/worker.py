@@ -6,6 +6,7 @@ needs_ai 으로 두고 사람이 슬랙에서 승인할 때까지 기다린다(�
 
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -118,6 +119,21 @@ class Worker:
         self._pay_started: set[int] = set()
         self._pay_cards: dict[int, str] = {}
 
+    def _start_gift_drain(self, drain: Callable[[], object]) -> None:
+        """선물 별도 재검증(폰)을 백그라운드 스레드 하나로 돌린다. 이미 돌고 있으면 새로 시작하지 않는다."""
+        thread = getattr(self, '_gift_drain_thread', None)
+        if thread is not None and thread.is_alive():
+            return
+
+        def _run() -> None:
+            try:
+                drain()
+            except Exception:  # noqa: BLE001 — 구매 큐를 다시 실행하지 않는다
+                _log.exception('선물 별도 재검증 실패 — 대기 유지')
+
+        self._gift_drain_thread = threading.Thread(target=_run, name='gift-drain', daemon=True)
+        self._gift_drain_thread.start()
+
     def tick(self) -> Job | None:
         """queued 1건을 집어 끝까지(또는 승인 대기까지) 돌린다. 없으면 None."""
         if self.d.ready is not None and not self.d.ready():
@@ -126,10 +142,10 @@ class Worker:
         # 구매를 집기 전에 기한이 된 수락 1건을 먼저 처리한다
         drain = getattr(self.d.after_done, 'drain', None)
         if not self.d.dry_run and callable(drain):
-            try:
-                drain()
-            except Exception:  # noqa: BLE001 — 구매 큐를 다시 실행하지 않는다
-                _log.exception('선물 별도 재검증 실패 — 대기 유지')
+            # 폰 화면 조작(adb)은 한 번에 5분 넘게 걸린다 — 같은 스레드에서 돌리면 그동안 구매 큐가 통째로 멈춘다
+            # (실기 2026-11-29 16:07~: 대기 7건이 폰 선물 수락 재확인 뒤에 줄을 섰다, 사용자 "언제 주문처리할래").
+            # 별도 스레드 하나에서 돌리고 구매는 바로 이어 간다. 폰이 이미 쓰이는 중이면 이번 회차는 건너뛴다
+            self._start_gift_drain(drain)
         job = self.d.queue.claim()
         if job is None:
             if self.d.operator_drain is not None:

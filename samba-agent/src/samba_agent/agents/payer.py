@@ -33,6 +33,7 @@ from samba_agent.agents.order_identity import (
 from samba_agent.export.desktop import toast
 from samba_agent.failures import FailReason
 from samba_agent.ops.masking import mask_text
+from samba_agent.queue import pay_guard
 from samba_agent.sources import default_sources
 from samba_agent.wave.client import WaveClient, WaveError
 
@@ -2634,7 +2635,57 @@ class PayerAgent(AgentBase):
             evidence=tuple(self.evidence),
         )
 
+    # 결제를 시작하기 전에 실패했다고 아는 사유 — 이 글이 보이면 시도 기록을 '미결제 확정'으로 바로 푼다(그 밖의 실패는 잠금을 유지한다)
+    _UNPAID_REASON_WORDS = (
+        '결제창을 열지 못했다',
+        'order form mismatch',
+        'no checkout tab',
+        'multiple checkout tabs',
+        '카카오페이 승인',
+        '결제 가능한 수단이 없다',
+        '주문서가 이 주문과 다르다',
+        '주문서의 받는 분 주소가 주문 주소와 다르다',
+    )
+
     def _pay(self, a: Assignment) -> AgentResult:
+        """결제 단계 — 결제 시도 기록(pay_guard)으로 중복 결제를 구조적으로 막는다."""
+        self._pay_attempt_id = 0
+        try:
+            result = self._pay_unguarded(a)
+        except AgentFailure as e:
+            attempt = int(getattr(self, '_pay_attempt_id', 0) or 0)
+            if attempt and any(w in str(e.reason) for w in self._UNPAID_REASON_WORDS):
+                pay_guard.resolve(attempt, 'unpaid_confirmed', note=str(e.reason)[:120])
+            raise
+        attempt = int(getattr(self, '_pay_attempt_id', 0) or 0)
+        if attempt:
+            pay_guard.resolve(
+                attempt,
+                'paid',
+                source_order_no=str(result.payload.get('source_order_no') or '') or None,
+                note='결제 완료 화면 확인',
+            )
+        return result
+
+    def _record_pay_attempt(self, a: Assignment) -> None:
+        """결제 버튼을 누르는 스크립트를 부르기 직전 — 주문번호 단위로 시도를 남긴다(실제 결제만, dry_run 제외)."""
+        if a.dry_run:
+            return
+        try:
+            self._pay_attempt_id = pay_guard.record_attempt(
+                a.order.order_no,
+                a.order.wave_id,
+                account=a.handoff.get('account'),
+                source=a.order.source,
+                product=a.order.sku,
+                option=a.order.option,
+                amount=a.handoff.get('pay_amount') or a.handoff.get('cost'),
+            )
+        except Exception as exc:  # noqa: BLE001 — 기록 실패로 결제를 막지는 않되 반드시 알린다
+            self.note('결제 시도 기록', f'기록 실패(무시하지 않고 알림): {str(exc)[:80]}')
+            toast('결제 시도 기록 실패', f'{a.order.order_no}: {str(exc)[:60]}')
+
+    def _pay_unguarded(self, a: Assignment) -> AgentResult:
         self.evidence = []
         if self.gift_only and a.handoff.get('order_type') != 'gift':
             raise AgentFailure(
@@ -2845,6 +2896,7 @@ class PayerAgent(AgentBase):
                     )
             except AgentFailure:
                 self._lpoint = 0
+        self._record_pay_attempt(a)  # 결제 버튼을 누르는 스크립트 직전 — 이 뒤로는 돈이 나갈 수 있다
         raw_enter = self.tool(
             'run_script', name=script, args=json.dumps(payload, ensure_ascii=False)
         )

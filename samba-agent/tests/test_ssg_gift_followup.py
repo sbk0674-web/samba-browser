@@ -135,6 +135,7 @@ def test_pending_is_present_before_callback_and_retries_on_idle_tick(tmp_path):
     clock[0] += 3600
     source['gift_accepted'] = True
     assert worker.tick() is None  # object graph cannot be invoked
+    worker._gift_drain_thread.join(10)  # 폰 재검증은 별도 스레드에서 돈다(구매 큐를 막지 않는다)
     assert q.get_by_id(job.id).options[GIFT_FOLLOWUP_KEY]['state'] == 'verified'
 
 

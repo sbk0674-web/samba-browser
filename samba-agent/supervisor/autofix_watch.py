@@ -35,6 +35,8 @@ LOG_FILE = ROOT / 'supervisor' / 'autofix_log.jsonl'
 RUN_DIR = ROOT / 'supervisor' / 'autofix_runs'
 LOCK_FILE = ROOT / 'supervisor' / 'autofix.lock'
 
+from samba_agent.queue import pay_guard  # noqa: E402
+
 SETTLE_S = 90  # 잡이 멈춘 뒤 이만큼 지나야 손댄다(하네스가 스스로 재시도·마무리하는 시간)
 LOOKBACK_H = 6  # 이 시간 안에 멈춘 잡만 본다
 MAX_ATTEMPTS_PER_ORDER = 1  # 최강 모델·최대 추론으로 한 번 해 보고 실패하면 포기하고 보고한다(사용자 2026-11-29)
@@ -136,6 +138,8 @@ def pick_candidate(state: dict):
         agent, reason = last_reason(edb, jid)
         if not reason or any(w in reason for w in USER_DECISION_WORDS):
             continue
+        if pay_guard.unresolved(order_no, wave_id):
+            continue  # 결제 시도가 풀리지 않은 주문은 수리·재큐하지 않는다(중복 결제 방지)
         if wave is None:
             wave = make_wave(load_settings())
         try:

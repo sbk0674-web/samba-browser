@@ -19,6 +19,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+from samba_agent.queue import pay_guard
+
 from samba_agent.failures import FailReason
 
 JobState = Literal['queued', 'running', 'done', 'failed', 'needs_ai', 'cancelled']
@@ -129,6 +131,7 @@ class JobQueue:
         self._db.execute('PRAGMA busy_timeout=5000')
         self._migrate_legacy()
         self._db.executescript(_SCHEMA)
+        self._db.execute(pay_guard.SCHEMA_SQL)  # 결제 시도 기록 표(중복 결제 구조 방지)
         self._db.execute("UPDATE jobs SET state='needs_ai' WHERE state='needs_human'")
         # 실행기가 도중에 죽었다면 running 인 행이 남는다. 결제 진행 중이던 행은
         # 다시 집으면 재결제가 되므로(리뷰 지적 — Critical 2) 사람에게 넘긴다.
@@ -285,6 +288,8 @@ class JobQueue:
             # {"since": "2026-11-15T15:00:00+00:00"} 이 있으면 그 시각 이후에 받은 주문을 먼저, 그 안에서는 오래된 순.
             # 파일이 없거나 읽지 못하면 예전처럼 가장 오래된 주문부터
             since = _priority_since(self.path)
+            # 결제 시도가 풀리지 않은 주문은 실행하지 않는다 — 매입처 결제 여부를 확인해야 한다(중복 결제 구조 방지, 사용자 2026-11-29)
+            self._db.execute(pay_guard.BLOCK_QUEUED_SQL, (_now(),))
             row = self._db.execute(
                 "SELECT * FROM jobs WHERE state='queued' "
                 + scope_sql +
