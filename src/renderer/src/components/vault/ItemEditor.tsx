@@ -243,6 +243,13 @@ export function ItemEditor({
   const tabHost = normalizeHost(activeTab?.url ?? '')
   const tabUrl = activeTab?.url ?? ''
 
+  // 계정 '편집'은 item 없이 account 만 넘겨 열린다 — 그 계정의 로그인 항목에서 기존 비밀번호를 읽어 보여 준다
+  // (저장은 예전처럼 id 없이 보내 메인이 계정의 로그인 항목에 합친다)
+  const accountLoginItem =
+    !item && account && isAccountForm
+      ? itemsByAccount[String(account.id)]?.find((i) => i.type === 'login')
+      : undefined
+  const secretSource = item ?? accountLoginItem
   const [values, setValues] = useState<Record<string, string>>(() =>
     initialValues(item ?? templateItem, itemType)
   )
@@ -263,12 +270,12 @@ export function ItemEditor({
   // 눈 버튼으로 보기/숨김을 바꾼다. 읽기에 실패하면(잠김 등) 빈 칸 = 기존 값 유지로 남는다.
   // 읽는 사이에 사용자가 이미 친 값은 덮어쓰지 않는다
   useEffect(() => {
-    if (!item) return
+    if (!secretSource) return
     let alive = true
-    for (const section of item.sections) {
+    for (const section of secretSource.sections) {
       for (const field of section.fields) {
         if (field.kind !== 'secret') continue
-        void reveal(item.id, field.key).then((secret) => {
+        void reveal(secretSource.id, field.key).then((secret) => {
           if (!alive || !secret) return
           setValues((prev) => (prev[field.key] ? prev : { ...prev, [field.key]: secret }))
         })
