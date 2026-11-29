@@ -6,7 +6,7 @@ r"""autofix_watch.py — 멈춘 주문을 Claude 가 고치고 재큐한다(일�
   python supervisor/autofix_watch.py --status              # 지금 도는 것·최근 결과
 
 하는 일: 일본 주문만 거부하고 나머지는 전부(마진 미달·품절은 판정 검증) → `claude -p` 로 원인 찾기 → 코드 수정 →
-시험 → 안전 재시작 → 재큐. 같은 주문은 최대 6번(앞 시도 결과를 알려 주고 다른 방법을 쓰게 한다), 하루 40번. 결과는 supervisor/autofix_log.jsonl.
+시험 → 안전 재시작 → 재큐. 같은 주문은 1번만(최강 모델로 실패하면 포기하고 보고 — andrew 가 사장님께 알린다), 하루 40번. 결과는 supervisor/autofix_log.jsonl.
 andrew 의 재큐·재시작과 겹치지 않게 잠금(autofix.lock)을 쓴다 — 도는 동안 requeue_safe 는 거부한다.
 
 끄는 법: supervisor\AUTOFIX_OFF 파일을 만든다(지우면 시킬 수 있다). 푸시는 하지 않는다("푸시"는 사용자만).
@@ -37,7 +37,7 @@ LOCK_FILE = ROOT / 'supervisor' / 'autofix.lock'
 
 SETTLE_S = 90  # 잡이 멈춘 뒤 이만큼 지나야 손댄다(하네스가 스스로 재시도·마무리하는 시간)
 LOOKBACK_H = 6  # 이 시간 안에 멈춘 잡만 본다
-MAX_ATTEMPTS_PER_ORDER = 6  # 2번 실패해도 계속 고친다(사용자 2026-11-29) — 무한 반복만 막는 상한
+MAX_ATTEMPTS_PER_ORDER = 1  # 최강 모델·최대 추론으로 한 번 해 보고 실패하면 포기하고 보고한다(사용자 2026-11-29)
 RETRY_GAP_MIN = 10  # 같은 주문 재시도 간격
 MAX_RUNS_PER_DAY = 40
 RUN_TIMEOUT_S = 60 * 60
@@ -191,8 +191,9 @@ PROMPT = """당신은 삼바웨이브 주문 하네스(samba-agent)의 자동 �
 - 앞선 시도가 있었다면 같은 수정을 반복하지 마라. 앞 시도의 로그(supervisor/autofix_runs/)를 읽고 왜 안 됐는지 확인한 뒤 다른 원인·다른 방법으로 고친다. 그래도 사람이 정해야 하는 일이면 RESULT: needs_user 로 이유를 쓴다.
 
 [끝낼 때]
+한 번에 끝낸다 — 이번이 유일한 시도다. 못 고치면 억지로 반복하지 말고 포기하고 아래처럼 보고한다(원인으로 확인한 것·시도한 것·막힌 곳을 SUMMARY 에).
 마지막 두 줄을 정확히 이렇게 쓴다(한 줄씩):
-RESULT: fixed_requeued | needs_user | not_fixed
+RESULT: fixed_requeued | genuine_cancel | needs_user | not_fixed
 SUMMARY: <원인과 고친 것을 초등학생도 알게 한두 문장, 숫자는 천 단위 콤마>
 """
 
