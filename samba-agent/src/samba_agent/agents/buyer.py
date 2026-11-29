@@ -180,6 +180,28 @@ def road_key(address: object) -> str:
     return f'{m.group(1)}{m.group(2)}'.replace(' ', '') if m else ''
 
 
+# 포이즌 수령지(인천 서구 원창동 488 로지스허브) — 행정구역 개편(서해구)으로 도로명이 '원석로 196' 이 됐다.
+# 삼바 주문은 옛 지번(원창동 488)으로, 롯데온 등 사이트는 새 도로명(원석로 196)으로 보여 같은 곳인데 대조에서 걸렸다
+# (사용자 2026-11-29: 미리 반영). 아래 열쇠 쌍은 같은 곳이다 — 주문서·되읽기 대조에서 둘 다 받아 준다
+_ROAD_ALIASES = (('원창동488', '원석로196'),)
+
+
+def road_key_variants(key: str) -> set[str]:
+    """도로명 열쇠와 같은 곳을 뜻하는 다른 표기까지 모은 집합(없으면 자기 자신뿐). 빈 열쇠는 빈 집합."""
+    if not key:
+        return set()
+    out = {key}
+    for old, new in _ROAD_ALIASES:
+        if key in (old, new):
+            out |= {old, new}
+    return out
+
+
+def key_in_text(key: str, text: str) -> bool:
+    """열쇠(또는 같은 곳의 다른 표기)가 공백 없는 글 안에 보이는가."""
+    return any(k in text for k in road_key_variants(key))
+
+
 def shipping_for_source(shipping: dict[str, object], source: str) -> dict[str, object]:
     if source.lower() == 'lotteon':
         # 롯데온 배송지 목록은 받는 분 이름을 띄어쓰기 없는 한 덩어리로만 읽는다 — 'Mike Jackson' 은 끝 단어만 읽혀
@@ -327,7 +349,7 @@ def shipping_matches(expected: dict[str, object], applied: dict[str, object]) ->
     rk_e, rk_a = road_key(expected.get('address')), road_key(applied.get('address'))
     if (
         rk_e
-        and rk_e == rk_a
+        and rk_a in road_key_variants(rk_e)
         and re.search(r'\d', rk_e)
         and (not exp_d or not app_d or exp_d & app_d)
     ):
@@ -5733,7 +5755,7 @@ try {
             )
             if getattr(self, '_gift_quick_saved', False):
                 pass  # 선물 '빠른 선물' 주문서는 주소 칸이 없거나 비어 있다 — 위 저장 확인이 이미 이름·주소를 되읽어 맞췄다
-            elif m is None or (self._ship_key not in seen and not jibun_ok and not bld_ok):
+            elif m is None or (not key_in_text(self._ship_key, seen) and not jibun_ok and not bld_ok):
                 raise AgentFailure(
                     'needs_ai',
                     '주문서 배송정보에 고객 주소가 안 들어갔다(배송지 창 저장 안 됨) — 결제하지 않음',

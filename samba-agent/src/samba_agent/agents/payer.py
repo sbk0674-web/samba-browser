@@ -20,6 +20,7 @@ from samba_agent.agents.buyer import (
     OFFICE_SHIPPING,
     address_districts,
     product_no_of,
+    key_in_text,
     road_key,
     size_letters,
 )
@@ -1662,7 +1663,7 @@ class PayerAgent(AgentBase):
             if m:
                 flat = m.group(1)
             roads = re.findall(r'[가-힣A-Za-z0-9.]+(?:로|길)\d+(?:-\d+)?', flat)
-            if (roads or m) and ship_key not in flat:
+            if (roads or m) and not key_in_text(ship_key, flat):
                 raise AgentFailure(
                     'needs_ai',
                     '주문서의 받는 분 주소가 주문 주소와 다르다 — 결제하지 않음(배송지 다시 확인)',
@@ -2363,7 +2364,7 @@ class PayerAgent(AgentBase):
             office = road_key(OFFICE_SHIPPING.get('address'))
             kind = str(a.handoff.get('order_type') or a.order.order_type or '')
             if kind != 'kkadaegi' and want and want != office:
-                if office and office in flat_done and want not in flat_done:
+                if office and office in flat_done and not key_in_text(want, flat_done):
                     ship_mismatch = True
             if ship_mismatch:
                 self.note('완료 화면 배송지', '고객 주소 없음·사무실 주소 보임 — 오배송 의심')
@@ -2371,7 +2372,7 @@ class PayerAgent(AgentBase):
                     '오배송 의심',
                     f'{a.order.order_no}: 주문완료 화면 배송지가 고객 주소가 아니다(사무실)',
                 )
-            elif want and want in flat_done:
+            elif want and key_in_text(want, flat_done):
                 self.note('완료 화면 배송지', '고객 주소 일치')
         except AgentFailure as e:
             self.note('완료 화면 배송지', f'읽기 실패: {e.reason[:60]}')

@@ -1,12 +1,15 @@
-r"""autofix_watch.py — 결제 전에 멈춘 주문(쿠폰·옵션·주소 등)을 Claude 가 바로 고치고 재큐한다.
+r"""autofix_watch.py — 결제 전에 멈춘 주문(쿠폰·옵션·주소 등)을 Claude 가 고치고 재큐한다. **andrew 가 시킬 때만** 돈다.
 
-예약 작업이 2분마다 1회 실행한다(한 번에 주문 1건). 하는 일:
-  1. 멈춘 잡(needs_ai·failed) 중 '결제 전' 사유만 고른다 — 결제 후·결제 미확정·일본·로그인·마진·확정 품절은 건드리지 않는다.
-  2. `claude -p` 로 Claude 를 실행해 원인 찾기 → 코드 수정 → 시험 → 안전 재시작 → 재큐까지 시킨다.
-  3. 같은 주문은 최대 2번, 하루 12번까지만 시도한다. 결과는 supervisor/autofix_log.jsonl 에 남긴다.
+스스로 돌지 않는다(예약 작업 없음). andrew 가 `samba_check\autofix_run.py <삼바 주문번호>` 로 한 건씩 시킨다.
+  python supervisor/autofix_watch.py --candidates          # 시킬 만한 주문 목록만 본다(읽기 전용)
+  python supervisor/autofix_watch.py <삼바 주문번호>        # 그 주문 1건을 고친다(오래 걸린다 — 백그라운드로 띄울 것)
+  python supervisor/autofix_watch.py --status              # 지금 도는 것·최근 결과
 
-끄는 법: supervisor\AUTOFIX_OFF 파일을 만든다(지우면 다시 켜진다).
-푸시는 하지 않는다(사용자가 "푸시"라고 해야만 한다).
+하는 일: 결제 전 사유만(결제 후·결제 미확정·일본·로그인·마진·확정 품절은 거부) → `claude -p` 로 원인 찾기 → 코드 수정 →
+시험 → 안전 재시작 → 재큐. 같은 주문은 최대 2번, 하루 12번. 결과는 supervisor/autofix_log.jsonl.
+andrew 의 재큐·재시작과 겹치지 않게 잠금(autofix.lock)을 쓴다 — 도는 동안 requeue_safe 는 거부한다.
+
+끄는 법: supervisor\AUTOFIX_OFF 파일을 만든다(지우면 시킬 수 있다). 푸시는 하지 않는다("푸시"는 사용자만).
 """
 
 import datetime as dt
@@ -227,24 +230,69 @@ def run_claude(order_no: str, agent: str, reason: str, category: str, attempt: i
     return last
 
 
+def list_candidates(state: dict) -> list[tuple]:
+    """시킬 만한 주문 전부(읽기 전용)."""
+    out: list[tuple] = []
+    seen_state = json.loads(json.dumps(state))
+    for _ in range(20):
+        c = pick_candidate(seen_state)
+        if not c:
+            break
+        out.append(c)
+        seen_state.setdefault('orders', {})[c[0]] = {'attempts': 99}
+    return out
+
+
+def status() -> None:
+    held = LOCK_FILE.exists()
+    print('잠금(자동 수리 도는 중):', '예' if held else '아니오', '| 꺼짐 스위치:', '켜짐(시킬 수 없다)' if OFF_FILE.exists() else '꺼짐(시킬 수 있다)')
+    try:
+        lines = LOG_FILE.read_text(encoding='utf-8').strip().split('\n')[-6:]
+    except OSError:
+        lines = []
+    for ln in lines:
+        try:
+            e = json.loads(ln)
+            print(' ', e.get('at', '')[:19], e.get('event'), e.get('order_no'), e.get('result', ''), (e.get('summary') or e.get('reason') or '')[:100])
+        except ValueError:
+            pass
+
+
 def main() -> int:
-    if OFF_FILE.exists():
-        return 0
-    RUN_DIR.mkdir(exist_ok=True)
+    args = sys.argv[1:]
     state = load_json(STATE_FILE, {})
+    if args and args[0] == '--status':
+        status()
+        return 0
+    if args and args[0] == '--candidates':
+        for order_no, _jid, agent, reason, category in list_candidates(state):
+            print(f'{order_no} | {category} | {agent} | {reason[:120]}')
+        return 0
+    if not args:
+        print('사용법: autofix_watch.py <삼바 주문번호> | --candidates | --status')
+        return 2
+    order_no = args[0]
+    if OFF_FILE.exists():
+        print('거부: 자동 수리가 꺼져 있다(supervisor\\AUTOFIX_OFF) — 사용자가 켜야 한다')
+        return 3
+    RUN_DIR.mkdir(exist_ok=True)
     today = (now_utc() + dt.timedelta(hours=9)).strftime('%Y-%m-%d')
     if state.get('day') != today:
         state['day'], state['runs'] = today, 0
     if state.get('runs', 0) >= MAX_RUNS_PER_DAY:
-        return 0
+        print('거부: 오늘 시도 한도(12번)를 넘었다')
+        return 3
+    cand = next((c for c in list_candidates(state) if c[0] == order_no), None)
+    if not cand:
+        print('거부: 이 주문은 자동 수리 대상이 아니다(결제 후·결제 미확정·일본·로그인·마진·확정 품절·이미 2번 시도 등). --candidates 로 확인')
+        return 3
+    if code_recently_edited():
+        print('거부: 최근 10분 안에 다른 세션이 코드를 고쳤다 — 잠시 뒤 다시')
+        return 3
     if not acquire_lock():
-        return 0
+        print('거부: 다른 자동 수리가 돌고 있다')
+        return 3
     try:
-        if code_recently_edited():
-            return 0
-        cand = pick_candidate(state)
-        if not cand:
-            return 0
         order_no, jid, agent, reason, category = cand
         rec = state.setdefault('orders', {}).setdefault(order_no, {'attempts': 0})
         rec['attempts'] += 1

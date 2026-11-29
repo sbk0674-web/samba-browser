@@ -2644,3 +2644,24 @@ def _legacy_order_type_rules(request, monkeypatch):
     import samba_agent.agents.buyer as buyer_mod
 
     monkeypatch.setattr(buyer_mod, 'ships_direct_always', lambda source_key, seller: False)
+
+
+def test_포이즌_수령지_옛지번과_새도로명은_같은_곳이다():
+    """인천 서구 원창동 488 로지스허브 = 서해구 원석로 196(행정구역 개편, 사용자 2026-11-29) — 대조에서 걸리지 않는다."""
+    from samba_agent.agents.buyer import key_in_text, road_key, road_key_variants, shipping_matches
+
+    old = {
+        'name': 'POIZON KR',
+        'address': '인천광역시 서구 원창동 488',
+        'address_detail': '로지스허브 9층910호',
+    }
+    new = {'name': 'POIZON KR', 'address': '인천 서해구 원석로 196', 'address_detail': '9층910호'}
+    assert shipping_matches(old, new)
+    assert shipping_matches(new, old)
+    assert road_key_variants(road_key(old['address'])) == {'원창동488', '원석로196'}
+    assert key_in_text('원창동488', '배송정보인천서해구원석로1969층910호')
+    assert key_in_text('원석로196', '배송정보인천서구원창동488')
+    # 다른 건물은 여전히 다르다
+    other = {'name': 'POIZON KR', 'address': '인천 서해구 원석로 197', 'address_detail': '9층910호'}
+    assert not shipping_matches(old, other)
+    assert not key_in_text('원창동488', '배송정보인천서해구원석로197')
