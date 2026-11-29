@@ -170,6 +170,14 @@ def looks_already_paid(list_tabs_output: str, page: str, host: str | None = None
     모든 결제가 멈췄다(실기 2026-09-27: ABC 주문 완료 탭 하나로 무신사 5건 pay_interrupted).
     """
     urls = re.findall(r'https?://[^\s"<>]+', list_tabs_output or '')
+    try:
+        tabs = json.loads(list_tabs_output or '')
+    except ValueError:
+        tabs = None
+    if isinstance(tabs, list):
+        # 다른 레인(사람·다른 세션·진단)이 연 탭은 보지 않는다 — 사람이 열어 둔 지난 주문 완료 탭 때문에 결제 전 카카오페이
+        # QR 화면을 '이미 결제됨'으로 오판해 멈췄다(실기 2026-11-29 3485200516 2914928204, 주문내역엔 없음)
+        urls = [str(t.get('url') or '') for t in tabs if isinstance(t, dict) and not t.get('lane')]
     if host:
         urls = [u for u in urls if host in u.split('/')[2]]
     if any(_PAID_URL_RE.search(u) for u in urls):

@@ -57,3 +57,18 @@ def test_결제_비밀번호를_넣지_않은_결제앱_로그인_실패는_미�
     # 불확실한 사유(주문내역을 먼저 봐야 하는 경우)는 여전히 잠근다
     uncertain = '카카오페이 결제창이 안 떠 폰으로 결제요청을 못 보냈다 — 결제 안 됨(재결제 전 주문내역 확인)'
     assert not any(w in uncertain for w in PayerAgent._UNPAID_REASON_WORDS)
+
+
+def test_다른_레인의_주문완료_탭으로_이미_결제됨을_오판하지_않는다():
+    """사람·진단 레인이 열어 둔 지난 주문 완료 탭 때문에 결제 전 화면을 '이미 결제됨'으로 멈추지 않는다(2026-11-29 스트럭처)."""
+    import json
+
+    from samba_agent.agents.payer import looks_already_paid
+
+    other_lane = json.dumps([
+        {'id': 'a', 'url': 'https://www.lotteon.com/p/order/complete/1', 'lane': 'claude-diag-lotteon'},
+        {'id': 'b', 'url': 'https://online-payment.kakaopay.com/bridge/pc/pg/one-time/payment/x'},
+    ])
+    assert looks_already_paid(other_lane, 'QR결제 카톡결제', 'lotteon.com') is False
+    own = json.dumps([{'id': 'a', 'url': 'https://www.lotteon.com/p/order/complete/1'}])
+    assert looks_already_paid(own, '', 'lotteon.com') is True
