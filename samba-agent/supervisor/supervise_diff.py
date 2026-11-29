@@ -230,6 +230,28 @@ def main() -> int:
         if r['cat'] == 'PAY_UNKNOWN' and r not in new and r not in changed and not args.full:
             print(f'[긴급 유지] {r["order_no"]} 결제 여부 미확정 — 재결제 금지')
 
+    # 자동 수리(Claude)가 포기한 주문 — 정기보고에 따로 쓴다(사장님 2026-11-29). 그 주문의 잡이 아직 열려 있는 동안 매번 나온다
+    try:
+        log_path = Path(__file__).resolve().parent / 'autofix_log.jsonl'
+        last: dict[str, dict] = {}
+        for ln in log_path.read_text(encoding='utf-8').splitlines():
+            try:
+                e = json.loads(ln)
+            except ValueError:
+                continue
+            if e.get('event') == 'done':
+                last[str(e.get('order_no'))] = e
+        open_orders = {r['order_no'] for r in rows}
+        failed = [
+            e for o, e in last.items() if o in open_orders and e.get('result') not in ('fixed_requeued', 'genuine_cancel')
+        ]
+        if (Path(__file__).resolve().parent / 'autofix.lock').exists():
+            print('[수리 중] 자동 수리(Claude)가 돌고 있다 — 끝나면 결과를 보고한다')
+        for e in failed:
+            print(f'[수리 실패] {e["order_no"]} — 최강 모델로 1번 수리했으나 {e.get("result")}: {str(e.get("summary") or "")[:160]} → 사장님이 보셔야 한다')
+    except OSError:
+        pass
+
     if args.close_stale:
         w_db = sqlite3.connect('jobs.sqlite')
         closed = []
