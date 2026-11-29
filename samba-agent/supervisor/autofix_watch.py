@@ -6,7 +6,7 @@ r"""autofix_watch.py — 결제 전에 멈춘 주문(쿠폰·옵션·주소 등)
   python supervisor/autofix_watch.py --status              # 지금 도는 것·최근 결과
 
 하는 일: 결제 전 사유만(결제 후·결제 미확정·일본·로그인·마진·확정 품절은 거부) → `claude -p` 로 원인 찾기 → 코드 수정 →
-시험 → 안전 재시작 → 재큐. 같은 주문은 최대 2번, 하루 12번. 결과는 supervisor/autofix_log.jsonl.
+시험 → 안전 재시작 → 재큐. 같은 주문은 최대 6번(앞 시도 결과를 알려 주고 다른 방법을 쓰게 한다), 하루 40번. 결과는 supervisor/autofix_log.jsonl.
 andrew 의 재큐·재시작과 겹치지 않게 잠금(autofix.lock)을 쓴다 — 도는 동안 requeue_safe 는 거부한다.
 
 끄는 법: supervisor\AUTOFIX_OFF 파일을 만든다(지우면 시킬 수 있다). 푸시는 하지 않는다("푸시"는 사용자만).
@@ -37,9 +37,9 @@ LOCK_FILE = ROOT / 'supervisor' / 'autofix.lock'
 
 SETTLE_S = 90  # 잡이 멈춘 뒤 이만큼 지나야 손댄다(하네스가 스스로 재시도·마무리하는 시간)
 LOOKBACK_H = 6  # 이 시간 안에 멈춘 잡만 본다
-MAX_ATTEMPTS_PER_ORDER = 2
-RETRY_GAP_MIN = 20  # 같은 주문 재시도 간격
-MAX_RUNS_PER_DAY = 12
+MAX_ATTEMPTS_PER_ORDER = 6  # 2번 실패해도 계속 고친다(사용자 2026-11-29) — 무한 반복만 막는 상한
+RETRY_GAP_MIN = 10  # 같은 주문 재시도 간격
+MAX_RUNS_PER_DAY = 40
 RUN_TIMEOUT_S = 40 * 60
 ALLOWED_CATEGORIES = {'OPTION', 'OTHER'}
 PAY_WORDS = ('결제 여부 미확정', '재결제 금지', '결제 완료', '결제 성공')
@@ -158,6 +158,7 @@ PROMPT = """당신은 삼바웨이브 주문 하네스(samba-agent)의 자동 �
 - 분류: {category}
 - 마지막 사유: {reason}
 - 이번이 {attempt}번째 시도다(최대 {max_attempts}번).
+- 앞선 시도 결과(있으면): {previous}
 
 [먼저 읽을 것]
 1. supervisor/SUPERVISOR.md 전체 — 규칙·금지·함정이 다 들어 있다. 어기지 마라.
@@ -179,7 +180,7 @@ PROMPT = """당신은 삼바웨이브 주문 하네스(samba-agent)의 자동 �
 - 결제 여부가 불확실하면(소싱 번호·결제 완료 기록이 하나라도 보이면) 아무것도 재큐하지 말고 RESULT: needs_user.
 - 실제로 품절이거나 사람이 정해야 하는 일이면 코드를 억지로 고치지 말고 RESULT: needs_user.
 - 하네스 계정·레인(탭)에서 하네스가 도는 중에 시험하기(3번의 hold_on 없이는 금지).
-- 같은 원인으로 이미 고쳤는데 또 같은 곳에서 멈췄다면 같은 수정을 반복하지 말고 RESULT: needs_user 로 이유를 쓴다.
+- 앞선 시도가 있었다면 같은 수정을 반복하지 마라. 앞 시도의 로그(supervisor/autofix_runs/)를 읽고 왜 안 됐는지 확인한 뒤 다른 원인·다른 방법으로 고친다. 그래도 사람이 정해야 하는 일이면 RESULT: needs_user 로 이유를 쓴다.
 
 [끝낼 때]
 마지막 두 줄을 정확히 이렇게 쓴다(한 줄씩):
@@ -188,7 +189,7 @@ SUMMARY: <원인과 고친 것을 초등학생도 알게 한두 문장, 숫자�
 """
 
 
-def run_claude(order_no: str, agent: str, reason: str, category: str, attempt: int) -> tuple[int, str]:
+def run_claude(order_no: str, agent: str, reason: str, category: str, attempt: int, previous: str = '') -> tuple[int, str]:
     from samba_agent.llm.auth import fallback_tokens  # noqa: PLC0415
 
     prompt = PROMPT.format(
@@ -197,6 +198,7 @@ def run_claude(order_no: str, agent: str, reason: str, category: str, attempt: i
         category=category,
         reason=reason[:700],
         attempt=attempt,
+        previous=previous or '없음(첫 시도)',
         max_attempts=MAX_ATTEMPTS_PER_ORDER,
     )
     tokens = fallback_tokens()
@@ -280,7 +282,7 @@ def main() -> int:
     if state.get('day') != today:
         state['day'], state['runs'] = today, 0
     if state.get('runs', 0) >= MAX_RUNS_PER_DAY:
-        print('거부: 오늘 시도 한도(12번)를 넘었다')
+        print('거부: 오늘 시도 한도(40번)를 넘었다')
         return 3
     cand = next((c for c in list_candidates(state) if c[0] == order_no), None)
     if not cand:
@@ -300,12 +302,13 @@ def main() -> int:
         state['runs'] = state.get('runs', 0) + 1
         STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
         log({'event': 'start', 'order_no': order_no, 'category': category, 'agent': agent, 'reason': reason[:200], 'attempt': rec['attempts']})
-        rc, out = run_claude(order_no, agent, reason, category, rec['attempts'])
+        rc, out = run_claude(order_no, agent, reason, category, rec['attempts'], ' / '.join(rec.get('history', [])[-3:]))
         stamp = (now_utc() + dt.timedelta(hours=9)).strftime('%Y%m%d-%H%M%S')
         (RUN_DIR / f'{stamp}-{re.sub(r"[^0-9A-Za-z:_-]", "_", order_no)}.txt').write_text(out, encoding='utf-8')
         result = (re.findall(r'^RESULT:\s*(\S+)', out, re.M) or ['unknown'])[-1]
         summary = (re.findall(r'^SUMMARY:\s*(.+)$', out, re.M) or [''])[-1]
         rec['result'] = result
+        rec.setdefault('history', []).append(f'{rec["attempts"]}번째 {result}: {summary[:120]}')
         STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
         log({'event': 'done', 'order_no': order_no, 'rc': rc, 'result': result, 'summary': summary[:300]})
         print(f'{order_no}: {result} {summary[:120]}')
