@@ -38,6 +38,9 @@ def _identity_address_key(value: object) -> str:
     # Preserve separate numeric components when a site gives one combined address.
     # Removing all spaces turns "47 401동" into "47401동" and breaks digit boundaries.
     raw = re.sub(r'\([^)]*\)', ' ', str(value or ''))
+    # 포이즌 수령지는 삼바에 옛 지번(인천 서구 원창동 488 로지스허브)으로, 롯데온 등은 새 도로명(서해구 원석로 196)으로 보인다
+    # (행정구역 개편 — 사용자 2026-11-29, 실기 21315232161013299 미즈노: 맞게 배송됐는데 주소 불일치로 멈춤). 같은 곳으로 맞춘다
+    raw = re.sub(r'원창동\s*488(?!\d|-)\s*', '원석로 196 ', raw).replace('로지스허브', ' ')
     # A province's full name and abbreviation describe the same visible address.
     # Match complete province words; room, road and city checks remain unchanged.
     raw = _PROVINCE_WORD.sub(lambda m: _PROVINCE_SHORT_NAMES[m[1]], raw)

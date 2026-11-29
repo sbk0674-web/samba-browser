@@ -2676,3 +2676,14 @@ def test_포이즌_수령지는_기존_주소록_칸을_고른다():
     assert is_poizon_destination({'name': '홍길동', 'address': '인천 서해구 원석로 196'})
     assert not is_poizon_destination({'name': '홍길동', 'address': '서울 중구 세종대로 110'})
     assert not is_poizon_destination({'name': '', 'address': ''})
+
+
+def test_검증기는_포이즌_옛지번과_새도로명을_같은_주소로_본다():
+    """삼바는 '서구 원창동 488 · 로지스허브 9층910호', 롯데온 주문 상세는 '서해구 원석로 196 9층910호' — 같은 곳이다(2026-11-29)."""
+    from samba_agent.agents.verifier import _detail_found, _identity_address_key as key
+
+    actual = key('인천 서해구 원석로 196 9층910호')
+    assert _detail_found(actual, key('인천광역시 서구 원창동 488'), 'direct')
+    assert _detail_found(actual, key('로지스허브 9층910호'), 'direct')
+    other = key('인천 서해구 원석로 197 9층910호')
+    assert not _detail_found(other, key('인천광역시 서구 원창동 488'), 'direct')
