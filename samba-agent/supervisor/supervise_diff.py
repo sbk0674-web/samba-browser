@@ -241,9 +241,10 @@ def main() -> int:
                 continue
             if e.get('event') == 'done':
                 last[str(e.get('order_no'))] = e
-        open_orders = {r['order_no'] for r in rows}
+        # 삼바에서 이미 끝난 주문(WAVE_DONE·WAVE_CANCEL)과 사람이 멈춘 수리(stopped_by_user)는 '수리 실패'가 아니다
+        open_orders = {r['order_no'] for r in rows if r['cat'] not in ('WAVE_DONE', 'WAVE_CANCEL')}
         failed = [
-            e for o, e in last.items() if o in open_orders and e.get('result') not in ('fixed_requeued', 'genuine_cancel')
+            e for o, e in last.items() if o in open_orders and e.get('result') not in ('fixed_requeued', 'genuine_cancel', 'stopped_by_user')
         ]
         if (Path(__file__).resolve().parent / 'autofix.lock').exists():
             print('[수리 중] 자동 수리(Claude)가 돌고 있다 — 끝나면 결과를 보고한다')
