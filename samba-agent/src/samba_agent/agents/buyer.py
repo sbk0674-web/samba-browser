@@ -1678,7 +1678,23 @@ rad.forEach((r, i) => {
   rows.push(prot ? 'P' : 'F')
   if (!prot && target < 0) target = i
 })
-return JSON.stringify({ ok: true, target, rows: rows.join(''), count: rad.length })
+// 배송지 스크립트는 '수정' 버튼 순번(ed[target])으로 칸을 연다. 목록 맨 위 '선택된 배송지'(기본 배송지=사무실) 머리 칸에도
+// 수정 버튼이 있어 라디오 순번과 한 칸 어긋난다 — 라디오 순번을 그대로 주면 칸 0 은 사무실 기본 배송지 수정 창을 열고
+// (실기 2026-11-29 3485200516: 출입번호 검증에 막혀 저장 실패), 칸 6 은 그 앞 보호 줄을 덮어썼다(같은 날 20261129103198433).
+// 고른 줄의 라디오 번호와 다음 라디오 번호 사이에 수정 버튼이 정확히 하나일 때만 그 버튼의 순번(edit)과 그 줄의 지금 이름(expect)을 준다
+let edit = -1, expect = ''
+if (target >= 0) {
+  const eds = [...String((await page.get({ query: '수정' })).tree || '').matchAll(/^\[(\d+)\]\s+button\s+"수정"/gm)].map(m => +m[1]).sort((a, b) => a - b)
+  const ids = rad.map(r => r.id).sort((a, b) => a - b)
+  const rid = rad[target].id
+  const nx = ids.find(x => x > rid)
+  const mine = eds.filter(x => x > rid && (nx === undefined || x < nx))
+  if (mine.length === 1) {
+    edit = eds.indexOf(mine[0])
+    if (!/^(기본)?배송지$/.test(rad[target].name)) expect = String(rad[target].name).replace(/\s+/g, '')
+  }
+}
+return JSON.stringify({ ok: true, target, edit, expect, rows: rows.join(''), count: rad.length })
 """
 
 
@@ -5795,11 +5811,16 @@ try {
         self.note('배송지', '목록의 기존 배송지를 골라 주문서에 반영')
         return True
 
-    def _pick_lotteon_slot(self) -> int | None:
-        """롯데온 주소록에서 덮어써도 되는 첫 칸 번호(0부터). 사무실·포이즌 줄은 이름이나 주소 열쇠로 알아보고 건너뛴다.
+    def _pick_lotteon_slot(self) -> tuple[int, str] | None:
+        """롯데온 주소록에서 덮어써도 되는 첫 줄을 골라 (배송지 스크립트가 누를 '수정' 버튼 순번, 그 줄의 지금 받는 분 이름)을 준다.
 
-        순서가 아니라 내용으로 고른다 — 직원이 주문하다 주소록 순서가 바뀐다(사용자 2026-11-29). 읽지 못하면 None(스크립트 기본 칸).
-        보호 줄뿐이면 -1.
+        사무실·포이즌 줄은 이름이나 주소 열쇠로 알아보고 건너뛴다. 순서가 아니라 내용으로 고른다 — 직원이 주문하다 주소록
+        순서가 바뀐다(사용자 2026-11-29). 읽지 못하면 None(스크립트 기본 칸). 보호 줄뿐이면 (-1, '').
+
+        줄 번호(라디오 순번)가 아니라 수정 버튼 순번을 준다 — 목록 맨 위 '선택된 배송지'(기본 배송지=사무실) 머리 칸에도 수정
+        버튼이 있어 둘이 한 칸 어긋난다. 라디오 순번을 그대로 넘기던 때 칸 0 은 사무실 기본 배송지 수정 창을 열어 저장이 막혔고
+        (실기 2026-11-29 3485200516 2914928204 '저장한 배송지 줄 없음'), 칸 6 은 그 앞 보호 줄을 덮어썼다. 고른 줄의 수정 버튼을
+        하나로 가려내지 못하면 다른 줄을 덮어쓸 수 있으니 멈춘다. 이름은 스크립트가 수정 창을 연 뒤 같은 줄인지 대조하는 데 쓴다.
         """
         names = [str(OFFICE_SHIPPING.get('name') or ''), 'POIZON KR']
         keys = [road_key(OFFICE_SHIPPING.get('address')), *sorted(road_key_variants('원석로196'))]
@@ -5817,9 +5838,24 @@ try {
         if not isinstance(out, dict) or not out.get('ok'):
             self.note('배송지', mask_text(f'주소록 목록을 못 읽음({str((out or {}).get("note") if isinstance(out, dict) else out)[:60]}) — 기본 칸으로'))
             return None
-        self.note('배송지', f'주소록 {out.get("count")}줄 중 덮어쓸 칸 {out.get("target")} (보호 P·자유 F: {out.get("rows")})')
+        self.note(
+            '배송지',
+            f'주소록 {out.get("count")}줄 중 덮어쓸 칸 {out.get("target")}·수정 버튼 순번 {out.get("edit")} '
+            f'(보호 P·자유 F: {out.get("rows")})',
+        )
         target = out.get('target')
-        return int(target) if isinstance(target, int) else None
+        if not isinstance(target, int) or isinstance(target, bool):
+            return None
+        if target < 0:
+            return (-1, '')
+        edit = out.get('edit')
+        if not isinstance(edit, int) or isinstance(edit, bool) or edit < 0:
+            raise AgentFailure(
+                'needs_ai',
+                '덮어쓸 배송지 줄의 수정 버튼을 하나로 가려내지 못했다 — 다른 줄(사무실·포이즌)을 덮어쓸 수 있어 결제하지 않음',
+                FailReason.UNKNOWN,
+            )
+        return (edit, str(out.get('expect') or ''))
 
     def _apply_shipping(self, a: Assignment, shipping: dict[str, object], account: str) -> None:
         """이름·주소를 배송지 스크립트로 넣고 되읽어 대조한다. 원문은 이 함수 밖으로 나가지 않는다."""
@@ -5846,14 +5882,17 @@ try {
         if source_of(self.spec.name).key == 'lotteon':
             # 덮어쓸 칸은 순서가 아니라 내용으로 고른다(직원이 주문하다 순서가 바뀐다 — 사용자 2026-11-29). 사무실·포이즌 줄은 보호한다
             picked = self._pick_lotteon_slot()
-            if picked is not None and picked < 0:
+            if picked is not None and picked[0] < 0:
                 raise AgentFailure(
                     'needs_ai',
                     '주소록에 덮어써도 되는 줄이 없다(사무실·포이즌 줄뿐) — 결제하지 않음',
                     FailReason.UNKNOWN,
                 )
             if picked is not None:
-                args['target'] = picked
+                # target 은 '수정' 버튼 순번, expect 는 그 줄의 지금 이름 — 스크립트가 수정 창의 이름이 다르면 입력 없이 멈춘다
+                args['target'] = picked[0]
+                if picked[1]:
+                    args['expect'] = picked[1]
         if account:
             args['profile'] = account
         if getattr(self, '_ship_tab', ''):
