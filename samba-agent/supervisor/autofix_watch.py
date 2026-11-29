@@ -1,11 +1,11 @@
-r"""autofix_watch.py — 결제 전에 멈춘 주문(쿠폰·옵션·주소 등)을 Claude 가 고치고 재큐한다. **andrew 가 시킬 때만** 돈다.
+r"""autofix_watch.py — 멈춘 주문을 Claude 가 고치고 재큐한다(일본 주문만 제외, 마진 미달·품절은 판정이 틀렸는지 확인). **andrew 가 시킬 때만** 돈다.
 
 스스로 돌지 않는다(예약 작업 없음). andrew 가 `samba_check\autofix_run.py <삼바 주문번호>` 로 한 건씩 시킨다.
   python supervisor/autofix_watch.py --candidates          # 시킬 만한 주문 목록만 본다(읽기 전용)
   python supervisor/autofix_watch.py <삼바 주문번호>        # 그 주문 1건을 고친다(오래 걸린다 — 백그라운드로 띄울 것)
   python supervisor/autofix_watch.py --status              # 지금 도는 것·최근 결과
 
-하는 일: 결제 전 사유만(결제 후·결제 미확정·일본·로그인·마진·확정 품절은 거부) → `claude -p` 로 원인 찾기 → 코드 수정 →
+하는 일: 일본 주문만 거부하고 나머지는 전부(마진 미달·품절은 판정 검증) → `claude -p` 로 원인 찾기 → 코드 수정 →
 시험 → 안전 재시작 → 재큐. 같은 주문은 최대 6번(앞 시도 결과를 알려 주고 다른 방법을 쓰게 한다), 하루 40번. 결과는 supervisor/autofix_log.jsonl.
 andrew 의 재큐·재시작과 겹치지 않게 잠금(autofix.lock)을 쓴다 — 도는 동안 requeue_safe 는 거부한다.
 
@@ -41,12 +41,13 @@ MAX_ATTEMPTS_PER_ORDER = 6  # 2번 실패해도 계속 고친다(사용자 2026-
 RETRY_GAP_MIN = 10  # 같은 주문 재시도 간격
 MAX_RUNS_PER_DAY = 40
 RUN_TIMEOUT_S = 40 * 60
-ALLOWED_CATEGORIES = {'OPTION', 'OTHER'}
-PAY_WORDS = ('결제 여부 미확정', '재결제 금지', '결제 완료', '결제 성공')
+# 일본 주문(JP_MANUAL) 말고는 전부 본다(사용자 2026-11-29). 마진 미달·품절은 '판정이 맞는지' 먼저 확인한다 — 진짜면 취소(하네스가 이미 취소중으로 둔다),
+# 29CM 처럼 쿠폰·적립금·가격을 잘못 읽어 틀린 판정이면 코드를 고치고 되살린다. 삼바에서 이미 끝난 잡(WAVE_DONE)은 닫기만 하면 된다
+ALLOWED_CATEGORIES = {'OPTION', 'OTHER', 'LOGIN', 'LOTTE_PROFILE_REVIEW', 'PAY_UNKNOWN', 'KAKAO_EXPIRED', 'RUN_STUCK', 'MARGIN', 'WAVE_CANCEL'}
+# 취소 진행 중(WAVE_CANCEL)인 잡은 마진 미달·품절 사유일 때만 판정 검증 대상이다(다른 사유로 취소된 건은 건드리지 않는다)
+CANCEL_VERIFY_WORDS = ('마진 미달', '품절')
 # 사람이 정해야 하는 사유 — 코드를 고칠 일이 아니다
-USER_DECISION_WORDS = ('확정 품절', '마진 미달', '로그인 실패', '비밀번호', '일본 주문')
-# 결제 에이전트 실패 중 결제 전인 것
-PAYER_PRE_PAY_WORDS = ('결제창을 열지 못했다', 'order form mismatch', '주문서')
+USER_DECISION_WORDS = ('일본 주문',)
 
 
 def now_utc() -> dt.datetime:
@@ -129,11 +130,7 @@ def pick_candidate(state: dict):
         if rec.get('last_at') and (now_utc() - dt.datetime.fromisoformat(rec['last_at'])).total_seconds() < RETRY_GAP_MIN * 60:
             continue
         agent, reason = last_reason(edb, jid)
-        if not reason or err == 'verify_mismatch' or agent.startswith(('verifier', 'recorder')):
-            continue
-        if any(w in reason for w in PAY_WORDS) or any(w in reason for w in USER_DECISION_WORDS):
-            continue
-        if agent == 'payer' and not any(w in reason for w in PAYER_PRE_PAY_WORDS):
+        if not reason or any(w in reason for w in USER_DECISION_WORDS):
             continue
         if wave is None:
             wave = make_wave(load_settings())
@@ -141,10 +138,10 @@ def pick_candidate(state: dict):
             w = wave.get_order(wave_id or order_no)
         except Exception:  # noqa: BLE001 — 삼바 조회 실패면 이번엔 건너뛴다
             continue
-        if getattr(w, 'sourcing_order_number', None):
-            continue  # 이미 산 주문
         category = classify(jstate, updated_at, agent, reason, w)
         if category not in ALLOWED_CATEGORIES:
+            continue
+        if category == 'WAVE_CANCEL' and not any(k in reason for k in CANCEL_VERIFY_WORDS):
             continue
         return order_no, jid, agent, reason, category
     return None
@@ -166,19 +163,26 @@ PROMPT = """당신은 삼바웨이브 주문 하네스(samba-agent)의 자동 �
 3. 이 주문의 증거: events.sqlite 의 마지막 이벤트, evidence/ 폴더의 화면 캡처, logs/ 의 최근 하네스 로그(주문번호로 검색).
 
 [할 일]
-1. 원인을 직접 확인한다(추측 금지). 쿠폰·옵션·주소·주문서 읽기 오류 같은 '결제 전' 문제만 고친다.
+1. 원인을 직접 확인한다(추측 금지). 쿠폰·옵션·주소·주문서 읽기·로그인 화면·결제창·기록·검증 등 어느 단계든 코드 문제면 고친다.
 2. 코드(src/ 또는 site-scripts/)를 고친다. 시험을 추가·실행한다(관련 시험만, `.venv\\Scripts\\python.exe -m pytest tests -q -k <키워드>`).
 3. 앱에서 실제 화면을 시험해야 하면 먼저 `.venv\\Scripts\\python.exe -X utf8 C:\\Users\\canno\\samba-claude-tools\\hold_on.py` 로 새 작업 시작을 막고, 끝나면 반드시 `hold_off.py` 로 푼다. 시험 레인 이름은 `claude-diag-...` 만 쓴다. 결제는 절대 누르지 않는다.
 4. 하네스는 소스에서 실행된다 — 고친 뒤 `.venv\\Scripts\\python.exe -X utf8 C:\\Users\\canno\\samba-claude-tools\\safe_restart2.py` 로 재시작한다(실행 중 작업이 끝나길 기다린다). 재시작 뒤 1~2분 기다려 하네스가 다시 떴는지 확인한다.
-5. 재큐: `bash C:/Users/canno/.hermes/scripts/samba_check/run.sh requeue_safe.py {order_no} --reason "<한 줄 근거>"` — 이 도구가 결제 후·취소 주문을 거부한다. 거부되면 억지로 넣지 말고 이유를 보고한다.
+5. 재큐: `bash C:/Users/canno/.hermes/scripts/samba_check/run.sh requeue_safe.py {order_no} --reason "<한 줄 근거>"` — 이 도구가 결제 후·취소 주문을 거부한다. 결제 여부가 불확실하다는 사유(PAY_UNKNOWN)면 먼저 소싱처 주문내역(읽기 전용)에서 '결제 안 됨'을 직접 확인하고, 확인했을 때만 `--confirmed-unpaid` 를 붙인다. **이미 결제됐으면 재구매(재큐)는 절대 하지 말고**, 막힌 기록·검증 단계의 코드를 고쳐 그 단계가 이어지게 한다(삼바에 매입번호·원가가 들어가야 끝이다).
 6. 재큐 후 3분 안에 그 주문이 다음 단계로 넘어갔는지 jobs.sqlite 로 확인한다(읽기 전용).
 7. 고친 파일은 `git add <고친 파일만>` 후 한국어로 커밋한다(메시지 끝에 `Co-Authored-By: Claude <noreply@anthropic.com>`). **git push 는 절대 하지 않는다.**
 
 [절대 금지]
 - 결제·재결제, 결제 비밀번호·로그인 비밀번호 입력, 카카오 미승인 상태에서 다른 수단으로 전환.
 - 주문 취소, 대체 판매처로 구매, 사이즈·색을 바꿔 구매, 마진 기준·정책 변경.
-- 결제 여부가 불확실하면(소싱 번호·결제 완료 기록이 하나라도 보이면) 아무것도 재큐하지 말고 RESULT: needs_user.
-- 실제로 품절이거나 사람이 정해야 하는 일이면 코드를 억지로 고치지 말고 RESULT: needs_user.
+- 결제됐는데 재큐(재구매)하는 것. 결제 여부는 소싱처 주문내역으로 직접 확인한다.
+- 로그인이 막혔을 때 비밀번호를 입력하는 것(화면·프로필·탭·세션 문제를 고친다). 비밀번호는 사용자가 직접 입력해야만 하는 경우에만 RESULT: needs_user.
+- 일본 주문이면 손대지 말고 RESULT: needs_user.
+
+[마진 미달·품절 사유일 때 — 판정이 맞는지부터 확인한다]
+- 목적: 진짜 마진 미달·진짜 품절이면 취소가 맞다(하네스가 이미 취소중으로 처리한다 — 그대로 두고 RESULT: genuine_cancel). 문제는 29CM 처럼 하네스가 쿠폰·적립금·가격·옵션을 잘못 읽어 **틀린** 판정을 내리는 경우다.
+- 소싱처 상품 페이지·주문서를 읽기 전용으로 직접 열어(결제 없이) 최저 결제액(쿠폰·적립금·등급할인 반영)과 옵션 재고를 구한다. 하네스 값과 다르면 읽기·계산 코드가 틀린 것이다 — 고친다.
+- 틀린 판정이었는데 삼바가 이미 '취소중'이면 되살린다: backend 의 `StatusRevert`(harness_internal.py 의 되돌리기 경로)를 코드에서 찾아 삼바에서 주문접수로 되돌린 뒤 재큐한다. 찾지 못하거나 확신이 없으면 되돌리지 말고 RESULT: needs_user 로 근거를 쓴다.
+- 마진 기준(포이즌 -3%·그 밖 0% 초과)은 바꾸지 않는다.
 - 하네스 계정·레인(탭)에서 하네스가 도는 중에 시험하기(3번의 hold_on 없이는 금지).
 - 앞선 시도가 있었다면 같은 수정을 반복하지 마라. 앞 시도의 로그(supervisor/autofix_runs/)를 읽고 왜 안 됐는지 확인한 뒤 다른 원인·다른 방법으로 고친다. 그래도 사람이 정해야 하는 일이면 RESULT: needs_user 로 이유를 쓴다.
 
