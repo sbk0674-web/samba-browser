@@ -398,3 +398,58 @@ def test_entrance_code_from_delivery_memo(memo, code):
 
     assert entrance_code(memo) == code
     assert WaveShipping(name='a', address='b', memo=memo).to_script_args()['entrance'] == code
+
+
+@pytest.mark.parametrize(
+    'raw,clean',
+    [
+        ('홍길동 ', '홍길동'),
+        (' 홍길동', '홍길동'),
+        ('홍길동 ', '홍길동'),
+        ('Mike  Jackson ', 'Mike Jackson'),
+        ('홍길동', '홍길동'),
+    ],
+)
+def test_shipping_name_edge_spaces_are_dropped(raw, clean):
+    """판매처가 받는 분 이름 끝에 공백을 붙여 보내도 떼고 쓴다.
+
+    실기 2026-11-29 KT알파 20261129103173493:001: 이름이 '○○○ '(끝 공백)로 와서 무신사 배송지 확정 스크립트가
+    방금 저장한 '○○○' 줄을 못 골랐다(되읽기 불일치).
+    """
+    from samba_agent.wave.client import WaveShipping
+
+    shipping = WaveShipping(name=raw, address='서울 중구 시험로 47')
+    assert shipping.name == clean
+    assert shipping.to_script_args()['name'] == clean
+
+
+def test_shipping_address_edge_spaces_are_dropped():
+    """주소·상세주소·우편번호도 앞뒤 공백을 뗀다(안쪽 띄어쓰기는 한 칸으로)."""
+    from samba_agent.wave.client import WaveShipping
+
+    shipping = WaveShipping(
+        name='홍길동',
+        address=' 전남 시험군 시험읍  시험중앙로 37 (시험 아파트) 107동103호 ',
+        address_detail='  ',
+        postal_code=' 06234 ',
+        memo=' 문 앞 ',
+    )
+    assert shipping.address == '전남 시험군 시험읍 시험중앙로 37 (시험 아파트) 107동103호'
+    assert shipping.address_detail == ''
+    assert shipping.postal_code == '06234'
+    assert shipping.memo == '문 앞'
+
+
+def test_shipping_from_detail_response_is_tidied():
+    """상세 응답으로 받아도 공백을 뗀다 — 빠진 칸은 빈 글자 그대로, 전화번호는 여전히 버린다."""
+    from samba_agent.wave.client import WaveOrderDetail
+
+    detail = WaveOrderDetail.model_validate(
+        {
+            'order_number': 'T-1',
+            'shipping': {'name': '홍길동 ', 'address': '서울 중구 시험로 47 ', 'phone': '010-0000-0000'},
+        }
+    )
+    assert detail.shipping.name == '홍길동'
+    assert detail.shipping.address == '서울 중구 시험로 47'
+    assert 'phone' not in detail.shipping.to_script_args()

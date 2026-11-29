@@ -16,7 +16,7 @@ from datetime import datetime
 from typing import Literal, Self
 
 import httpx
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from samba_agent.agents.contracts import OrderRef
 from samba_agent.failures import FailReason
@@ -84,6 +84,16 @@ class WaveShipping(BaseModel):
     postal_code: str = ''
     # 고객 배송메시지 — 공동현관 출입번호만 뽑아 주문서에 넣는다(사용자 2026-11-04 "공동현관 비번은 입력하고 주문해라")
     memo: str = ''
+
+    @field_validator('name', 'address', 'address_detail', 'postal_code', 'memo', mode='before')
+    @classmethod
+    def _tidy_spaces(cls, value: object) -> object:
+        """앞뒤 공백을 떼고 안쪽 연속 공백은 한 칸으로 줄인다 — 판매처가 이름·주소 끝에 공백을 붙여 보내기도 한다.
+
+        배송지 스크립트들은 받는 분 이름을 글자 그대로 목록에서 찾는다. 실기 2026-11-29 KT알파 20261129103173493:001:
+        이름이 '○○○ '(끝 공백 1칸)로 와서 무신사 확정 스크립트가 방금 저장한 '○○○' 줄을 못 골랐다(되읽기 불일치).
+        """
+        return ' '.join(value.split()) if isinstance(value, str) else value
 
     def to_script_args(self) -> dict[str, str]:
         """앱 저장 스크립트(<key>_set_shipping)가 받는 모양. 빈 값은 빼지 않는다(덮어쓰기 목적).

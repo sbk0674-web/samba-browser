@@ -6,7 +6,7 @@ async function K(id){try{await page.click(id);}catch(e){try{await page.clickNati
 async function W(t,ms){try{return await page.waitFor(t,ms||8000);}catch(e){return null;}}
 const strip=s=>(s||'').replace(/\s+/g,'');
 const PRESET=['문 앞에 놔주세요','경비실에 맡겨주세요','택배함에 넣어주세요','배송 전에 연락 주세요'];
-const NM=(args.name||'').slice(0,20);
+const NM=(args.name||'').trim().slice(0,20);
 let list=await tabs.list();
 let __ofs=list.filter(t=>t.url&&t.url.includes('/order/order-form'));
 if(args.tab){__ofs=__ofs.filter(t=>t.id===args.tab);}
