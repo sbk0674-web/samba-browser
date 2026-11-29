@@ -26,7 +26,7 @@ let ch=null;for(let i=0;i<10&&!add&&!ch;i++){add=await fa();if(!add)ch=await fc(
 if(!add){if(!ch)return F('chg');await C(ch.id);for(let i=0;i<8&&!add;i++){await S(800);add=await fa()}}
 if(!add)return F('add');
 }
-if(add){let ed=[];for(let i=0;i<8&&ed.length<3;i++){ed=(await E('수정')).filter(e=>B(e)&&e.text==='수정');if(ed.length<3)await S(700)}if(ed.length<3)return F('3rd-nf');add=ed[2];R.edited=true}let n=n0;if(add){await C(add.id);await S(1000);n=null}
+if(add){let ed=[];for(let i=0;i<8&&ed.length<3;i++){ed=(await E('수정')).filter(e=>B(e)&&e.text==='수정');if(ed.length<3)await S(700)}if(ed.length<3)return F('3rd-nf');add=ed[(await E('POIZON KR')).some(e=>e.role=='radio'&&e.text=='POIZON KR'&&e.id>ed[1].id&&e.id<ed[2].id)?1:2];R.edited=true}let n=n0;if(add){await C(add.id);await S(1000);n=null}
 let nameQ=R.gift?'받는 분':'받는 분을 입력';
 for(let i=0;i<6&&!n;i++){n=L(await E(nameQ),J('textbox',/받는 분/));if(!n)await S(700)}
 if(!n)return F('nm');
@@ -39,9 +39,9 @@ let nums=s=>String(s).match(/\d+/g)||[];let want=nums(query);
 let si=null;for(let i=0;i<6&&!si;i++){si=L(await E('올림픽로 300'),J('textbox',/올림픽로/));if(!si)await S(500)}
 if(!si)return F('ai');
 let NS=s=>String(s).replace(/\s+/g,'');let roadKey=((full.match(/[가-힣A-Za-z.]+로\s*\d+번길(?=\s*\d)/)||full.match(/[가-힣A-Za-z0-9.]+(?:로|길)(?=\s*\d)/)||full.match(/[가-힣]+(?:동|리|가)(?=\s+\d)/)||[''])[0]);
-let guKeys=(full.match(/[가-힣]{1,6}(?:시|군|구)(?=\s)/g)||[]).filter(k=>!/(특별자치|광역|특별)시$/.test(k));
+let RN=s=>s.replace(/(서해|검단)구/g,'서구'),guKeys=(RN(full).match(/[가-힣]{1,6}(?:시|군|구)(?=\s)/g)||[]).filter(k=>!/(특별자치|광역|특별)시$/.test(k));
 let pz=String(A.postal_code||'').trim(),rb=roadKey?NS(roadKey+((full.split(roadKey)[1]||'').match(/^\s*\d+(-\d+)?/)||[''])[0]):'~';
-let okLine=t=>{let n=NS(t);if(roadKey&&!n.includes(NS(roadKey)))return false;if(pz&&n.includes('['+pz+']'))return true;if(guKeys.length&&!guKeys.some(k=>n.includes(k))&&!n.endsWith(rb))return false;return true};
+let okLine=t=>{let n=RN(NS(t));if(roadKey&&!n.includes(NS(roadKey)))return false;if(pz&&n.includes('['+pz+']'))return true;if(guKeys.length&&!guKeys.some(k=>n.includes(k))&&!n.endsWith(rb))return false;return true};
 async function search(q,po){await page.type(si.id,q,true);
 let sb=(await E('검색')).filter(e=>B(e)&&e.text==='검색'&&e.id>si.id)[0];if(sb)await C(sb.id);
 for(let i=0;i<6;i++){await S(400);let ls=(await E('[',null)).filter(e=>e.role==='link'&&/^\[\d{5}\]/.test(e.text));
@@ -51,7 +51,7 @@ let pmz=h=>!!(h&&pz&&h.text.includes('['+pz+']'));
 let hit=await search(query);
 if(pz&&!pmz(hit)){let num=(det0.match(/^\d+(?:-\d+)?/)||[''])[0],tok=(addr.match(/[가-힣0-9]+(?:동|리|가)$/)||[''])[0];if(num){let h2=await search((tok||addr)+' '+num,1);if(h2)hit=h2}}
 if(!hit&&pz&&roadKey){let w=rest.split(/\s+/).filter(Boolean);for(let q of w.length?[roadKey+' '+w[0],w.join(' ')]:[]){if(hit)break;hit=await search(q,1)}}
-let alts=[query.replace(/^(서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주)\S*\s+/,''),(query.match(/[가-힣0-9]+(?:로|길)\s?\d+(?:-\d+)?/)||[''])[0],(addr.match(/\S+[동리가](?=\s|$)/)||[''])[0]+' '+det0.split(/\s+/)[0]];
+let alts=[query.replace(/^(서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주)\S*\s+/,''),(query.match(/[가-힣0-9]+(?:로|길)\s?\d+(?:-\d+)?/)||[''])[0],jb&&guKeys[0]?jb[1].match(/\S+\s+\S+$/)[0]:'',(addr.match(/\S+[동리가](?=\s|$)/)||[''])[0]+' '+det0.split(/\s+/)[0]];
 for(let q of alts){if(hit)break;if(q&&q!==query)hit=await search(q)}
 if(!hit)return F('res-nf');
 await C(hit.id);await S(800);

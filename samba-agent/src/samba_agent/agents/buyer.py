@@ -1584,6 +1584,51 @@ const close = all.slice(bi + 1, bi + 6).find(l => /^\[\d+\] button "닫기"/.tes
 if (close) { try { await page.clickNative(parseInt(close.slice(1))) } catch (e) {} await sleep(1500) }
 return /원 할인혜택 받기/.test(String((await page.get({ query: '할인혜택 받기' })).tree || '')) ? 'still-open' : 'closed'
 """
+# 롯데온 주소록에 사용자가 저장해 둔 포이즌 수령지 줄('POIZON KR')을 고쳐 쓰지 않고 그대로 고른다.
+# 주소 검색으로 새로 넣으면 (1) 옛 구 이름('서구')으로는 검색이 0건이고 (2) 줄을 골라도 상세주소 '로지스허브 9층910호' 를
+# 롯데온이 '입력하신 표준화 지번 및 도로명 주소가 존재하지 않습니다' 로 거절한다(실기 2026-11-29 21315232129563299, 직접 재현).
+# 이름(띄어쓰기 무시)이 같고 그 줄 주소에 수령지 열쇠(원창동 488 = 원석로 196)가 보이는 줄이 정확히 하나일 때만 고르고,
+# 선택완료 뒤 주문서 배송지를 되읽어 돌려준다. 결제 버튼은 누르지 않는다.
+_SELECT_LOTTEON_POIZON_JS = r"""
+const tab = __TAB__
+if (tab) { try { await tabs.switch(tab) } catch (e) {} }
+const pe = t => String(t || '').split('\n').map(l => l.match(/^\[(\d+)\]\s+(\S+)(?:\s+"([^"]*)")?(?:\s+name=(\S+))?(?:\s+value="([^"]*)")?/)).filter(Boolean).map(m => ({ id: +m[1], role: m[2], text: m[3] || '', name: m[4] || '', value: m[5] }))
+const NS = s => String(s || '').replace(/\s+/g, '')
+const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const dlg = async () => String((await page.get({ selector: '[role=dialog]', interactive: true })).tree || '')
+const radiosOf = t => pe(t).filter(e => e.role === 'radio' && /^(deliveryAddress|memberDeliveryRadio)$/.test(e.name))
+let R = radiosOf(await dlg())
+if (!R.length) {
+  const ch = pe((await page.get({ query: '변경' })).tree).filter(e => e.role === 'button' && /^(배송지\s*)?변경$/.test(e.text.trim()))[0]
+  if (!ch) return JSON.stringify({ ok: false, note: '배송지 변경 버튼 없음' })
+  await page.click(ch.id)
+  for (let i = 0; i < 8 && !R.length; i++) { await sleep(700); R = radiosOf(await dlg()) }
+}
+if (!R.length) return JSON.stringify({ ok: false, note: '배송지 목록 안 열림' })
+const text = (String((await page.get({ selector: '[role=dialog]' })).tree).split('PAGE TEXT:')[1] || '').replace(/\s+/g, ' ')
+const keys = __KEYS__.map(k => k.match(/^(.*?)(\d+(?:-\d+)?)$/)).filter(Boolean).map(m => new RegExp(esc(m[1]) + '\\s*' + esc(m[2]) + '(?![\\d-])'))
+const want = __NAME__
+const hits = []
+for (const r of R) {
+  if (NS(r.text).toUpperCase() !== want) continue
+  const ms = [...text.matchAll(new RegExp('(?:^|\\s)' + esc(r.text) + '\\s+\\[(\\d{5})\\]\\s+(.*?)\\s+01\\d-[\\d*]{3,4}-[\\d*]{4}', 'g'))]
+  if (ms.length !== 1) continue
+  if (keys.some(k => k.test(ms[0][2]))) hits.push(r)
+}
+if (hits.length !== 1) return JSON.stringify({ ok: false, note: '주소록의 포이즌 수령지 줄 ' + hits.length + '개(1개일 때만 고른다)' })
+const h = hits[0]
+await page.click(h.id)
+await sleep(600)
+if (!radiosOf(await dlg()).some(e => e.id === h.id && e.value === 'on')) return JSON.stringify({ ok: false, note: '포이즌 수령지 줄 선택 안 됨' })
+const done = pe((await page.get({ query: '선택완료' })).tree).concat(pe((await page.get({ query: '확인' })).tree)).filter(e => e.role === 'button' && /^(선택완료|확인)$/.test(e.text))[0]
+if (!done) return JSON.stringify({ ok: false, note: '선택완료 버튼 없음' })
+await page.click(done.id)
+try { await page.waitFor('총 결제금액', 6000) } catch (e) { await sleep(1500) }
+await sleep(1200)
+const sheet = (String((await page.get({})).tree).split('PAGE TEXT:')[1] || '').replace(/\s+/g, ' ')
+const m = sheet.match(/배송지\s+(?:배송지\s+)?(.{0,90}?)\s*변경/)
+return JSON.stringify({ ok: !!m, name: h.text, zip: m ? ((m[1].match(/^\[(\d{5})\]/) || [])[1] || null) : null, address: m ? m[1].replace(/^\[\d{5}\]\s*/, '').replace(/01\d[-\d*]+.*/, '').trim() : null, note: m ? null : '주문서 배송지 못 읽음' })
+"""
 # 레인 보기에서는 제 레인이 연 탭만 보인다 — 전부 닫으면 그 레인 탭만 닫힌다
 _CLOSE_LANE_TABS_JS = (
     'for (const t of await tabs.list()) { try { await tabs.close(t.id) } catch (e) {} } return "ok"'
@@ -5422,8 +5467,9 @@ try {
         # (실기 2026-09-27: 29CM·무신사 주소록에 같은 고객 주소가 4개 쌓임)
         # 롯데온은 목록을 뒤지지 않고 셋째 항목을 덮어쓴다(사용자 지시 2026-11-29 — 1번 사무실·2번 포이즌 주소는 건드리지 않는다)
         # 단 포이즌 수령지는 주소록 2번에 이미 있다 — 입력하지 않고 그 칸을 고른다(사용자 2026-11-29 "기존 주소 사용"). 못 고르면 아래 입력 경로로 간다
-        overwrite = source_of(self.spec.name).key == 'lotteon' and not is_poizon_destination(shipping)
-        if overwrite:
+        is_lotteon = source_of(self.spec.name).key == 'lotteon'
+        overwrite = is_lotteon and not is_poizon_destination(shipping)
+        if is_lotteon:  # 포이즌 수령지 선택에도 주문할인혜택 창이 떠 있으면 안 된다
             try:
                 closed = self.tool(
                     'run_js',
@@ -5448,6 +5494,9 @@ try {
                     self.note('배송지', f'주문할인혜택 받기: {applied[:40]}')
             except AgentFailure as e:
                 self.note('배송지', f'주문할인혜택 창 닫기 실패({e.reason[:60]})')
+        # 포이즌 수령지는 주소록에 저장된 줄을 그대로 고른다(덮어쓰기·주소 검색 없음) — 못 고르면 아래 덮어쓰기로 간다
+        if is_lotteon and self._select_lotteon_poizon(shipping):
+            return
         if not overwrite and self._select_existing_shipping(dict(shipping), account):
             # 기존 배송지를 골라 통과한 경로도 결제 직전 주문서 대조 열쇠를 만든다 — 새 배송지 입력 경로에서만 만들어져
             # 재시도(기존 항목 선택)로 엉뚱한 줄이 골라져도 대조 없이 결제되던 오배송 구멍(2026-10-08, 5건)
@@ -5579,6 +5628,41 @@ try {
             f'선물하기 — 받는 분 지정·주문서 금액 {amount:,.0f}원'
             + (' · 주소록에 새로 저장' if new_addr else ''),
         )
+
+    def _select_lotteon_poizon(self, shipping: dict[str, object]) -> bool:
+        """롯데온 포이즌 수령지 주문이면 주소록의 포이즌 줄('POIZON KR')을 골라 주문서에 반영한다.
+
+        포이즌 수령지가 아니면(같은 곳 별칭이 없는 주소) 아무것도 하지 않고 False. 골랐으면 주문서에서 되읽은
+        이름·주소가 주문 배송지와 같은 곳인지 대조한 뒤에만 True — 아니면 False 로 예전 경로(셋째 칸 덮어쓰기)에 맡긴다.
+        실기 2026-11-29 21315232129563299: 주소 검색 0건(res-nf)·상세주소 표준화 거절로 덮어쓰기가 안 됐다.
+        """
+        target = join_jibun(shipping)
+        key = road_key(target.get('address'))
+        keys = road_key_variants(key)
+        if len(keys) < 2:
+            return False
+        name = re.sub(r'\s+', '', str(shipping.get('name') or '')).upper()
+        code = (
+            _SELECT_LOTTEON_POIZON_JS.replace('__TAB__', json.dumps(getattr(self, '_ship_tab', '')))
+            .replace('__NAME__', json.dumps(name, ensure_ascii=False))
+            .replace('__KEYS__', json.dumps(sorted(keys), ensure_ascii=False))
+        )
+        try:
+            raw = self.tool('run_js', code=code, safety='no_pay')
+            out = json.loads(split_page_dialogs(raw)[0])
+        except (AgentFailure, ValueError) as e:
+            self.note('배송지', mask_text(f'포이즌 수령지 줄 고르기 불가({str(e)[:60]}) — 덮어쓰기로'))
+            return False
+        if not isinstance(out, dict) or not out.get('ok') or not shipping_matches(target, out):
+            why = str(out.get('note') or '주문서 되읽기 불일치') if isinstance(out, dict) else '결과 형식'
+            self.note('배송지', mask_text(f'포이즌 수령지 줄 고르기 실패({why[:80]}) — 덮어쓰기로'))
+            return False
+        # 결제 직전 주문서 대조 열쇠 — 주문서는 새 도로명(원석로 196)으로 보인다(key_in_text 가 옛 지번도 같은 곳으로 본다)
+        resolved = road_key(out.get('address'))
+        self._ship_key = resolved if re.search(r'(로|길)\d', resolved) else key
+        self._ship_districts = sorted(address_districts(target.get('address')))
+        self.note('배송지', '주소록의 포이즌 수령지 줄을 골라 주문서에 반영(덮어쓰기 없음)')
+        return True
 
     def _select_existing_shipping(self, shipping: dict[str, object], account: str) -> bool:
         """배송지 목록에서 이미 있는 항목(이름·주소)을 골라 주문서에 반영한다(`<key>_select_shipping`).
