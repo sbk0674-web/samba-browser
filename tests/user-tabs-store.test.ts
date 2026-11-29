@@ -1,11 +1,16 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   MAX_SAVED_TABS,
   MAX_SAVED_WINDOWS,
+  loadSavedWindowGroups,
   parseSavedTabs,
   parseSavedWindowGroups,
   parseSavedWindows,
-  savedTabsOf
+  savedTabsOf,
+  writeSavedWindowGroups
 } from '../src/main/browser/user-tabs-store'
 import type { TabInfo } from '../src/shared/ipc'
 
@@ -100,18 +105,35 @@ describe('parseSavedWindows — 창별 목록(v2)', () => {
 describe('parseSavedWindowGroups — 창 별칭', () => {
   const a = { url: 'https://a', profile: 'p', mobile: false, active: true }
 
-  it('{name, tabs} 와 탭 배열이 섞여 있어도 읽고, 이름 있는 빈 창은 남긴다', () => {
+  it('{name, tabs} 와 탭 배열이 섞여 있어도 읽고, 탭 없는 창은 이름이 있어도 버린다', () => {
     const raw = JSON.stringify({
       version: 2,
-      windows: [[a], { name: 'video', tabs: [] }, { name: 'bad name!', tabs: [a] }, []]
+      windows: [[a], { name: 'video', tabs: [] }, { name: 'bad name!', tabs: [a] }, [], { name: 'col', tabs: [a] }]
     })
     expect(parseSavedWindowGroups(raw)).toEqual([
       { name: null, tabs: [a] },
-      { name: 'video', tabs: [] },
-      { name: null, tabs: [a] }
+      { name: null, tabs: [a] },
+      { name: 'col', tabs: [a] }
     ])
-    // 탭만 보는 옛 읽기는 빈 창을 뺀다
-    expect(parseSavedWindows(raw)).toEqual([[a], [a]])
+    expect(parseSavedWindows(raw)).toEqual([[a], [a], [a]])
+  })
+
+  it('저장할 때도 탭 없는 이름 창은 뺀다', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'samba-tabs-'))
+    try {
+      const file = join(dir, 'user-tabs.json')
+      writeSavedWindowGroups(file, [
+        { name: null, tabs: [a] },
+        { name: 'hermes_read', tabs: [] },
+        { name: 'col', tabs: [a] }
+      ])
+      expect(loadSavedWindowGroups(file)).toEqual([
+        { name: null, tabs: [a] },
+        { name: 'col', tabs: [a] }
+      ])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('같은 이름이 둘이면 뒤 것은 이름을 잃는다', () => {

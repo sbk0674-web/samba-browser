@@ -36,6 +36,12 @@ import { defaultTabUrl } from '../../shared/settings'
 import type { TabManager } from '../browser/tab-manager'
 import type { WindowEntry, WindowManager } from '../browser/window-manager'
 import { isNewWindowShortcut } from '../browser/window-manager'
+import {
+  IDLE_SWEEP_INTERVAL_MS,
+  WindowUsage,
+  isBlankUrl,
+  pickIdleWindows
+} from '../browser/idle-windows'
 import { ClosedTabStack, newProfileName, runGesture, type GestureDeps } from '../browser/gestures'
 import { SettingsStore } from '../settings/store'
 import { setOcrEnabled } from '../agent/tools-ocr'
@@ -306,11 +312,14 @@ export function registerIpc(
   })
   let daangnOrderCandidates: (() => DaangnOrderCandidate[]) | undefined
   let daangnInspectSale: ((accountId: number, roomId: string) => Promise<DaangnSaleSignal>) | undefined
+  // 별칭 창 사용 기록 — 브릿지가 부를 때마다 갱신하고, 오래 방치된 별칭 창은 아래 청소기가 닫는다
+  const windowUsage = new WindowUsage()
   const bridge = new BridgeServer({
     // X-Samba-Window 가 있으면 그 창의 탭 관리자로 세션을 연다.
-    // 번호는 있어야 하고(없으면 404), 별칭은 없으면 그 이름으로 새 창을 만든다(재시작 뒤에도 같은 이름으로 이어 쓴다)
+    // 번호는 있어야 하고(없으면 404), 별칭은 없으면 그 이름으로 새 창을 만든다(방치되면 청소기가 닫는다)
     openSession: (onStep, lane, windowRef) => {
       let tabsFor: TabManager | undefined
+      let usedId: number | undefined
       if (windowRef !== undefined) {
         let entry: WindowEntry | null
         if (/^[0-9]+$/.test(windowRef)) {
@@ -320,12 +329,24 @@ export function registerIpc(
           entry = windows.byName(windowRef) ?? windows.create({ name: windowRef, openTab: true })
         }
         tabsFor = windows.tabsForWindow(entry.id)
+        usedId = entry.id
       }
-      return agent.createToolSession({
+      const session = agent.createToolSession({
         onStep,
         ...(lane ? { lane } : {}),
         ...(tabsFor ? { tabs: tabsFor } : {})
       })
+      if (usedId === undefined) return session
+      // 세션이 열려 있는 동안은 '진행 중'으로 센다 — 호출 도중에 그 창을 닫지 않게
+      const end = windowUsage.begin(usedId)
+      return {
+        names: () => session.names(),
+        call: (name, args) => session.call(name, args),
+        dispose: () => {
+          end()
+          session.dispose()
+        }
+      }
     },
     token: () => settings.get().bridgeToken,
     daangnOrderCandidates: () => {
@@ -337,12 +358,56 @@ export function registerIpc(
       return daangnInspectSale(accountId, roomId)
     },
     windows: () => windows.all().map(bridgeWindowInfo),
-    createWindow: (name) =>
-      bridgeWindowInfo(
+    createWindow: (name) => {
+      const entry =
         (name ? windows.byName(name) : null) ??
-          windows.create({ openTab: true, ...(name ? { name } : {}) })
-      )
+        windows.create({ openTab: true, ...(name ? { name } : {}) })
+      windowUsage.touch(entry.id)
+      return bridgeWindowInfo(entry)
+    }
   })
+  // 방치된 별칭 창 청소 — 하네스·스크립트가 별칭으로 만든 창을 아무도 안 닫아 5~6개(최대 45개)로 늘던 문제.
+  // 별칭 있는 창만, 기본 창·포커스 창·호출 진행 중인 창은 제외. 빈 창은 10분, 사이트를 연 창은 60분 방치되면 닫는다
+  windows.eachWindow((entry) => {
+    windowUsage.touch(entry.id)
+    entry.win.on('focus', () => windowUsage.touch(entry.id))
+  })
+  windows.onClosed((entry) => windowUsage.forget(entry.id))
+  const sweepIdleWindows = (): void => {
+    let primaryId: number | null = null
+    try {
+      primaryId = windows.primary().id
+    } catch {
+      return // 종료 중
+    }
+    const alive = windows.all()
+    const ids = pickIdleWindows(
+      alive.map((e) => ({
+        id: e.id,
+        name: e.name,
+        primary: e.id === primaryId,
+        focused: e.win.isFocused(),
+        lastUsedAt: windowUsage.lastUsedAt(e.id),
+        inflight: windowUsage.inflightOf(e.id),
+        blank: e.tabs
+          .listAll()
+          .filter((t) => t.kind !== 'popup' && e.tabs.isUserTab(t.id))
+          .every((t) => isBlankUrl(t.url))
+      })),
+      Date.now()
+    )
+    for (const id of ids) {
+      const entry = windows.byId(id)
+      if (!entry) continue
+      console.info(`[창] 방치된 별칭 창 닫기 #${id} '${entry.name ?? ''}'`)
+      // 자동화 탭은 기본 창으로 옮기지 않고 같이 닫는다 — 오래 안 불린 작업 탭이 주문처리 창에 쌓이지 않게
+      for (const t of entry.tabs.list()) if (!entry.tabs.isUserTab(t.id)) entry.tabs.close(t.id)
+      if (!entry.win.isDestroyed()) entry.win.close()
+    }
+  }
+  const idleSweepTimer = setInterval(sweepIdleWindows, IDLE_SWEEP_INTERVAL_MS)
+  idleSweepTimer.unref()
+  onShutdown(() => clearInterval(idleSweepTimer))
   const applyBridge = (): Promise<void> =>
     applyBridgeSettings(
       bridge,

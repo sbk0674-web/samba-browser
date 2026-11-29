@@ -20,7 +20,7 @@ export const MAX_SAVED_WINDOWS = 8
 /** 창 하나의 저장 탭 목록 */
 export type SavedWindow = SavedTab[]
 
-/** 창 하나 — 별칭(브릿지 X-Samba-Window 가 쓰는 안정된 이름)과 탭 목록. 이름 있는 창은 탭이 없어도 되살린다 */
+/** 창 하나 — 별칭(브릿지 X-Samba-Window 가 쓰는 안정된 이름)과 탭 목록. 탭 없는 창은 저장·복원하지 않는다 */
 export interface SavedWindowGroup {
   name: string | null
   tabs: SavedTab[]
@@ -77,7 +77,7 @@ export function parseSavedWindows(raw: string): SavedWindow[] {
     .filter((w) => w.length > 0)
 }
 
-/** 창별 목록 + 별칭. 이름 없는 빈 창은 버리고, 이름 있는 창은 빈 채로도 남긴다(브릿지가 이름으로 다시 찾는다) */
+/** 창별 목록 + 별칭. 탭 없는 창은 이름이 있어도 버린다 */
 export function parseSavedWindowGroups(raw: string): SavedWindowGroup[] {
   let parsed: unknown
   try {
@@ -108,7 +108,9 @@ export function parseSavedWindowGroups(raw: string): SavedWindowGroup[] {
       if (seen.has(name)) name = null
       else seen.add(name)
     }
-    if (name === null && tabs.length === 0) continue
+    // 탭 없는 창은 이름이 있어도 되살리지 않는다 — 별칭 호출이 만든 빈 창이 재시작마다 되살아나 쌓였다(2026-11-29).
+    // 같은 별칭으로 다시 부르면 브릿지가 새로 만든다
+    if (tabs.length === 0) continue
     groups.push({ name, tabs })
   }
   return groups.slice(0, MAX_SAVED_WINDOWS)
@@ -146,12 +148,12 @@ export function writeSavedWindows(file: string, windows: readonly SavedWindow[])
   )
 }
 
-/** 창별 목록 + 별칭으로 저장한다. 이름 없는 빈 창만 뺀다 */
+/** 창별 목록 + 별칭으로 저장한다. 탭이 하나도 없는 창은 이름이 있어도 뺀다 */
 export function writeSavedWindowGroups(file: string, groups: readonly SavedWindowGroup[]): void {
   const payload: SavedTabsFileV2 = {
     version: 2,
     windows: groups
-      .filter((g) => g.name !== null || g.tabs.length > 0)
+      .filter((g) => g.tabs.length > 0)
       .slice(0, MAX_SAVED_WINDOWS)
       .map((g) => (g.name === null ? g.tabs : { name: g.name, tabs: g.tabs }))
   }
