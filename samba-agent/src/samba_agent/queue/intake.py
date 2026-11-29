@@ -39,6 +39,9 @@ SKU_LIMIT = 40
 TICK_S = 0.5
 REQUEUE_NEEDS_HUMAN_ERRORS = frozenset({'unknown', 'permission_denied', 'bridge_down'})
 REQUEUE_AFTER = timedelta(minutes=2)
+# 카카오페이 승인이 2번 안 와 멈춘 주문을 다시 큐에 넣기까지의 시간·최대 횟수(사용자 2026-11-28 "1시간 후 즉시 다시")
+KAKAO_REQUEUE_AFTER = timedelta(hours=1)
+KAKAO_REQUEUE_MAX = 6
 
 # KT알파쇼핑 주문번호는 직수집이 '17자리:3자리', 플레이오토 경유가 '17자리-3자리' 로 들어온다 — 같은 주문의 두 표기
 _TWIN_ORDER_NO = re.compile(r'^(\d{17})([-:])(\d{3})$')
@@ -467,7 +470,7 @@ class Intake:
                     noted.add(job.id)
                 except Exception as exc:  # noqa: BLE001 — 메모 실패는 무시
                     log.warning('카카오페이 미승인 메모 실패(무시): %s %s', job.order_no, exc)
-            return False
+            return self._requeue_kakao_unapproved(job)
         if job.state == 'needs_ai' and job.error == 'after_hours':
             # 밤에 카카오페이 승인을 미룬 결제 전 대기 — 업무시간이 되면 횟수와 상관없이 다시 넣는다
             # (실기 2026-11-05 08:21: 롯데온 4건이 아침까지 그대로 멈춰 있었다)
@@ -499,6 +502,51 @@ class Intake:
             return False
         log.info('자동수리 실패 작업을 다시 큐에 넣었다: %s (%s)', job.order_no, job.error)
         return True
+
+    def _requeue_kakao_unapproved(self, job) -> bool:
+        """카카오페이 승인이 2번 안 와 멈춘 주문을 1시간 뒤 처음부터 다시 큐에 넣는다(사용자 2026-11-28).
+
+        다시 넣지 않는 경우: 1시간이 안 지남 · 결제 성공 기록이 있음(또는 못 읽음) · 삼바에 매입번호가 이미 있거나
+        취소된 주문 · 삼바 조회 실패 · 이미 KAKAO_REQUEUE_MAX 번 다시 넣었음(폰 알림이 끝없이 가지 않게).
+        결제창은 미승인 때 닫고 결제 완료 화면이 없는 것을 확인한 뒤에 멈춘 건이라(payer) 다시 사도 중복 결제가 아니다.
+        """
+        try:
+            idle = datetime.now(UTC) - datetime.fromisoformat(job.updated_at)
+        except ValueError:
+            return False
+        if idle < KAKAO_REQUEUE_AFTER:
+            return False
+        if int(job.options.get('kakao_requeues') or 0) >= KAKAO_REQUEUE_MAX:
+            return False
+        if self._paid_already(job.id):
+            return False
+        try:
+            order = self._wave.get_order(job.key)
+        except Exception as exc:  # noqa: BLE001 — 삼바를 못 읽으면 결제 여부를 모르니 다시 넣지 않는다
+            log.warning('카카오 미승인 재큐 건너뜀(삼바 조회 실패): %s %s', job.order_no, exc)
+            return False
+        if getattr(order, 'sourcing_order_number', None) or getattr(order, 'status', '') in ('cancelling', 'cancelled'):
+            return False
+        self._reset_checkpoints(job.id)
+        round_no = self._queue.requeue_kakao_unapproved(job.id)
+        if round_no:
+            log.info('카카오페이 미승인 주문을 1시간 뒤 다시 큐에 넣었다(%d번째): %s', round_no, job.order_no)
+        return bool(round_no)
+
+    def _reset_checkpoints(self, job_id: int) -> None:
+        """그 작업의 체크포인트를 지워 처음(견적)부터 다시 돌게 한다. 못 지우면 이어서 돈다."""
+        path = getattr(self._queue, 'path', None)
+        if path is None:
+            return
+        cp = Path(path).parent / 'checkpoints.sqlite'
+        if not cp.exists():
+            return
+        try:
+            with sqlite3.connect(cp, timeout=30) as conn:
+                for table in ('writes', 'checkpoints'):
+                    conn.execute(f'DELETE FROM {table} WHERE thread_id=?', (f'job:{job_id}',))
+        except sqlite3.Error as exc:
+            log.warning('체크포인트 지우기 실패(이어서 돈다): job=%s %s', job_id, exc)
 
     def _paid_already(self, job_id: int) -> bool:
         """이 작업에 결제 성공 기록(events 의 pay ok)이 있는가. 못 읽으면 결제한 것으로 본다(재구매가 더 위험하다)."""

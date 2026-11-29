@@ -937,8 +937,9 @@ def _tabs_list(raw: object) -> list[dict[str, object]]:
     return [t for t in v if isinstance(t, dict)] if isinstance(v, list) else []
 
 
-# 사람 승인 요청 횟수 — 3번 요청 뒤에도 안 되면 삼바웨이브 메모(사용자 규칙 2026-11-04)
-KAKAO_HUMAN_ROUNDS = 3
+# 사람 승인 요청 횟수 — 2번 요청 뒤에도 안 되면 삼바웨이브 메모 후 멈춘다. 1시간 뒤 큐가 다시 넣는다
+# (사용자 규칙 2026-11-04 3번 → 2026-11-28 "최대 2번, 결제 없으면 1시간 후 큐에 다시" — intake KAKAO_REQUEUE_AFTER)
+KAKAO_HUMAN_ROUNDS = 2
 # 카카오페이 사람 승인 요청 시간(KST). 2026-11-04 업무시간(8~18시)만 → 2026-11-05 사용자 "야근 많으니 그냥 요청해" 로 종일
 KAKAO_WORK_HOURS = (0, 24)
 

@@ -384,6 +384,24 @@ class JobQueue:
                 (json.dumps(options, ensure_ascii=False), _now(), job_id),
             )
 
+    def requeue_kakao_unapproved(self, job_id: int) -> int:
+        """카카오페이 승인이 끝내 안 온 작업을 시도 횟수는 늘리지 않고 다시 큐에 넣는다. 지금까지 다시 넣은 횟수를 돌려준다.
+
+        1시간 뒤 자동 재시도용(사용자 2026-11-28). 몇 번째 재시도인지 options['kakao_requeues'] 에 적는다.
+        needs_ai·kakao_unapproved 가 아니면 아무것도 안 하고 0.
+        """
+        with self._immediate():
+            row = self._by_id(job_id)
+            if row is None or row['state'] != 'needs_ai' or row['error'] != 'kakao_unapproved':
+                return 0
+            options = json.loads(row['options'] or '{}')
+            options['kakao_requeues'] = int(options.get('kakao_requeues') or 0) + 1
+            self._db.execute(
+                "UPDATE jobs SET state='queued', error=NULL, options=?, updated_at=? WHERE id=?",
+                (json.dumps(options, ensure_ascii=False), _now(), job_id),
+            )
+            return int(options['kakao_requeues'])
+
     def requeue_waiting(self, job_id: int, error: str = 'after_hours') -> None:
         """업무시간 대기(after_hours)·카카오 미승인처럼 실패가 아닌 대기 건을 시도 횟수를 늘리지 않고 다시 큐에 넣는다."""
         self._db.execute(

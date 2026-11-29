@@ -708,16 +708,95 @@ def test_kakao_unapproved_requeues_with_kakao_after_wait(tmp_path):
     reg = Registry.load(DEFAULT_ROOT)
     q = JobQueue(tmp_path / 'jobs.sqlite')
     slack = _Slack()
-    intake = Intake(_FakeWave([wave_order('K10', source='LOTTEON')]), q, reg, slack.post_new, slack.post_line, days=7)
+    order = wave_order('K10', source='LOTTEON')
+    intake = Intake(_GetOrderWave([order], order), q, reg, slack.post_new, slack.post_line, days=7)
     intake.run_once()
     job = q.get('K10')
     q._db.execute('UPDATE jobs SET attempts=1 WHERE id=?', (job.id,))
     q.finish(job.id, 'needs_ai', error='kakao_unapproved')
     intake.run_once()
-    assert q.get('K10').state == 'needs_ai'  # 20분 전에는 다시 요청하지 않는다
-    # 사용자 2026-11-11: 승인이 안 되면 멈춘다 — 시간이 지나도 다시 요청하거나 다른 수단으로 넘기지 않는다
+    assert q.get('K10').state == 'needs_ai'  # 1시간 전에는 다시 요청하지 않는다
+    # 사용자 2026-11-28: 카카오페이 승인 요청은 최대 2번 — 안 오면 1시간 뒤 처음부터 다시 큐에 넣는다.
+    # 다른 수단으로 넘기지는 않는다(no_kakao 없음)
     q._db.execute("UPDATE jobs SET updated_at='2000-01-01T00:00:00+00:00' WHERE id=?", (job.id,))
     intake.run_once()
     again = q.get('K10')
-    assert again.state == 'needs_ai'
+    assert again.state == 'queued'
+    assert again.options.get('kakao_requeues') == 1
     assert not again.options.get('no_kakao')
+
+
+class _GetOrderWave(_FakeWave):
+    """미승인 재큐 시험용 — get_order 를 돌려준다."""
+
+    def __init__(self, orders, order=None, error: Exception | None = None) -> None:
+        super().__init__(orders)
+        self._order = order
+        self._error = error
+
+    def get_order(self, key: str):
+        if self._error is not None:
+            raise self._error
+        return self._order
+
+
+def _kakao_stuck(tmp_path, wave, *, requeues: int = 0):
+    reg = Registry.load(DEFAULT_ROOT)
+    q = JobQueue(tmp_path / 'jobs.sqlite')
+    slack = _Slack()
+    intake = Intake(wave, q, reg, slack.post_new, slack.post_line, days=7)
+    intake.run_once()
+    job = q.get('K11')
+    q._db.execute('UPDATE jobs SET attempts=1 WHERE id=?', (job.id,))
+    if requeues:
+        q.mark_option(job.id, 'kakao_requeues', requeues)
+    q.finish(job.id, 'needs_ai', error='kakao_unapproved')
+    q._db.execute("UPDATE jobs SET updated_at='2000-01-01T00:00:00+00:00' WHERE id=?", (job.id,))
+    return intake, q
+
+
+def test_kakao_unapproved_stays_if_wave_already_has_purchase_number(tmp_path):
+    order = wave_order('K11', source='LOTTEON', sourcing_order_number='X123')
+    intake, q = _kakao_stuck(tmp_path, _GetOrderWave([order], order))
+    intake.run_once()
+    assert q.get('K11').state == 'needs_ai'  # 삼바에 매입번호가 이미 있으면 다시 사지 않는다
+
+
+def test_kakao_unapproved_stays_if_wave_lookup_fails(tmp_path):
+    order = wave_order('K11', source='LOTTEON')
+    intake, q = _kakao_stuck(tmp_path, _GetOrderWave([order], order, error=RuntimeError('삼바 불통')))
+    intake.run_once()
+    assert q.get('K11').state == 'needs_ai'  # 삼바를 못 읽으면 결제 여부를 모르니 다시 넣지 않는다
+
+
+def test_kakao_unapproved_stops_after_max_requeues(tmp_path):
+    from samba_agent.queue.intake import KAKAO_REQUEUE_MAX
+
+    order = wave_order('K11', source='LOTTEON')
+    intake, q = _kakao_stuck(tmp_path, _GetOrderWave([order], order), requeues=KAKAO_REQUEUE_MAX)
+    intake.run_once()
+    assert q.get('K11').state == 'needs_ai'  # 폰 알림이 끝없이 가지 않게 상한
+
+
+def test_kakao_unapproved_requeue_clears_checkpoints(tmp_path):
+    import sqlite3
+
+    cp = tmp_path / 'checkpoints.sqlite'
+    con = sqlite3.connect(cp)
+    con.execute('CREATE TABLE writes (thread_id TEXT)')
+    con.execute('CREATE TABLE checkpoints (thread_id TEXT)')
+    order = wave_order('K11', source='LOTTEON')
+    intake, q = _kakao_stuck(tmp_path, _GetOrderWave([order], order))
+    jid = q.get('K11').id
+    for table in ('writes', 'checkpoints'):
+        con.execute(f'INSERT INTO {table} VALUES (?)', (f'job:{jid}',))
+        con.execute(f'INSERT INTO {table} VALUES (?)', ('job:99999',))
+    con.commit()
+    con.close()
+    intake.run_once()
+    assert q.get('K11').state == 'queued'
+    con = sqlite3.connect(cp)
+    for table in ('writes', 'checkpoints'):
+        left = [r[0] for r in con.execute(f'SELECT thread_id FROM {table}')]
+        assert left == ['job:99999']  # 그 작업 것만 지워 처음(견적)부터 다시 돈다
+    con.close()
