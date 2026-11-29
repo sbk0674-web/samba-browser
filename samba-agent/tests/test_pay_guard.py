@@ -43,3 +43,17 @@ def test_다른_주문은_막지_않는다(tmp_path):
     q.enqueue('ORD-4', 'test', {}, None, wave_id='W-4')
     pay_guard.record_attempt('ORD-OTHER', 'W-OTHER', path=path)
     assert q.claim() is not None
+
+
+def test_결제_비밀번호를_넣지_않은_결제앱_로그인_실패는_미결제로_푼다():
+    """네이버 결제창이 로그인 화면에서 멈추고 비밀번호를 넣지 않았다면 돈이 나가지 않았다 — 잠금을 남기면 재시도가 막힌다."""
+    from samba_agent.agents.payer import PayerAgent
+
+    reason = (
+        '결제창이 로그인 화면이다(nid.naver.com) — 프로필 rbf15 에서 결제 앱(네이버 등)에 먼저 로그인해야 한다. '
+        '결제 비밀번호는 넣지 않았다(결제 안 됨)'
+    )
+    assert any(w in reason for w in PayerAgent._UNPAID_REASON_WORDS)
+    # 불확실한 사유(주문내역을 먼저 봐야 하는 경우)는 여전히 잠근다
+    uncertain = '카카오페이 결제창이 안 떠 폰으로 결제요청을 못 보냈다 — 결제 안 됨(재결제 전 주문내역 확인)'
+    assert not any(w in uncertain for w in PayerAgent._UNPAID_REASON_WORDS)

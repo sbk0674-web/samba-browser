@@ -1363,6 +1363,19 @@ _MUSINSA_COLOR_EN = {
 }
 
 
+# 롯데온 색상 선택지에 없는 한글 합성 색 낱말 — 롯데온은 '화이트' 로만 보여 준다(실기 2026-11-29 21315232161013299 미즈노:
+# 주문 옵션 '백홍색' ↔ 롯데온 색상 칸 '화이트' → 'option not matched: 색상'). 바꾸지 않고 옆에 덧붙인다
+_LOTTEON_COLOR_ALIAS = {'백홍색': '화이트'}
+
+
+def lotteon_color_alias(option: str) -> str:
+    text = str(option or '')
+    for ko, alias in _LOTTEON_COLOR_ALIAS.items():
+        if ko in text and alias not in text:
+            text = text.replace(ko, f'{ko} {alias}')
+    return text
+
+
 def musinsa_color_en(option: str) -> str:
     """주문 옵션의 한글 색 낱말(8 기본색 밖)을 무신사 영문 선택지 표기로 바꾼다. 나머지 글자는 그대로."""
     # 바꾸지 않고 옆에 덧붙인다 — 한글 이름 선택지('03브라운')도 그대로 맞아야 한다
@@ -1395,7 +1408,13 @@ def snapshot_args(agent_name: str, order: OrderRef, account: str | None = None) 
     """
     args: dict[str, object] = {'sku': product_ref(agent_name, order), 'qty': order.qty}
     if order.option:
-        args['size'] = musinsa_color_en(order.option) if 'musinsa' in agent_name else order.option
+        args['size'] = (
+            musinsa_color_en(order.option)
+            if 'musinsa' in agent_name
+            else lotteon_color_alias(order.option)
+            if 'lotteon' in agent_name
+            else order.option
+        )
         # '옵션:선택안함' 은 고를 옵션이 없다는 뜻 — 무신사 스크립트는 '없음'일 때 '선택안함' 칸을 고른다
         # (실기 2026-11-10 20261109C14534 마스마룰즈 백팩: 키링 옵션 후보 중에서 고르다 멈췄다)
         if 'musinsa' in agent_name and re.fullmatch(

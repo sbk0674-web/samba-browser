@@ -12,7 +12,7 @@ for(let k=0;k<8&&!r.seller;k++){let st=(await page.get({})).tree.split('PAGE TEX
 if(args.required_seller&&(!r.seller||!r.seller.includes(args.required_seller))){r.coupons[AK()]=0;return{...r,error:r.seller?'seller-not-allowed':'seller-read-failed',note:r.seller||null}}
 let am=(await tx('님')).match(/([\w가-힣*]{2,20})\s*님/);r.account=(am&&am[1])||args.account||null;let pk=[],pc=true,sg=false,pw=null,cs=false,fb=false;let sn=new Set();let NO='option not matched: ';let wc=/[가-힣]{2,}|[A-Za-z]{3,}/.test(String(AZ||'').replace(/옵션\d*|사이즈|색상|컬러|선택|FREE|ONE ?SIZE|X{2,}L|X{2,}S/gi,' '));for(let j0=0;j0<5;j0++){
 let cb0=[];for(let w=0;w<6&&!cb0.length;w++){cb0=await gr('[role="combobox"]');if(!cb0.length)await SL(700)}
-let lb=c=>c.text.split(',')[0].trim();let cd=cb0.filter(c=>!sn.has(lb(c)));if(!cd.length)break;let c0=cd[0];sn.add(lb(c0));await page.click(c0.id);await SL(500);let os=[];for(let w=0;w<4&&!os.length;w++){os=await gr('[role="option"]');if(!os.length)await SL(600)}
+let lb=c=>c.text.split(',')[0].trim();let cd=cb0.filter(c=>!sn.has(lb(c)));if(!cd.length)break;let c0=cd[0];sn.add(lb(c0));await page.click(c0.id);await SL(1400);let os=[];for(let w=0;w<4&&!os.length;w++){os=await gr('[role="option"]');if(!os.length)await SL(600)}
 if(!os.length)break;r.options=os.map(o=>o.text);let lA=os.filter(o=>!so(o.text)),lv=lA.filter((o,i)=>lA.findIndex(p=>cl(p.text)===cl(o.text))===i);let m=null;if(AZ){let best=0;for(let o of lv){let s=sc(o.text,AZ);if(s>best){best=s;m=o}}}
 if(AZ&&!m&&os.some(o=>so(o.text)&&sc(o.text,AZ)>=85)){r.note='size not available (sold out)';pc=false;break}
 let isCol=/색상|컬러|color/i.test(lb(c0));if(isCol)cs=true;if(!m&&lv.length===1&&(!(wc&&isCol)||!/[가-힣]{2,}|[A-Za-z]{3,}/.test(cl(lv[0].text)))){m=lv[0];fb=true}
