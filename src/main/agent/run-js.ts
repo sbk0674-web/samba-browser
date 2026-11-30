@@ -176,16 +176,41 @@ function combine(logs: string, value: string): string {
 export async function runSandbox(
   code: string,
   bridge: RunJsBridge,
-  options: { args?: Record<string, unknown>; totalTimeoutMs?: number } = {}
+  options: { args?: Record<string, unknown>; totalTimeoutMs?: number; syncTimeoutMs?: number } = {}
 ): Promise<string> {
   if (code.length > RUN_JS_MAX_CODE) return RUN_JS_TOO_LONG
   const totalTimeoutMs = options.totalTimeoutMs ?? RUN_JS_TOTAL_TIMEOUT_MS
+  const syncTimeoutMs = options.syncTimeoutMs ?? RUN_JS_SYNC_TIMEOUT_MS
   const timedOut = `Error: timed out after ${totalTimeoutMs} ms`
-  const context = vm.createContext({
-    __args: JSON.stringify(options.args ?? {}),
-    __bridge: (name: unknown, argsJson: unknown): Promise<string> =>
-      bridgeCall(bridge, name, argsJson)
+  // await 뒤에서 이어 도는 코드는 vm 의 timeout 밖(호스트 마이크로태스크)에서 돌아, 반복문이 안 끝나면 앱 본체가
+  // 통째로 멈췄다(2026-11-30 롯데온 배송지 스크립트 두 번). 컨텍스트 전용 마이크로태스크 큐를 쓰고,
+  // 호출 결과가 올 때마다 runInContext 로 큐를 비워 — 이어 도는 구간도 매번 timeout 안에서 돈다
+  let dead = false
+  let abort: (message: string) => void = () => undefined
+  const aborted = new Promise<string>((resolve) => {
+    abort = resolve
   })
+  const drain = (): void => {
+    if (dead) return
+    try {
+      vm.runInContext('0', context, { timeout: syncTimeoutMs })
+    } catch (e) {
+      dead = true
+      abort(`Error: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+  const context = vm.createContext(
+    {
+      __args: JSON.stringify(options.args ?? {}),
+      __bridge: (name: unknown, argsJson: unknown): Promise<string> => {
+        const result = bridgeCall(bridge, name, argsJson)
+        // 결과가 도착해 이어 달릴 일이 큐에 쌓인 뒤에 비운다
+        void result.then(() => setImmediate(drain))
+        return result
+      }
+    },
+    { microtaskMode: 'afterEvaluate' }
+  )
   const readLogs = (): string => {
     try {
       const raw: unknown = vm.runInContext('__logs.join("\\n")', context)
@@ -195,14 +220,15 @@ export async function runSandbox(
     }
   }
   try {
-    vm.runInContext(BOOTSTRAP, context, { timeout: RUN_JS_SYNC_TIMEOUT_MS })
+    vm.runInContext(BOOTSTRAP, context, { timeout: syncTimeoutMs })
   } catch (e) {
     return `Error: sandbox setup failed — ${e instanceof Error ? e.message : String(e)}`
   }
   let pending: unknown
   try {
-    pending = vm.runInContext(runnerScript(code), context, { timeout: RUN_JS_SYNC_TIMEOUT_MS })
+    pending = vm.runInContext(runnerScript(code), context, { timeout: syncTimeoutMs })
   } catch (e) {
+    dead = true
     // 문법 오류·동기 무한 루프가 여기로 온다
     const err = e instanceof Error ? e : new Error(String(e))
     return combine(readLogs(), `Error: ${err.message}\n${shortStack(err.stack ?? '')}`.trim())
@@ -211,11 +237,23 @@ export async function runSandbox(
   const timeout = new Promise<string>((resolve) => {
     timer = setTimeout(() => resolve(timedOut), totalTimeoutMs)
   })
+  // 컨텍스트 약속에 호스트가 건 이어달리기도 컨텍스트 큐에 쌓이므로, 기다리는 동안 짧게 비워 준다
+  const pump = setInterval(drain, 20)
   try {
-    const raw = await Promise.race([Promise.resolve(pending) as Promise<unknown>, timeout])
-    if (raw === timedOut) return combine(readLogs(), timedOut)
+    const race = Promise.race([Promise.resolve(pending) as Promise<unknown>, timeout, aborted])
+    setImmediate(drain)
+    const raw = await race
+    if (raw === timedOut) {
+      dead = true // 시간이 지난 뒤에는 더 이어 달리지 않는다
+      return combine(readLogs(), timedOut)
+    }
+    if (typeof raw === 'string' && raw.startsWith('Error: ') && dead) {
+      // await 뒤 반복문이 시간 제한에 걸렸다
+      return combine(readLogs(), raw)
+    }
     return combine(readLogs(), formatResult(raw))
   } finally {
+    clearInterval(pump)
     if (timer) clearTimeout(timer)
   }
 }

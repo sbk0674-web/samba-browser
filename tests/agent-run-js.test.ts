@@ -51,6 +51,25 @@ describe('run_js 샌드박스 격리', () => {
     expect(out.startsWith('Error: ')).toBe(true)
   }, 30000)
 
+  it('await 뒤에서 도는 무한 루프도 시간 제한에 걸린다(앱 본체가 멈추던 사고)', async () => {
+    const out = await runSandbox(
+      'await sleep(1); let s = "a((b))"; for (; s.length > 3; ) { s = s.replace(/x/, "") } return "끝"',
+      noBridge,
+      { syncTimeoutMs: 300 }
+    )
+    expect(out.startsWith('Error: ')).toBe(true)
+    expect(out).toContain('timed out')
+  }, 15000)
+
+  it('await 를 여러 번 거치는 정상 코드는 그대로 끝난다', async () => {
+    const out = await runSandbox(
+      'let n = 0; for (let i = 0; i < 5; i++) { await sleep(1); n += i } return n',
+      noBridge,
+      { syncTimeoutMs: 300 }
+    )
+    expect(out).toBe('10')
+  })
+
   it('문법 오류는 Error 문자열로 돌아온다', async () => {
     const out = await runSandbox('const = =', noBridge)
     expect(out.startsWith('Error: ')).toBe(true)
