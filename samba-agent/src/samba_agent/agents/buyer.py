@@ -80,6 +80,30 @@ def _same_host(url: str, home: str | None) -> bool:
     return a == b
 
 
+# 롯데온 판매자 상품번호(LE + 10자리) — 삼바가 마켓 상품명 끝에 붙여 둔 그 상품의 번호다(wave.client.infer_source 와 같은 규칙)
+_LOTTEON_LISTING_NO = re.compile(r'(?<!\w)(LE\d{10})(?!\w)')
+
+
+def lotteon_listing_url(product_url: str | None, sku_name: str | None) -> str | None:
+    """삼바에 저장된 롯데온 상품 주소에서 상품을 못 읽을 때 대신 열 주소 — 상품명에 적힌 상품번호(LE…)의 상품 주소.
+
+    삼바 수집상품은 묶음 번호(PD…) 주소를 갖고 있고, 마켓 상품명 끝에는 판매자 상품번호(LE…)가 붙어 있다. 롯데온이 묶음
+    번호를 없애면 PD 주소는 '상품정보가 없습니다'로 뜨지만 LE 주소는 그대로 팔린다(실기 2026-11-26·11-30 나이키 FJ6040:
+    PD69539211 죽음 ↔ LE1222588138 롯데백화점 판매 중). 다른 상품을 짐작하지 않게, 상품명에 온전한 LE 번호가 하나뿐이고
+    지금 주소의 번호와 다를 때만 준다. 줄 것이 없으면 None.
+    """
+    current = re.search(r'lotteon\.com/p/product/([A-Z]{2}\d+)', product_url or '')
+    if not current:
+        return None
+    found = set(_LOTTEON_LISTING_NO.findall(sku_name or ''))
+    if len(found) != 1:
+        return None
+    listing = found.pop()
+    if listing == current.group(1):
+        return None
+    return f'https://www.lotteon.com/p/product/{listing}'
+
+
 def office_block_in(page: str) -> bool:
     """주문서 글자에 사무실 배송지(김사무 · 사무실길 58 · 1층 102호)가 한 덩어리로 보이는가.
 
@@ -3013,9 +3037,32 @@ try {
                 FailReason.PERMISSION_DENIED,
             )
         if snap.get('error') == 'seller-read-failed':
+            failed_url = str(a.order.product_url or '')
+            listing_url = (
+                lotteon_listing_url(failed_url, a.order.sku) if source.key == 'lotteon' else None
+            )
+            if listing_url:
+                # 삼바에 저장된 묶음 주소(PD…)가 죽었다('상품정보가 없습니다') — 상품명에 적힌 그 상품의 번호(LE…) 주소로 한 번만
+                # 다시 연다. 판매자(롯데백화점)·옵션·주문서 대조는 새 주소에서도 똑같이 거친다. 주문의 상품 주소를 바꿔 두어
+                # 뒤 단계(정가 읽기·옵션 다시 고르기·몰 주소 재시도)도 살아 있는 주소를 쓰게 한다 — 바꾼 뒤에는 주소 번호가
+                # 상품명 번호와 같아 다시 이 길로 오지 않는다(실기 2026-11-30 3485364073 2915079836 나이키 FJ6040 270)
+                self.note(
+                    '상품 주소',
+                    mask_text(
+                        f'{failed_url} 에서 판매자를 못 읽었다(페이지 제목: {str(snap.get("product_name") or "-")[:40]}) — '
+                        f'상품명에 적힌 상품번호 주소 {listing_url} 로 다시 연다'
+                    ),
+                )
+                self._close_product_tabs(account, str(snap.get('product_url') or failed_url))
+                a.order.product_url = listing_url
+                retry_extra = {k: v for k, v in (extra or {}).items() if k != 'sku'}
+                return self._snapshot_once(a, account, retry_extra or None, probe)
             raise AgentFailure(
                 'needs_ai',
-                '판매자를 읽지 못했다 — 다른 판매자로 확정하지 않고 구매하지 않는다',
+                mask_text(
+                    '판매자를 읽지 못했다 — 다른 판매자로 확정하지 않고 구매하지 않는다'
+                    f'(연 주소: {failed_url[-60:] or "-"}, 페이지 제목: {str(snap.get("product_name") or "-")[:40]})'
+                ),
                 FailReason.UNKNOWN,
             )
         if snap.get('error') in ENTRY_ERRORS:
