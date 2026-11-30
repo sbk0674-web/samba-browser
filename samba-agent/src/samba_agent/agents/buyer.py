@@ -885,6 +885,16 @@ def ships_direct_always(source_key: str, seller: str | None) -> bool:
     return source_key in ('lotteon', 'musinsa') or is_poison_seller(seller)
 
 
+def overseas_destination(shipping: dict[str, object] | None) -> bool:
+    """받는 곳이 해외 주소인가 — 주소가 있는데 한글이 한 글자도 없다('… Union City, NJ, US' 모양).
+
+    국내 쇼핑몰 주문서는 주소 검색(우편번호 찾기)으로만 주소를 받는다 — 해외 주소는 넣을 수 없다. 주소가 비었으면
+    판단하지 않는다(False — 예전 판정 그대로).
+    """
+    address = str((shipping or {}).get('address') or '').strip()
+    return bool(address) and not re.search(r'[가-힣]', address)
+
+
 def decide_order_type(
     order: OrderRef, normal_price: float | None, forced: str | None = None, forwarder: bool = False
 ) -> tuple[str, str]:
@@ -2332,6 +2342,10 @@ class BuyerAgent(AgentBase):
     _order_type_noted: tuple[str, str] | None = None
     # 주문번호 → 받는 곳이 라자다 배대지인가(삼바웨이브 배송지를 한 번만 본다)
     _forwarder_seen: dict[str, bool] | None = None
+    # 주문번호 → 받는 곳이 해외 주소인가(eBay 손님 — 삼바웨이브 배송지를 한 번만 본다)
+    _overseas_seen: dict[str, bool] | None = None
+    # 해외 주소 까대기 근거를 남긴 주문번호(주문당 한 번만 남긴다)
+    _overseas_noted: str | None = None
 
     def __call__(self, assignment: Assignment) -> AgentResult:
         self._dry_run = assignment.dry_run
@@ -5396,6 +5410,25 @@ try {
         self._shipping_fn = provider
 
     def order_type_of(self, order: OrderRef, snap: dict[str, object] | None = None) -> str:
+        """이 주문의 배송 종류. 규칙(_order_type_by_rules)이 손님 주소로 보내라고 해도 그 주소가 해외면 까대기다.
+
+        받는 곳이 해외 주소(eBay 손님 — 한글 없는 주소)면 국내 주문서에 넣을 수 없다 — 사무실로 받아 해외로 보낸다.
+        '항상 직배' 규칙(2026-11-29) 전의 eBay 주문 3건은 정가 비교로 까대기가 돼 사무실로 받았는데, 규칙이 바뀐 뒤
+        미국 주소를 무신사 우편번호 찾기에 넣다 '저장 안 됨: 폼 유지'로 멈췄다(실기 2026-11-30 23-15473-14721).
+        규칙이 이미 까대기면 배송지를 읽지 않는다(까대기는 공급자를 부르지 않는다 — 플레이북 §4).
+        """
+        kind = self._order_type_by_rules(order, snap)
+        if kind in ('direct', 'gift') and self._is_overseas(order):
+            if self._overseas_noted != order.order_no:
+                self._overseas_noted = order.order_no
+                self.note(
+                    '배송 종류',
+                    '까대기 — 받는 곳이 해외 주소라 국내 주문서에 넣을 수 없다(사무실로 받아 보낸다)',
+                )
+            return 'kkadaegi'
+        return kind
+
+    def _order_type_by_rules(self, order: OrderRef, snap: dict[str, object] | None = None) -> str:
         """이 주문의 배송 종류(decide_order_type). 정할 수 없으면 사람에게 넘긴다.
 
         삼바웨이브 태그는 이 판정의 **결과**로 기록되는 값이지 입력이 아니다(사용자 설명 2026-09-24).
@@ -5486,6 +5519,24 @@ try {
             return False
         return not (shipping and str(shipping.get('address') or '').strip())
 
+    def _is_overseas(self, order: OrderRef) -> bool:
+        """받는 곳이 해외 주소인가(overseas_destination). 포이즌 판매건은 보지 않는다(수령지가 국내 창고다).
+
+        삼바웨이브 배송지를 주문당 한 번만 읽고 참/거짓만 남긴다(원문은 담지 않는다). 못 읽으면 False —
+        예전 판정대로 가고 다음 호출에서 다시 읽는다.
+        """
+        if self._shipping_fn is None or is_poison_seller(order.seller):
+            return False
+        seen = self._overseas_seen if self._overseas_seen is not None else {}
+        self._overseas_seen = seen
+        if order.order_no not in seen:
+            try:
+                shipping = self._shipping_fn(order.wave_key, 'direct')
+            except (WaveError, AgentFailure):
+                return False
+            seen[order.order_no] = overseas_destination(shipping)
+        return seen[order.order_no]
+
     def _is_forwarder(self, order: OrderRef) -> bool:
         """받는 곳이 라자다 해외 배대지인가(수취인·주소에 LAZADA). 포이즌·선물은 보지 않는다.
 
@@ -5506,6 +5557,10 @@ try {
                 str(shipping.get(k) or '') for k in ('name', 'address', 'address_detail')
             )
             seen[order.order_no] = 'lazada' in text.lower()
+            # 해외 주소인지도 같이 남긴다(_is_overseas 가 삼바웨이브를 한 번 더 읽지 않게)
+            if self._overseas_seen is None:
+                self._overseas_seen = {}
+            self._overseas_seen[order.order_no] = overseas_destination(shipping)
             # 선물이 막힌 지역(제주·도서산간)인지도 같이 남긴다 — 원문은 담지 않는다
             self._gift_blocked_seen[order.order_no] = gift_blocked_address(
                 str(shipping.get('address') or '')
