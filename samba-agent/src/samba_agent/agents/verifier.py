@@ -37,7 +37,14 @@ _PROVINCE_WORD = re.compile(
 def _identity_address_key(value: object) -> str:
     # Preserve separate numeric components when a site gives one combined address.
     # Removing all spaces turns "47 401동" into "47401동" and breaks digit boundaries.
-    raw = re.sub(r'\([^)]*\)', ' ', str(value or ''))
+    # 괄호 속 참고 글자는 지운다. 겹괄호 '((○○동 123-4))'·괄호 속 괄호도 안쪽부터 통째로 지우고 짝 없는 괄호 글자도
+    # 뺀다 — 예전엔 첫 ')' 까지만 지워 ')' 한 글자가 남았고, 맞게 들어간 상세주소('…101호')가 불일치로 멈췄다
+    # (실기 2026-11-30 20261129061786: 결제·기입 뒤 address_detail 불일치)
+    raw, before = str(value or ''), None
+    while before != raw:
+        before = raw
+        raw = re.sub(r'\([^()]*\)', ' ', raw)
+    raw = re.sub(r'[()]', ' ', raw)
     # 포이즌 수령지는 삼바에 옛 지번(인천 서구 원창동 488 로지스허브)으로, 롯데온 등은 새 도로명(서해구 원석로 196)으로 보인다
     # (행정구역 개편 — 사용자 2026-11-29, 실기 21315232161013299 미즈노: 맞게 배송됐는데 주소 불일치로 멈춤). 같은 곳으로 맞춘다
     raw = re.sub(r'원창동\s*488(?!\d|-)\s*', '원석로 196 ', raw).replace('로지스허브', ' ')
