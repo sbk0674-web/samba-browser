@@ -4571,17 +4571,23 @@ try {
             return None
         import concurrent.futures
 
+        # 주문 옵션(스냅샷과 같은 표기) — 옵션마다 값이 다른 상품은 스크립트가 이 옵션 칩을 눌러 그 옵션의 값을 읽는다
+        order_size = json.loads(snapshot_args(self.spec.name, a.order)).get('size')
+
         def run(account: str) -> tuple[str, float | None]:
             bridge = (
                 self.bridge.with_lane(f'{source.key}-q-{account}')
                 if self.parallel_accounts
                 else self.bridge
             )
+            quick_args: dict[str, object] = {'sku': a.order.product_url, 'profile': account}
+            if order_size:
+                quick_args['size'] = order_size
             try:
                 raw = bridge.call(
                     'run_script',
                     name=source.quick_price_script,
-                    args=json.dumps({'sku': a.order.product_url, 'profile': account}),
+                    args=json.dumps(quick_args, ensure_ascii=False),
                 ).result
                 out = json.loads(split_page_dialogs(raw)[0])
             except Exception:  # noqa: BLE001 — 빠른 비교 실패는 주문서 비교로 넘긴다
@@ -4597,11 +4603,18 @@ try {
             price = _as_float(out.get('my_price'))
             if price <= 0:
                 return account, None
-            # 상품 화면 '나의 할인가'(쿠폰 반영) — 주문서 총액이 이보다 크게 비싸면 쿠폰이 빠진 것이다(_order_prep 검사)
-            my_prices[account] = price
+            if out.get('option_priced') and not out.get('option_picked'):
+                # 옵션마다 값이 다른 상품인데 주문 옵션 칩을 못 골랐다 — 화면가는 싼 옵션 기준이라 주문 옵션의 값이 아니다.
+                # 주문서와 견주면 쿠폰이 원래 안 붙는 옵션을 '쿠폰 미적용 의심'으로 멈춘다(실기 2026-11-30 20261130A1C864:
+                # 290 은 60,990원·쿠폰 없음인데 고르기 전 화면가 40,040원과 견줘 3계정 모두 멈춤). 순위에만 쓴다
+                unpicked.append(account)
+            else:
+                # 상품 화면 '나의 할인가'(쿠폰 반영) — 주문서 총액이 이보다 크게 비싸면 쿠폰이 빠진 것이다(_order_prep 검사)
+                my_prices[account] = price
             return account, price - _as_float(out.get('max_reward'))
 
         my_prices: dict[str, float] = {}
+        unpicked: list[str] = []
         self._quick_my_prices = my_prices
         self.step(f'{self.spec.name}: 계정 {len(accounts)}개 빠른 비교(할인가·최대 적립)')
         workers = (
@@ -4623,6 +4636,12 @@ try {
             '빠른 비교',
             ' · '.join(f'{acc} {v:,.0f}' for acc, v in scores if v is not None) + f' → {ranked[0]}',
         )
+        if unpicked:
+            self.note(
+                '빠른 비교',
+                f'옵션마다 값이 다른 상품인데 주문 옵션({order_size or "없음"}) 칩을 못 골랐다({", ".join(unpicked)}) — '
+                '화면가를 쿠폰 검사에 쓰지 않는다',
+            )
         return ranked
 
     def _quote_batch(
