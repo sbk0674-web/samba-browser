@@ -39,16 +39,14 @@ from samba_agent.gateway.slack_bot import SambaBot
 from samba_agent.llm.decide import make_decide
 from samba_agent.ops.crosscheck import CrossChecker, LedgerRow
 from samba_agent.ops.crosscheck import configure as configure_crosscheck
-from samba_agent.ops.dewu_order import make_shihuo_handler
-from samba_agent.ops.dewu_tracking import start_dewu_tracking_loop
 from samba_agent.ops.diagnose import diagnose
 from samba_agent.ops.events import EventLog
 from samba_agent.ops.lotteon_gift_tracking import start_lotteon_gift_tracking_loop
 from samba_agent.ops.masking import mask_text
 from samba_agent.ops.money_alerts import MoneyBalanceAlerts
-from samba_agent.ops.slack_post import SlackChannelPoster
 from samba_agent.ops.releases import ReleaseStore
 from samba_agent.ops.site_scripts import install_missing
+from samba_agent.ops.slack_post import SlackChannelPoster
 from samba_agent.ops.source_audit import (
     DETAIL_JS,
     LIST_JS,
@@ -145,37 +143,6 @@ def make_export(settings: 'Settings') -> tuple[ExportQueue, ExportFn] | None:
     return queue, make_exporter(
         queue, routing, wait_s=settings.export_wait_s, deferred=EXPORT_DEFERRED
     )
-
-
-def _alipay_approve(bridge: BridgeClient, merchant: str = '得物') -> Callable[[int], str]:
-    """알리페이 결제창 비밀번호 — 앱의 phone_approve_payment(provider='alipay')가 키마스터에서 넣는다."""
-
-    def approve(amount_krw: int) -> str:
-        try:
-            return bridge.call(
-                'phone_approve_payment',
-                provider='alipay',
-                amountKrw=max(int(amount_krw), 1),
-                merchant=merchant,
-                methodLabel='알리페이',
-            ).result
-        except BridgeError as e:
-            return f'refused: {e}'
-
-    return approve
-
-
-def _pc_call(bridge: BridgeClient) -> Callable[[str, dict[str, object]], str]:
-    """淘宝 PC 구매용 브릿지 호출(레인 taobao) — 결과 글자만 돌려준다."""
-    scoped = bridge.scoped(['new_tab', 'run_js', 'fill_secret']).with_lane('taobao')
-
-    def call(tool: str, args: dict[str, object]) -> str:
-        try:
-            return scoped.call(tool, **args).result
-        except BridgeError as e:
-            return f'error: {e}'
-
-    return call
 
 
 def make_cancel_export(
@@ -548,22 +515,8 @@ def main() -> None:
             operator_drain=operator_service.drain
             if operator_service is not None and not office_scoped
             else None,
-            # 중국 크림(식화) 주문은 폰 得物 앱으로 산다 — 알리페이 비밀번호는 앱 폰 결제 도구가 키마스터에서 넣는다
-            phone_sources=(
-                {
-                    'SHIHUO': make_shihuo_handler(
-                        wave,
-                        _alipay_approve(bridge.scoped(['phone_approve_payment'])),
-                        phone_repair_enabled=settings.repair_enabled,
-                        approve_other=_alipay_approve(
-                            bridge.scoped(['phone_approve_payment']), merchant='淘宝'
-                        ),
-                        pc_call=_pc_call(bridge),
-                    )
-                }
-                if wave is not None and not office_scoped
-                else {}
-            ),
+            # 중국 크림(식화) 폰 구매(得物·唯品会 앱)는 사장님 지시로 뺐다(2026-11-30) — 임성희폰을 쓰지 않는다
+            phone_sources={},
             sources=frozenset(
                 x.strip().upper() for x in settings.intake_sources.split(',') if x.strip()
             ),
@@ -588,20 +541,15 @@ def main() -> None:
     if settings.slack_bot_token and settings.slack_app_token:
         slack_app = App(token=settings.slack_bot_token.get_secret_value())
 
-    if wave is not None:
-        # 중국 크림 得物 주문 송장 — 3시간마다 큐가 비었을 때만 모은다
-        # 사람 대기(needs_ai)는 폰을 쓰지 않으니 빼고, 대기·실행 중인 작업이 없을 때만 돈다
-        start_dewu_tracking_loop(
-            wave, idle=lambda: not any(j.state in ('queued', 'running') for j in queue.live())
+    # 중국 크림 得物 송장 수집(폰 得物 앱 읽기)은 사장님 지시로 뺐다(2026-11-30)
+    # 롯데ON 선물 주문 송장(폰 카카오톡 읽기) — 기본 켜짐. 2026-10-20 에 당근 폰 자동화와 겹쳐 끈 적이 있으나
+    # 당근 작업을 한 달째 안 해 이유가 사라졌다(사용자 2026-11-18). 끄려면 SAMBA_LOTTEON_GIFT_TRACKING=0
+    if wave is not None and os.environ.get('SAMBA_LOTTEON_GIFT_TRACKING') != '0':
+        start_lotteon_gift_tracking_loop(
+            wave,
+            idle=lambda: not any(j.state in ('queued', 'running') for j in queue.live()),
+            state_dir=settings.db_path.parent,
         )
-        # 롯데ON 선물 주문 송장(폰 카카오톡 읽기) — 기본 켜짐. 2026-10-20 에 당근 폰 자동화와 겹쳐 끈 적이 있으나
-        # 당근 작업을 한 달째 안 해 이유가 사라졌다(사용자 2026-11-18). 끄려면 SAMBA_LOTTEON_GIFT_TRACKING=0
-        if os.environ.get('SAMBA_LOTTEON_GIFT_TRACKING') != '0':
-            start_lotteon_gift_tracking_loop(
-                wave,
-                idle=lambda: not any(j.state in ('queued', 'running') for j in queue.live()),
-                state_dir=settings.db_path.parent,
-            )
     bot = SambaBot(slack_app, worker, queue, settings, _diagnose_text)
     money_slack_app = None
     if settings.money_alert_slack_bot_token is not None:
@@ -766,8 +714,11 @@ def main() -> None:
                 return None
 
         # 교차 검증 알림은 #samba-wave 로 (사장님 지시 2026-11-26) — 주문 채널에는 올리지 않는다
-        _cc_poster = (SlackChannelPoster(slack_app, settings.crosscheck_slack_channel)
-                      if slack_app is not None else None)
+        _cc_poster = (
+            SlackChannelPoster(slack_app, settings.crosscheck_slack_channel)
+            if slack_app is not None
+            else None
+        )
 
         def _cc_post(text: str) -> None:
             if _cc_poster is not None:
@@ -800,7 +751,9 @@ def main() -> None:
             # 주문 작업이 도는 동안에는 브라우저를 건드리지 않는다
             idle=lambda: not any(j.state in ('queued', 'running') for j in queue.live()),
         )
-        if not settings.crosscheck_off:  # 사장님 지시 2026-11-27: 교차검증 통째로 끔(SAMBA_CROSSCHECK_OFF=1)
+        if (
+            not settings.crosscheck_off
+        ):  # 사장님 지시 2026-11-27: 교차검증 통째로 끔(SAMBA_CROSSCHECK_OFF=1)
             threading.Thread(
                 target=checker.run_forever, args=(stop.is_set,), daemon=True, name='crosscheck'
             ).start()
