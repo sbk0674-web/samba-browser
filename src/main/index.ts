@@ -21,8 +21,6 @@ import type { SyncEngineHolder } from './sync/engine'
 import { runLoginHarness, writeVaultLocked } from './e2e/login-harness'
 import { chromeUserAgent } from './browser/webstore-ua'
 import { humanBusyInWindow } from './browser/human-activity'
-import { isBlankUrl } from './browser/idle-windows'
-import { defaultTabUrl } from '../shared/settings'
 
 // 브라우저 프로세스 크래시 덤프를 로컬에 남긴다(서버 업로드 없음). 원인 추적용
 crashReporter.start({ uploadToServer: false, compress: false })
@@ -66,6 +64,9 @@ if (!app.requestSingleInstanceLock()) {
   let lastSecondInstanceAt = 0
   app.on('second-instance', () => {
     if (!windows || windows.all().length === 0) return
+    // 앱이 뜬 지 1분 안의 두 번째 실행은 사람이 아니라 재시작 경쟁(워치독·배포 스크립트가 거의 동시에 띄움)이다 —
+    // 새 창을 만들면 재시작마다 빈 창이 하나씩 늘어난다(2026-11-30)
+    if (process.uptime() < SECOND_INSTANCE_QUIET_SEC) return
     // 사람이 방금(HUMAN_BUSY_MS 안) 어느 창에든 입력 중이면 새 창을 띄우지 않는다 — 그 사이의 두 번째 실행은
     // 사람이 아니라 스크립트(워치독·하네스)가 띄운 것이라, 로그인하던 창의 포커스를 빼앗으면 안 된다
     if (windows.all().some((e) => humanBusyInWindow(e.win))) return
@@ -87,6 +88,9 @@ process.on('unhandledRejection', (reason) => {
 
 /** 연달아 들어온 second-instance 를 새 창으로 받지 않는 간격 */
 const SECOND_INSTANCE_THROTTLE_MS = 1500
+
+/** 앱이 뜬 뒤 이 시간(초) 안에 들어온 second-instance 는 새 창을 만들지 않는다 */
+const SECOND_INSTANCE_QUIET_SEC = 60
 
 // second-instance(새 창)·종료 정리에서 써야 하므로 모듈 스코프로 올려둔다
 let windows: WindowManager | undefined
@@ -214,14 +218,17 @@ app
     // 창 별칭(브릿지가 이름으로 찾는 창)도 함께 되살린다 — 첫 창은 이미 만들어져 있으니 이름만 붙인다
     // 첫 창(주문처리 기본 창)은 이름 없는 저장 창에만 쓴다 — 이름 있는 창을 첫 창에 붙이면 기본 창이 그 별칭 창이 된다
     // (예: 저장 파일 맨 앞이 hair_booking 이면 주문처리 창이 'hair_booking' 으로 바뀌어 그 호출이 주문처리 창에 탭을 만들었다)
+    // 별칭 창(하네스·스크립트가 X-Samba-Window 로 만든 창)은 되살리지 않는다 — 호출자가 필요할 때 다시 만든다.
+    // 되살리면 재시작마다 창이 5~6개로 뜬다(2026-11-30 재시작 직후 별칭 창 4개가 한꺼번에 떴다)
     let firstUsed = false
     for (const group of loadSavedWindowGroups(savedTabsFile)) {
+      if (group.name !== null) continue
       let entry: WindowEntry
-      if (!firstUsed && group.name === null) {
+      if (!firstUsed) {
         entry = first
         firstUsed = true
       } else {
-        entry = wm.create(group.name ? { name: group.name } : {})
+        entry = wm.create()
       }
       restoreInto(entry, group.tabs)
     }
@@ -242,17 +249,16 @@ app
       if (saveTimer) clearTimeout(saveTimer)
       saveTimer = setTimeout(() => {
         if (savingStopped) return
-        const home = defaultTabUrl(ipc.settings.get())
+        // 별칭 창은 저장하지 않는다(복원도 안 한다) — 호출자가 다시 만들 창이 재시작마다 되살아나 쌓였다
         writeSavedWindowGroups(
           savedTabsFile,
           wm
             .all()
+            .filter((e) => e.name === null)
             .map((e) => ({
               name: e.name,
               tabs: savedTabsOf(e.tabs.listAll(), (id) => e.tabs.isUserTab(id))
             }))
-            // 별칭 창이 홈·빈 페이지뿐이면 저장하지 않는다 — 호출자가 다시 만들 창이 재시작마다 되살아나 쌓였다
-            .filter((g) => g.name === null || !g.tabs.every((t) => isBlankUrl(t.url, home)))
         )
       }, 800)
     }
