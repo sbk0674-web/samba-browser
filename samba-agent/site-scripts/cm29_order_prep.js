@@ -27,10 +27,11 @@ read(tx)
 // 금액 숫자가 늦게 채워지는 때가 있다 — 조금 더 기다리며 다시 읽는다
 for (let i = 0; i < 8 && !out.total; i++) { await sleep(500); ({ t, tx } = await text()); read(tx) }
 if (!out.total) {
-  // 그래도 못 읽으면 화면에 무엇이 보였는지(금액 줄 이름만 — 이름·주소·전화는 넣지 않는다) 남긴다. 다음엔 원인을 바로 알 수 있다
-  const seen = [...tx.matchAll(/[가-힣]{0,4} ?(?:결제|주문) ?금액 ?[\d,]{0,9}원?/g)].map(m => m[0].trim()).slice(0, 3).join('|')
+  // 그래도 못 읽으면 화면에 무엇이 보였는지 남긴다 — 주소·글자 수·주문서 탭 수·금액 줄 이름(정해진 낱말만, 이름·주소·전화는
+  // 안 들어간다). 다음엔 원인(다른 탭을 읽었는지·화면이 덜 떴는지·줄 이름이 바뀌었는지)을 바로 알 수 있다
+  const seen = [...tx.matchAll(/(?:총|최종)? ?(?:결제|주문) ?금액 ?[\d,]{0,9}원?/g)].map(m => m[0].trim()).slice(0, 3).join('|')
   const where = String(await page.url().catch(() => '')).replace(/^https?:\/\/[^/]+/, '').split('?')[0].slice(0, 20)
-  out.note = '총 결제금액 못 읽음(' + where + ' ' + tx.length + '자, 금액 줄: ' + (seen || '없음') + ')'
+  out.note = '총 결제금액 못 읽음(' + where + ' ' + tx.length + '자 탭' + c.length + ', 금액 줄: ' + (seen || '없음') + ')'
   return out
 }
 const lim = tx.match(/사용 가능 ([\d,]+)원 ?\/ ?보유 ([\d,]+)원/)

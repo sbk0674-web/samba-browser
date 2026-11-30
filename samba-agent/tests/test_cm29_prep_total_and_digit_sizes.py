@@ -82,8 +82,9 @@ const page={waitFor:async()=>{throw new Error('timeout')},
 (async()=>{const r=await run({profile:'acc'},tabs,page,async()=>{});
  assert.equal(r.ok,false);assert.equal(r.total,null);
  assert.ok(r.note.startsWith('총 결제금액 못 읽음('),r.note);
- assert.ok(r.note.includes('/order/checkout'),r.note);assert.ok(r.note.includes('주문 금액 139,000원'),r.note);
- assert.ok(!/홍길동|010-1234|서울/.test(r.note),r.note);assert.ok(r.note.length<=80,String(r.note.length));
+ assert.ok(r.note.includes('/order/checkout'),r.note);assert.ok(r.note.includes('탭1'),r.note);
+ assert.ok(r.note.includes('결제 금액|총 주문 금액 139,000원'),r.note);
+ assert.ok(!/홍길동|010-1234|서울|어딘가/.test(r.note),r.note);assert.ok(r.note.length<=80,String(r.note.length));
 })().catch(e=>{console.error(e);process.exit(1)});
 """
     _node(code, 'cm29_order_prep.js')
