@@ -1,0 +1,533 @@
+"""무신사머니 상품권 충전 스크립트의 순수 함수 — 팝업 분류·주문서 검사·재시도 한도·상태 파일."""
+
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from samba_agent.ops import money_voucher_buy as m
+
+KST = m.KST
+
+# 실기 2026-11-30 주문서(링크로 보내기 + 카드 결제 + 롯데카드) 요소 목록 일부 — 이름 값은 비었는지만
+FORM_TREE = '\n'.join(
+    [
+        '[34] radio "연락처로 보내기"',
+        '[35] radio value="off"',
+        '[39] radio "카카오톡으로 보내기"',
+        '[40] radio value="off"',
+        '[42] radio "링크로 보내기"',
+        '[43] radio value="on"',
+        '[70] textbox name=recipientName filled',
+        '[45] textbox name=senderName filled',
+        '[60] radio "카드 결제"',
+        '[61] radio value="on"',
+        '[71] textbox "카드를 선택해주세요." value="롯데카드"',
+        '[74] textbox value="일시불"',
+        '[68] button "70,000원 결제하기"',
+    ]
+)
+FORM_TEXT = '주문 상품 무신사머니 상품권 무신사머니 7만원 상품권 70,000원 결제 수단 무신사페이 혜택 관리 카드 결제'
+URL = 'https://www.musinsa.com/order/order-form'
+
+
+# ─── 팝업 분류 ───
+
+
+def test_hecto_by_url():
+    assert m.classify_popups([{'url': 'https://npg.settlebank.co.kr/pay', 'title': ''}]) == 'hecto'
+
+
+def test_hecto_by_title_or_text_even_with_lottecard():
+    ps = [
+        {'url': 'https://sps.lottecard.co.kr/app/x', 'title': '롯데카드'},
+        {'url': 'https://pg.example.com/', 'title': '', 'text': '핵토파이낸셜 결제'},
+    ]
+    assert m.classify_popups(ps) == 'hecto'
+    assert m.classify_popups([{'url': 'https://x.com', 'title': 'HECTO Financial'}]) == 'hecto'
+    assert m.classify_popups([{'url': 'https://x.com', 'text': '헥토파이낸셜'}]) == 'hecto'
+
+
+def test_lottecard_only():
+    ps = [{'url': 'https://sps.lottecard.co.kr/app/paypage', 'title': '롯데카드'}]
+    assert m.classify_popups(ps) == 'lottecard'
+
+
+def test_none_unknown_loading():
+    assert m.classify_popups([]) == 'none'
+    assert m.classify_popups([{'url': 'https://pay.other.com/'}]) == 'unknown'
+    # 롯데카드처럼 보여도 접두어가 정확해야 한다
+    assert m.classify_popups([{'url': 'https://evil.com/?sps.lottecard.co.kr/'}]) == 'unknown'
+    assert m.classify_popups([{'url': 'about:blank'}, {'url': 'https://sps.lottecard.co.kr/a'}]) == 'loading'
+
+
+# ─── 재시도 한도 ───
+
+
+def test_retry_limit():
+    assert m.decide_after_popup('hecto', 1, 5) == 'retry'
+    assert m.decide_after_popup('hecto', 4, 5) == 'retry'
+    assert m.decide_after_popup('hecto', 5, 5) == 'give_up'
+    assert m.decide_after_popup('lottecard', 5, 5) == 'proceed'
+    assert m.decide_after_popup('none', 1, 5) == 'abort'
+    assert m.decide_after_popup('unknown', 1, 5) == 'abort'
+
+
+# ─── 주문서·금액 ───
+
+
+def test_order_form_ok():
+    f = m.parse_order_form(URL, FORM_TREE, FORM_TEXT)
+    assert f.amount == 70_000
+    assert f.pay_button_amount == 70_000
+    assert f.qty == 1 and '1장' in f.qty_basis
+    assert f.card == '롯데카드' and f.installment == '일시불'
+    assert f.send_via == 'link'
+    assert f.card_pay_on is True
+    assert m.check_order_form(f) == []
+    assert m.required_input_problems(f) == []
+
+
+def test_order_form_wrong_amount_and_card():
+    tree = FORM_TREE.replace('70,000원 결제하기', '700,000원 결제하기').replace('value="롯데카드"', 'value=""')
+    text = FORM_TEXT.replace('70,000원', '7,000원')
+    f = m.parse_order_form(URL, tree, text)
+    bad = m.check_order_form(f)
+    assert any('상품 금액' in b for b in bad)
+    assert any('결제하기 버튼 금액' in b for b in bad)
+    assert any('롯데카드' in b for b in bad)
+    assert any('수량' in b for b in bad)  # 금액이 안 맞으면 1장으로 추정하지 않는다
+
+
+def test_order_form_wrong_host_and_product():
+    f = m.parse_order_form('https://evil.example/order', FORM_TREE, FORM_TEXT.replace('7만원', '5만원'))
+    bad = m.check_order_form(f)
+    assert any('무신사가 아님' in b for b in bad)
+    assert any('상품명' in b for b in bad)
+
+
+def test_explicit_quantity_two_fails():
+    f = m.parse_order_form(URL, FORM_TREE, FORM_TEXT.replace('70,000원', '70,000원 수량 2'))
+    assert f.qty == 2
+    assert any('수량' in b for b in m.check_order_form(f))
+
+
+def test_contact_default_with_empty_recipient_blocks():
+    tree = (
+        FORM_TREE.replace('[35] radio value="off"', '[35] radio value="on"')
+        .replace('[43] radio value="on"', '[43] radio value="off"')
+        .replace('recipientName filled', 'recipientName empty')
+        + '\n[38] textbox name=recipientMobile empty'
+    )
+    f = m.parse_order_form(URL, tree, FORM_TEXT)
+    assert f.send_via == 'contact'
+    probs = m.required_input_problems(f)
+    assert probs and 'recipientName' in probs[0] and 'recipientMobile' in probs[0]
+
+
+def test_link_with_empty_recipient_name_blocks():
+    # 실기: 링크·카카오도 받는 분 이름이 비면 "받는 분의 이름을 확인해주세요"로 막힌다
+    f = m.parse_order_form(URL, FORM_TREE.replace('recipientName filled', 'recipientName empty'), FORM_TEXT)
+    probs = m.required_input_problems(f)
+    assert probs and 'recipientName' in probs[0] and '--recipient-name' in probs[0]
+    assert 'recipientMobile' not in probs[0]
+
+
+def test_radio_on_missing():
+    assert m.radio_on(FORM_TREE, '없는 방식') is None
+    assert m.radio_on(FORM_TREE, '카카오톡으로 보내기') is False
+
+
+# ─── 코드·잔여 시간·주문내역 판정 ───
+
+
+def test_left_seconds_and_code_line():
+    assert m.parse_left_seconds('09:41') == 581
+    assert m.parse_left_seconds('x') is None
+    assert m.parse_left_seconds(None) is None
+    line = m.code_line('1234567', '09:41')
+    assert '1234567' in line and '09:41' in line and '디지로카' in line
+
+
+def test_code_line_not_masked():
+    # 7자리 숫자코드는 마스킹 패턴(전화번호)에 걸리지 않아야 그대로 보인다
+    from samba_agent.ops.masking import mask_text
+
+    line = m.code_line('0101234', '05:00')
+    assert mask_text(line) == line
+
+
+def test_judge_paid():
+    since = datetime(2026, 11, 30, 10, 0, 0, tzinfo=KST)
+    old = '202611300030110004'
+    new = '202611301000300001'
+    assert m.judge_paid([new, old], [old], since) == (m.R_PAID, new)
+    assert m.judge_paid([old], [old], since) == (m.R_NOT_PAID, None)
+    assert m.judge_paid(None, [old], since) == (m.R_UNKNOWN, None)
+    # 기준 목록을 못 읽었는데 새 번호도 없으면 단정하지 않는다
+    assert m.judge_paid([old], None, since) == (m.R_UNKNOWN, None)
+    # 기준 목록이 없어도 시각이 뒤면 결제됨
+    assert m.judge_paid([new], None, since) == (m.R_PAID, new)
+
+
+# ─── 상태 파일·중복 방지 ───
+
+
+def _run(stage: str, started: str, result: object, step: str = 'done', no: object = None) -> dict:
+    return {'run_id': started, 'stage': stage, 'started_kst': started, 'result': result, 'step': step, 'order_no': no}
+
+
+def test_state_roundtrip(tmp_path: Path):
+    p = tmp_path / 'out' / 'state.json'
+    assert m.load_state(p) == {'runs': []}
+    r = _run('pay', '2026-11-30T10:00:00+09:00', None, 'approving')
+    m.save_run(p, r)
+    r['result'] = m.R_SUCCESS
+    m.save_run(p, r)
+    st = m.load_state(p)
+    assert len(st['runs']) == 1 and st['runs'][0]['result'] == m.R_SUCCESS
+    for i in range(60):
+        m.save_run(p, _run('checkout', f'x{i}', 'ok'))
+    assert len(m.load_state(p)['runs']) == m.STATE_KEEP
+
+
+def test_state_broken_file(tmp_path: Path):
+    p = tmp_path / 's.json'
+    p.write_text('{깨짐', encoding='utf-8')
+    assert m.load_state(p) == {'runs': []}
+
+
+def test_preflight_unknown_blocks_without_force():
+    st = {'runs': [_run('pay', '2026-11-29T10:00:00+09:00', m.R_UNKNOWN)]}
+    assert m.preflight(st, '2026-11-30', force=False)
+    assert m.preflight(st, '2026-11-30', force=True) is None
+
+
+def test_preflight_unfinished_approving_blocks():
+    st = {'runs': [_run('pay', '2026-11-29T10:00:00+09:00', None, 'approving')]}
+    assert m.preflight(st, '2026-11-30', force=False)
+
+
+def test_preflight_same_day_success_blocks():
+    st = {'runs': [_run('pay', '2026-11-30T09:00:00+09:00', m.R_SUCCESS, no='2026113009')]}
+    assert m.preflight(st, '2026-11-30', force=False)
+    assert m.preflight(st, '2026-12-01', force=False) is None
+
+
+def test_preflight_ignores_non_pay_runs():
+    st = {'runs': [_run('popup', '2026-11-30T09:00:00+09:00', m.R_UNKNOWN), _run('checkout', 'a', m.R_SUCCESS)]}
+    assert m.preflight(st, '2026-11-30', force=False) is None
+
+
+def test_preflight_dry_run_does_not_block_real_pay():
+    # 시험 결과는 같은 날 성공으로 치지 않는다 — 다음 실제 pay 가 --force 없이 돈다
+    st = {'runs': [_run('pay', '2026-11-30T09:00:00+09:00', m.R_DRY_RUN)]}
+    assert m.preflight(st, '2026-11-30', force=False) is None
+
+
+# ─── 롯데카드 승인(가짜 브릿지) ───
+
+
+class _Res:
+    def __init__(self, result: str) -> None:
+        self.result = result
+        self.steps: list = []
+
+
+class FakeBridge:
+    """도구 이름·스크립트로 응답을 고르는 가짜 브릿지. 부른 순서를 events 에 남긴다."""
+
+    def __init__(self, events: list, approve_reply: str = 'ok') -> None:
+        self.events = events
+        self.approve_reply = approve_reply
+        self.approve_args: dict | None = None
+        self.closed: list[str] = []
+
+    def call(self, name: str, **kw: object) -> _Res:
+        if name == 'phone_approve_payment':
+            self.events.append('approve')
+            self.approve_args = dict(kw)
+            return _Res(self.approve_reply)
+        if name == 'list_tabs':
+            return _Res('[{"id": "p1", "kind": "popup"}, {"id": "t1", "kind": "tab"}]')
+        if name == 'close_tab':
+            self.closed.append(str(kw.get('id')))
+            return _Res('ok')
+        if name == 'phone_get_screen':
+            return _Res('screen')
+        code = str(kw.get('code') or '')
+        if code == m._LOTTECARD_CODE_JS:
+            self.events.append('read_code')
+            return _Res('{"code": "1234567", "left": "09:30"}')
+        if 'order-detail' in code:
+            self.events.append('history')
+            return _Res('{"ok": true, "nos": []}')
+        return _Res('{}')
+
+
+class FakeShared:
+    def __init__(self, events: list, ok: bool = True) -> None:
+        self.events, self.ok = events, ok
+        self.acquire_args: tuple | None = None
+
+    def acquire(self, serial: str, owner: str, minutes: int = 30, wait: int = 1800, note: str = '') -> bool:
+        self.events.append('shared_acquire')
+        self.acquire_args = (serial, owner, minutes, wait)
+        return self.ok
+
+    def release(self, serial: str, owner: str) -> None:
+        self.events.append('shared_release')
+
+
+class FakeHarnessLock:
+    def __init__(self, events: list, ok: bool = True) -> None:
+        self.events, self.ok = events, ok
+
+    def acquire(self, timeout: float | None = None) -> bool:
+        self.events.append('harness_acquire')
+        return self.ok
+
+    def release(self) -> None:
+        self.events.append('harness_release')
+
+
+def _runner(tmp_path: Path, bridge: FakeBridge, **kw: object) -> m.Runner:
+    run = m._new_run('pay')
+    run['pay_click_kst'] = run['started_kst']
+    return m.Runner(
+        bridge,  # type: ignore[arg-type]
+        'pay',
+        'contact',
+        1,
+        m.Notifier(False, None),
+        tmp_path / 'state.json',
+        run,
+        **kw,  # type: ignore[arg-type]
+    )
+
+
+def _since() -> datetime:
+    return datetime(2026, 11, 30, 10, 0, 0, tzinfo=KST)
+
+
+def test_card_passed_to_phone_approve(tmp_path: Path):
+    ev: list = []
+    b = FakeBridge(ev, approve_reply='refused: dry-run (typed 2 digits then cancelled)')
+    r = _runner(tmp_path, b, dry_run_digits=2)
+    r.pay_lottecard([], _since())
+    assert b.approve_args is not None
+    assert b.approve_args['card'] == m.DEFAULT_CARD == 'SKYPASS롯데 플래티넘 체크카드 7053'
+    assert b.approve_args['provider'] == 'lottecard' and b.approve_args['code'] == '1234567'
+    assert b.approve_args['dryRunDigits'] == 2
+    # 옵션으로 다른 카드
+    b2 = FakeBridge([], approve_reply='refused: dry-run (typed 1 digits then cancelled)')
+    _runner(tmp_path, b2, card='LOCA', dry_run_digits=1).pay_lottecard([], _since())
+    assert b2.approve_args is not None and b2.approve_args['card'] == 'LOCA'
+
+
+def test_real_pay_passes_card_without_dry_run(tmp_path: Path, monkeypatch):
+    # 실제 결제: card 는 넘기고 dryRunDigits 는 넘기지 않는다. 완료 화면 대기는 0초로 줄여 주문내역 판정까지만
+    monkeypatch.setattr(m, 'COMPLETE_WAIT_S', 0.0)
+    b = FakeBridge([], approve_reply='ok')
+    r = _runner(tmp_path, b)
+    assert r.pay_lottecard([], _since()) == m.R_NOT_PAID
+    assert b.approve_args is not None
+    assert b.approve_args['card'] == m.DEFAULT_CARD
+    assert 'dryRunDigits' not in b.approve_args
+    # 결제 비밀번호는 키마스터 결제 수단 '기타'(other) = SKYPASS 카드 항목
+    assert b.approve_args['vaultProvider'] == m.DEFAULT_VAULT_PROVIDER == 'other'
+
+
+def test_vault_provider_passed_and_overridable(tmp_path: Path):
+    b = FakeBridge([], approve_reply='refused: dry-run (typed 1 digits then cancelled)')
+    _runner(tmp_path, b, dry_run_digits=1).pay_lottecard([], _since())
+    assert b.approve_args is not None and b.approve_args['vaultProvider'] == 'other'
+    b2 = FakeBridge([], approve_reply='refused: dry-run (typed 1 digits then cancelled)')
+    _runner(tmp_path, b2, card='LOCA', vault_provider='lottecard', dry_run_digits=1).pay_lottecard(
+        [], _since()
+    )
+    assert b2.approve_args is not None
+    assert b2.approve_args['vaultProvider'] == 'lottecard' and b2.approve_args['card'] == 'LOCA'
+
+
+def test_vault_provider_option_default_and_choices(monkeypatch, tmp_path: Path):
+    # --vault-provider 기본 other, lottecard 도 받고 그 밖의 값은 argparse 가 거절한다
+    captured: dict = {}
+
+    class Stop(Exception):
+        pass
+
+    class S:
+        class _T:
+            def get_secret_value(self) -> str:
+                return 't'
+
+        bridge_token = _T()
+        bridge_url = 'http://127.0.0.1:1'
+
+    monkeypatch.setattr(m, '_settings', lambda: S())
+
+    def fake_save_run(path: Path, run: dict) -> None:
+        raise Stop()
+
+    orig = m.Runner.__init__
+
+    def spy(self, *a, **kw):  # type: ignore[no-untyped-def]
+        orig(self, *a, **kw)
+        captured['vp'] = self.vault_provider
+        captured['card'] = self.card
+
+    monkeypatch.setattr(m.Runner, '__init__', spy)
+    monkeypatch.setattr(m, 'save_run', fake_save_run)
+    monkeypatch.setattr(m.WindowGuard, 'names', lambda self: [])
+
+    base = ['--stage', 'checkout', '--state', str(tmp_path / 's.json'), '--no-slack']
+    for argv, want in ((base, 'other'), ([*base, '--vault-provider', 'lottecard'], 'lottecard')):
+        try:
+            m.main(argv)
+        except Stop:
+            pass
+        assert captured['vp'] == want
+        assert captured['card'] == m.DEFAULT_CARD
+    with pytest.raises(SystemExit):
+        m.main([*base, '--vault-provider', 'toss'])
+
+
+def test_dry_run_reply_recorded_as_test_not_success(tmp_path: Path):
+    ev: list = []
+    b = FakeBridge(ev, approve_reply='refused: dry-run (typed 2 digits then cancelled)')
+    r = _runner(tmp_path, b, dry_run_digits=2)
+    assert m.is_dry_run_reply(b.approve_reply)
+    assert not m.is_dry_run_reply('refused: stuck')
+    result = r.pay_lottecard([], _since())
+    assert result == m.R_DRY_RUN
+    st = m.load_state(tmp_path / 'state.json')
+    assert st['runs'][-1]['result'] == m.R_DRY_RUN
+    # 사람 입력 대기로 가지 않았고, 롯데카드 창(팝업)을 닫았다
+    assert r.run.get('step') == 'done'
+    assert 'p1' in b.closed
+    # 주문내역으로 혹시 결제됐는지 확인했다
+    assert 'history' in ev
+    # 같은 날 다음 실제 pay 는 막히지 않는다
+    assert m.preflight(st, r.run['started_kst'][:10], force=False) is None
+
+
+def test_dry_run_refused_other_reason_aborts_without_human_wait(tmp_path: Path):
+    b = FakeBridge([], approve_reply='refused: card-not-found')
+    r = _runner(tmp_path, b, dry_run_digits=2)
+    try:
+        r.pay_lottecard([], _since())
+        raise AssertionError('Abort 가 나야 한다')
+    except m.Abort as e:
+        assert '시험' in str(e)
+    assert r.run.get('step') != 'waiting_human'
+
+
+def test_phone_locks_order_and_release(tmp_path: Path):
+    ev: list = []
+    b = FakeBridge(ev, approve_reply='refused: dry-run (typed 1 digits then cancelled)')
+    shared = FakeShared(ev)
+    locks = m.PhoneLocks(shared=shared, harness=FakeHarnessLock(ev), serial='SERIAL1', owner='money-voucher:1:0')
+    r = _runner(tmp_path, b, dry_run_digits=1, phone_locks=locks)
+    r.pay_lottecard([], _since())
+    assert ev[:2] == ['shared_acquire', 'harness_acquire']
+    assert ev.index('approve') > ev.index('harness_acquire')
+    assert ev[-2:] == ['harness_release', 'shared_release']
+    assert shared.acquire_args == ('SERIAL1', 'money-voucher:1:0', 15, 600)
+
+
+def test_phone_locks_released_on_error(tmp_path: Path):
+    ev: list = []
+
+    class Boom(FakeBridge):
+        def call(self, name: str, **kw: object) -> _Res:
+            if name == 'phone_approve_payment':
+                raise RuntimeError('boom')
+            return super().call(name, **kw)
+
+    locks = m.PhoneLocks(shared=FakeShared(ev), harness=FakeHarnessLock(ev), serial='S', owner='o')
+    r = _runner(tmp_path, Boom(ev), phone_locks=locks)
+    try:
+        r.pay_lottecard([], _since())
+    except RuntimeError:
+        pass
+    assert ev[-2:] == ['harness_release', 'shared_release']
+
+
+def test_shared_lock_busy_no_approval(tmp_path: Path):
+    ev: list = []
+    b = FakeBridge(ev)
+    harness = FakeHarnessLock(ev)
+    locks = m.PhoneLocks(shared=FakeShared(ev, ok=False), harness=harness, serial='S', owner='o')
+    r = _runner(tmp_path, b, phone_locks=locks)
+    try:
+        r.pay_lottecard([], _since())
+        raise AssertionError('Abort 가 나야 한다')
+    except m.Abort:
+        pass
+    assert 'approve' not in ev and 'read_code' not in ev
+    assert 'harness_acquire' not in ev and 'shared_release' not in ev
+    assert 'p1' in b.closed  # 결제창을 닫았다
+
+
+def test_harness_lock_busy_no_approval_and_shared_released(tmp_path: Path):
+    ev: list = []
+    b = FakeBridge(ev)
+    locks = m.PhoneLocks(shared=FakeShared(ev), harness=FakeHarnessLock(ev, ok=False), serial='S', owner='o')
+    r = _runner(tmp_path, b, phone_locks=locks)
+    try:
+        r.pay_lottecard([], _since())
+        raise AssertionError('Abort 가 나야 한다')
+    except m.Abort:
+        pass
+    assert 'approve' not in ev
+    assert ev == ['shared_acquire', 'harness_acquire', 'shared_release']
+    assert 'p1' in b.closed
+
+
+def test_recipient_option_beats_env(monkeypatch, tmp_path: Path):
+    # 옵션이 없으면 환경변수, 옵션이 있으면 옵션(가짜 값만 쓴다)
+    monkeypatch.setenv(m.ENV_RECIPIENT_NAME, '환경')
+    monkeypatch.setenv(m.ENV_RECIPIENT_PHONE, '010-0000-0000')
+    captured: dict = {}
+
+    class Stop(Exception):
+        pass
+
+    class S:
+        class _T:
+            def get_secret_value(self) -> str:
+                return 't'
+
+        bridge_token = _T()
+        bridge_url = 'http://127.0.0.1:1'
+
+    monkeypatch.setattr(m, '_settings', lambda: S())
+
+    def fake_save_run(path: Path, run: dict) -> None:
+        raise Stop()
+
+    orig = m.Runner.__init__
+
+    def spy(self, *a, **kw):  # type: ignore[no-untyped-def]
+        orig(self, *a, **kw)
+        captured['name'] = self.recipient_name
+        captured['phone'] = self.recipient_phone
+
+    monkeypatch.setattr(m.Runner, '__init__', spy)
+    monkeypatch.setattr(m, 'save_run', fake_save_run)
+    monkeypatch.setattr(m.WindowGuard, 'names', lambda self: [])
+
+    def run(argv: list[str]) -> None:
+        # 상태 파일 쓰기에서 멈춘다(브릿지·창에 닿기 전)
+        try:
+            m.main(argv)
+        except Stop:
+            pass
+
+    base = ['--stage', 'checkout', '--state', str(tmp_path / 's.json'), '--no-slack']
+    run(base)
+    assert captured == {'name': '환경', 'phone': '01000000000'}
+    captured.clear()
+    run([*base, '--recipient-name', '옵션'])
+    assert captured['name'] == '옵션' and captured['phone'] == '01000000000'

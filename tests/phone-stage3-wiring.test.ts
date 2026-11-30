@@ -755,4 +755,125 @@ describe('통합 ② 결제 도구 → 확인 카드 → 앱 승인 → 키패�
     expect(out.content[0].text).toBe('ok')
     expect(out.content[0].text).not.toContain(SECRET)
   })
+
+  // --- 롯데카드 로카페이: 카드 ↔ 금고 결제 수단 짝(사장님 2026-11-30: 결제 수단 '기타' = SKYPASS 카드) ----
+
+  const LOTTE_HOST = 'lottecard.co.kr'
+  const LOTTE: AccountDto = {
+    ...ACCOUNT,
+    id: 31,
+    label: '롯데카드-a',
+    username: 'lotte-a',
+    isDefault: false
+  }
+
+  /** 로카페이 결제 비밀번호 화면 → 완료(appOnly — 웹 성공 확인 없이 끝난다) */
+  function scriptLottePassword(adb: ScriptedAdb): void {
+    adb.pushScreen('com.lcacApp', keypadScreen())
+    adb.pushScreen('com.lcacApp', hierarchy([button('결제가 완료되었습니다', 300)]))
+  }
+
+  /** 구매 사이트 계정(7, 항목 없음) + 롯데카드 계정(31, items 의 결제 수단 항목) */
+  function lotteHarness(
+    items: string[],
+    asked: Array<{ accountId: number; provider?: string }>
+  ): Harness {
+    const site = { ...ACCOUNT, itemTypes: ['login'] } as AccountDto
+    return harness(db, {
+      vault: {
+        listAccounts: (host?: string) => (host === LOTTE_HOST ? [LOTTE] : host === HOST ? [site] : []),
+        hasPaymentItem: (id: number, p: string) => id === LOTTE.id && items.includes(p),
+        getPaymentSecretForFill: (args: { accountId: number; provider?: string }) => {
+          asked.push({ accountId: args.accountId, provider: args.provider })
+          return args.accountId === LOTTE.id && args.provider !== undefined && items.includes(args.provider)
+            ? { value: SECRET }
+            : { value: null, reason: 'not-found' }
+        }
+      }
+    })
+  }
+
+  const lotteReq = {
+    provider: 'lottecard',
+    amountKrw: 70_000,
+    merchant: '무신사',
+    methodLabel: '롯데카드'
+  } as const
+
+  it("c) 롯데카드 계정에 '기타'(other) 항목만 있으면 그 계정·other 항목으로 결제한다(SKYPASS 짝)", async () => {
+    const asked: Array<{ accountId: number; provider?: string }> = []
+    const h = lotteHarness(['other'], asked)
+    scriptLottePassword(h.adb)
+    const r = await createPhoneAgentBridge(h.deps).approvePayment(h.ctx, lotteReq)
+    expect(r).toEqual({ ok: true })
+    expect(asked).toEqual([{ accountId: LOTTE.id, provider: 'other' }])
+    expect(
+      h.steps.some((s) => s.label.includes('SKYPASS롯데 플래티넘 체크카드 7053') && s.label.includes('기타(other)'))
+    ).toBe(true)
+  })
+
+  it("c) 'lottecard' 항목이 있으면 지금 동작 그대로 — LOCA 1832·lottecard 항목", async () => {
+    const asked: Array<{ accountId: number; provider?: string }> = []
+    const h = lotteHarness(['lottecard', 'other'], asked)
+    scriptLottePassword(h.adb)
+    const r = await createPhoneAgentBridge(h.deps).approvePayment(h.ctx, lotteReq)
+    expect(r).toEqual({ ok: true })
+    expect(asked).toEqual([{ accountId: LOTTE.id, provider: 'lottecard' }])
+    expect(h.steps.some((s) => s.label.includes('LOCA Professional 1832'))).toBe(true)
+  })
+
+  it("c) 'lottecard' 항목만 있는 계정은 예전과 같다(짝 도입 전과 같은 계정·항목)", async () => {
+    const asked: Array<{ accountId: number; provider?: string }> = []
+    const h = lotteHarness(['lottecard'], asked)
+    scriptLottePassword(h.adb)
+    const r = await createPhoneAgentBridge(h.deps).approvePayment(h.ctx, lotteReq)
+    expect(r).toEqual({ ok: true })
+    expect(asked).toEqual([{ accountId: LOTTE.id, provider: 'lottecard' }])
+  })
+
+  it('a) 도구의 vaultProvider=other 가 계정 찾기와 비밀번호 양쪽에 쓰인다', async () => {
+    const asked: Array<{ accountId: number; provider?: string }> = []
+    const h = lotteHarness(['lottecard', 'other'], asked)
+    scriptLottePassword(h.adb)
+    const bridge = createPhoneAgentBridge(h.deps)
+    const payTool = createPayTool({
+      tick: () => null,
+      onStep: h.ctx.onStep,
+      run: (req) => bridge.approvePayment(h.ctx, req)
+    })
+    const out = (await (
+      payTool as unknown as { handler: (a: Record<string, unknown>) => Promise<unknown> }
+    ).handler({ ...lotteReq, vaultProvider: 'other' })) as { content: Array<{ text: string }> }
+    expect(out.content[0].text).toBe('ok')
+    // lottecard 항목도 있지만 지정한 '기타' 항목만 읽는다
+    expect(asked).toEqual([{ accountId: LOTTE.id, provider: 'other' }])
+  })
+
+  it("a) vaultProvider=other 인데 롯데카드 계정에 '기타' 항목이 없으면 lottecard 항목으로 바꿔 내지 않는다", async () => {
+    const asked: Array<{ accountId: number; provider?: string }> = []
+    const h = lotteHarness(['lottecard'], asked)
+    scriptLottePassword(h.adb)
+    const r = await createPhoneAgentBridge(h.deps).approvePayment(h.ctx, {
+      ...lotteReq,
+      vaultProvider: 'other'
+    })
+    expect(r.ok).toBe(false)
+    expect(asked.every((a) => a.provider === 'other')).toBe(true)
+  })
+
+  it('d) vaultProvider 와 card 가 다른 짝이면 계정도 찾지 않고 card-not-found', async () => {
+    const asked: Array<{ accountId: number; provider?: string }> = []
+    const h = lotteHarness(['lottecard', 'other'], asked)
+    scriptLottePassword(h.adb)
+    const r = await createPhoneAgentBridge(h.deps).approvePayment(h.ctx, {
+      ...lotteReq,
+      vaultProvider: 'lottecard',
+      card: 'SKYPASS'
+    })
+    expect(r).toMatchObject({ ok: false, reason: 'card-not-found' })
+    expect(r.detail).toContain('vaultProvider')
+    expect(h.confirms).toHaveLength(0)
+    expect(asked).toEqual([])
+    expect(h.adb.calls.some((c) => c.join(' ').includes('com.lcacApp'))).toBe(false)
+  })
 })

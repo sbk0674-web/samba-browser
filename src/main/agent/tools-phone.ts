@@ -448,6 +448,11 @@ export interface PayToolRequest {
   methodLabel: string
   /** 결제 앱 안에서 고를 카드 이름의 일부(예: "현대") */
   card?: string
+  /**
+   * 롯데카드 로카페이만: 결제 비밀번호를 읽을 키마스터 결제 수단 항목.
+   * 'lottecard' = LOCA Professional 1832, 'other' = 결제 수단 '기타' = SKYPASS롯데 플래티넘 체크카드 7053
+   */
+  vaultProvider?: 'lottecard' | 'other'
   /** 결제 앱 자체의 키마스터 계정(네이버페이면 naver.com 계정)의 아이디 또는 라벨 */
   payAccount?: string
   /** 웹 결제창이 보여 준 숫자코드(롯데카드 앱카드 7자리) — 앱의 코드 입력 화면에 친다 */
@@ -490,6 +495,15 @@ export function createPayTool(ctx: PayToolContext): PhoneTool {
         .describe(
           'part of the card name to pay with inside the pay app, e.g. "현대" for 현대카드 or "LOCA" for 롯데카드. ' +
             'The tool switches the selected card to it before paying and refuses (card-not-found) if the app has no such card.'
+        ),
+      vaultProvider: z
+        .enum(['lottecard', 'other'])
+        .optional()
+        .describe(
+          'lottecard only: which KeyMaster payment-method item of the 롯데카드 account to use - ' +
+            'lottecard = LOCA Professional 1832, other = KeyMaster payment method \'기타\' = SKYPASS 카드 ' +
+            '(SKYPASS롯데 플래티넘 체크카드 7053). The tool swipes to that card and types that item\'s password. ' +
+            'Refuses (card-not-found) if card points to the other card.'
         ),
       dryRunDigits: z
         .number()
@@ -536,6 +550,7 @@ export function createPayTool(ctx: PayToolContext): PhoneTool {
           merchant: args.merchant,
           methodLabel: args.methodLabel,
           ...(args.card === undefined ? {} : { card: args.card }),
+          ...(args.vaultProvider === undefined ? {} : { vaultProvider: args.vaultProvider }),
           ...(args.dryRunDigits === undefined ? {} : { dryRunDigits: args.dryRunDigits }),
           ...(args.payAccount === undefined ? {} : { payAccount: args.payAccount }),
           ...(args.code === undefined ? {} : { code: args.code })

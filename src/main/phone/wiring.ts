@@ -31,6 +31,7 @@ import {
   runPayApproval,
   PAY_APP_ACCOUNT_HOST,
   PAY_APP_TO_PAYMENT_PROVIDER,
+  swipePairFromRequest,
   type PayProvider,
   type PayResult,
   type PayRunDeps
@@ -359,32 +360,56 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
     siteHost: string,
     provider: PayProvider,
     wanted: string | undefined,
-    page: PagePort = deps.page
-  ): { account: AccountDto | null; ambiguous?: string[]; missing?: string } => {
+    page: PagePort = deps.page,
+    /**
+     * 찾을 금고 결제 수단 항목(롯데카드 로카페이의 카드 짝만 넘긴다). 없으면 결제앱의 기본 결제 수단 하나 —
+     * 지금 동작 그대로다. 기본이 아닌 결제 수단('기타' 등)은 결제앱 자체 계정(lottecard.co.kr)에서만 센다:
+     * 구매 사이트 계정의 '기타' 항목은 롯데카드 비밀번호가 아니다
+     */
+    vaultProviders?: readonly PaymentProvider[]
+  ): {
+    account: AccountDto | null
+    ambiguous?: string[]
+    missing?: string
+    /** 고른 계정이 가진 첫 결제 수단 항목(vaultProviders 를 넘겼을 때만) */
+    vaultProvider?: PaymentProvider
+  } => {
     const paymentProvider = PAY_APP_TO_PAYMENT_PROVIDER[provider]
     const appHost = PAY_APP_ACCOUNT_HOST[provider]
     // 앱 계정이 따로 없는 결제 수단(토스·카카오·페이코)은 구매 사이트 계정만 본다
     const appAccounts = appHost === undefined ? [] : deps.vault.listAccounts(appHost)
-    const hasSecret = (a: AccountDto): boolean =>
-      deps.vault.hasPaymentItem
-        ? deps.vault.hasPaymentItem(a.id, paymentProvider)
-        : a.itemTypes.includes('password')
-    const name = wanted?.trim() ?? ''
-    if (name) {
-      const named = appAccounts.filter((a) => a.username === name || a.label === name)
-      const hit = named.find(hasSecret) ?? named[0]
-      return hit ? { account: hit } : { account: null, missing: name }
+    const providers = vaultProviders ?? [paymentProvider]
+    const hasItem = (a: AccountDto, p: PaymentProvider): boolean => {
+      if (p !== paymentProvider && !appAccounts.some((x) => x.id === a.id)) return false
+      return deps.vault.hasPaymentItem
+        ? deps.vault.hasPaymentItem(a.id, p)
+        : p === paymentProvider && a.itemTypes.includes('password')
     }
-    const site = accountFor(siteHost, page)
-    if (site && hasSecret(site)) return { account: site }
-    const withSecret = appAccounts.filter(hasSecret)
-    if (withSecret.length === 1) return { account: withSecret[0] }
-    if (withSecret.length > 1) {
-      const preferred = withSecret.find((a) => a.isDefault)
-      if (preferred) return { account: preferred }
-      return { account: null, ambiguous: withSecret.map((a) => a.username) }
+    const hasSecret = (a: AccountDto): boolean => providers.some((p) => hasItem(a, p))
+    const pick = (): { account: AccountDto | null; ambiguous?: string[]; missing?: string } => {
+      const name = wanted?.trim() ?? ''
+      if (name) {
+        const named = appAccounts.filter((a) => a.username === name || a.label === name)
+        const hit = named.find(hasSecret) ?? named[0]
+        return hit ? { account: hit } : { account: null, missing: name }
+      }
+      const site = accountFor(siteHost, page)
+      if (site && hasSecret(site)) return { account: site }
+      const withSecret = appAccounts.filter(hasSecret)
+      if (withSecret.length === 1) return { account: withSecret[0] }
+      if (withSecret.length > 1) {
+        const preferred = withSecret.find((a) => a.isDefault)
+        if (preferred) return { account: preferred }
+        return { account: null, ambiguous: withSecret.map((a) => a.username) }
+      }
+      return { account: site }
     }
-    return { account: site }
+    const picked = pick()
+    if (vaultProviders === undefined || !picked.account) return picked
+    // 짝 순서대로(기본 먼저) 고른 계정이 가진 첫 결제 수단 항목
+    const account = picked.account
+    const vp = providers.find((p) => hasItem(account, p))
+    return vp === undefined ? picked : { ...picked, vaultProvider: vp }
   }
 
   /** 계정에 배정된 폰이 지금 붙어 있으면 그 폰만, 아니면 연결된 폰 전부 */
@@ -452,7 +477,25 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
   const approvePayment = async (ctx: PhoneRunContext, req: PayToolRequest): Promise<PayResult> => {
     const page = ctx.page ?? deps.page
     const siteHost = page.host()
-    const picked = payAccountFor(siteHost, req.provider, req.payAccount, page)
+    // 롯데카드 로카페이: 카드 ↔ 금고 결제 수단 짝(LOCA 1832 ↔ 'lottecard', SKYPASS 7053 ↔ 'other' = 키마스터 '기타').
+    // 요청(vaultProvider → card)으로 정하고, 못 정하면 계정이 가진 항목으로 정한다(기본 짝 먼저). 다른 결제앱은 짝이 없다
+    const swipe = PAY_PROVIDERS[req.provider].swipeCard
+    const pairs = swipe?.pairs
+    let pairProviders: PaymentProvider[] | undefined
+    // 요청으로 정해진 짝의 결제 수단 — 계정에 그 항목이 없어도 다른 항목으로 바꾸지 않는다(비밀번호 not-found 로 끝난다)
+    let requestedVaultProvider: PaymentProvider | undefined
+    if (swipe && pairs) {
+      const choice = swipePairFromRequest(swipe, req.vaultProvider, req.card)
+      if (choice.kind === 'conflict') {
+        ctx.onStep(tr('phone.payRejected', { reason: choice.detail }), false)
+        return { ok: false, reason: 'card-not-found', detail: choice.detail }
+      }
+      if (choice.kind === 'pair') requestedVaultProvider = choice.pair.vaultProvider
+      pairProviders =
+        choice.kind === 'pair' ? [choice.pair.vaultProvider] : pairs.map((p) => p.vaultProvider)
+    }
+    const picked = payAccountFor(siteHost, req.provider, req.payAccount, page, pairProviders)
+    const vaultProvider = requestedVaultProvider ?? picked.vaultProvider
     if (picked.ambiguous) {
       const list = picked.ambiguous.join(', ')
       ctx.onStep(
@@ -554,7 +597,9 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
         // 시험 입력(dry-run)을 취소하고 키패드에서 빠져나올 때만 쓴다
         back: (s) => deps.ops.key(s, 'back'),
         // 결제창 숫자코드(롯데카드 앱카드) 입력 — 비밀 값은 지나가지 않는다
-        typeText: (s, text) => deps.ops.typeText(s, text)
+        typeText: (s, text) => deps.ops.typeText(s, text),
+        // 롯데카드 로카페이 카드 캐러셀 넘기기(카드 그림을 누르면 이용내역이 열린다) — 기존 adb swipe
+        swipe: (s, from, to, ms) => deps.ops.swipe(s, from, to, ms)
       },
       // 폰이 잠들어 있으면 결제 앱 화면을 못 읽는다 — 앱을 부르기 전에 깨운다(실기 2026-09-30)
       launchApp: async (serial, link) => {
@@ -603,6 +648,8 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
         merchant: req.merchant,
         methodLabel: req.methodLabel,
         ...(req.card === undefined ? {} : { cardHint: req.card }),
+        // 짝이 정해졌을 때만(롯데카드): 쓸어 고를 카드와 비밀번호를 읽을 결제 수단 항목이 이것으로 정해진다
+        ...(vaultProvider === undefined ? {} : { vaultProvider }),
         ...(req.dryRunDigits === undefined ? {} : { dryRunDigits: req.dryRunDigits }),
         ...(req.code === undefined ? {} : { code: req.code }),
         phoneLabel: deps.phones.list().find((p) => p.serial === serial)?.label ?? serial,
