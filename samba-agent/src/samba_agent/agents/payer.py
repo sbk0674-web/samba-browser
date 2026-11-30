@@ -1135,6 +1135,27 @@ class PayerAgent(AgentBase):
     # 삼바웨이브 내부 API 클라이언트. factory 가 꽂는다(없으면 결제 직전 재조회를 건너뛴다)
     _wave: 'WaveClient | None' = None
     money_balance_alert: Callable[[str, list[object]], object] | None = None
+    # 카톡결제 요청 전에 폰 카카오톡이 알림을 받을 수 있게 하는 함수(ops.kakao_wake.make_kakao_wake).
+    # __main__ 이 꽂는다 — 없으면(시험 등) 건너뛴다
+    kakao_wake: Callable[[], str] | None = None
+
+    def _ensure_kakaotalk_reachable(self) -> None:
+        """카톡결제 요청을 보내기 전에 폰 카카오톡이 알림을 받을 수 있는지 보고, 강제 종료 상태면 깨운다.
+
+        롯데ON 선물 송장 읽기가 끝날 때 카카오톡을 강제 종료해 두면 결제요청이 폰에 울리지 않는다
+        (실기 2026-11-30 20261130103259271:001 — 요청 5번 동안 폰 알림 0건, 사람 승인 2회 미승인으로 멈춤).
+        여기서 결제·승인은 하지 않는다. 실패해도 결제 흐름은 그대로 간다 — 근거만 남긴다.
+        """
+        if self.kakao_wake is None:
+            return
+        self.step('payer: 폰 카카오톡 알림 수신 확인')
+        try:
+            state = self.kakao_wake()
+        except Exception as e:  # noqa: BLE001 — 폰 확인 실패가 결제를 막으면 안 된다
+            state = f'확인 실패({type(e).__name__})'
+        from samba_agent.ops.kakao_wake import LABELS
+
+        self.note('카카오페이', f'폰 카카오톡 알림 수신: {LABELS.get(state, state)}')
 
     def set_wave(self, wave: 'WaveClient | None') -> None:
         """삼바웨이브 클라이언트를 꽂는다. 배선은 factory 가 한다."""
@@ -3063,6 +3084,8 @@ class PayerAgent(AgentBase):
         if provider == 'kakaopay' and _pay_provider(card) == 'kakaopay':
             # 카카오페이 PC 결제창은 QR/카톡결제 탭이다 — 카톡결제에 휴대폰·생년월일(키마스터 카카오페이 결제 항목)을 넣고
             # 결제요청을 눌러야 폰으로 결제 요청이 간다(사용자 2026-09-30 롯데온 카카오페이 머니)
+            # 요청은 카카오톡 메시지로 온다 — 폰 카카오톡이 강제 종료 상태면 알림이 안 울리니 먼저 깨운다(2026-11-30)
+            self._ensure_kakaotalk_reachable()
             kakao_front = self._kakao_talk_request(a)
             # 카카오페이 폰 화면은 하네스가 못 읽는다 — 자동 승인을 시도하지 않고 바로 사람에게 승인을 요청한다(사용자 규칙)
             if kakao_front:

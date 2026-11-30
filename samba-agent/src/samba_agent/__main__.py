@@ -550,6 +550,15 @@ def main() -> None:
             idle=lambda: not any(j.state in ('queued', 'running') for j in queue.live()),
             state_dir=settings.db_path.parent,
         )
+    # 카카오페이 결제요청(카톡결제) 전에 폰 카카오톡을 깨운다 — 위 선물 송장 읽기가 끝날 때 카카오톡을 강제 종료해
+    # 두면 결제요청 알림이 폰에 울리지 않는다(2026-11-30 저녁 요청 5번 전부 미승인). 끄려면 SAMBA_KAKAO_WAKE=0
+    if os.environ.get('SAMBA_KAKAO_WAKE') != '0':
+        from samba_agent.ops.kakao_wake import make_kakao_wake
+
+        kakao_wake = make_kakao_wake()
+        for agent in agents.values():
+            if isinstance(agent, PayerAgent):
+                agent.kakao_wake = kakao_wake
     bot = SambaBot(slack_app, worker, queue, settings, _diagnose_text)
     money_slack_app = None
     if settings.money_alert_slack_bot_token is not None:
