@@ -1866,13 +1866,35 @@ def snapshot_purchase_limit(out: dict[str, object]) -> str | None:
 CONFIRMED_SOLD_OUT = '확정 품절'
 
 
+# 품절 줄 끝에 붙은 값('[품절] L 43,600 품절' 의 43,600). 사이즈 숫자(270·095)는 쉼표가 없어 걸리지 않는다
+_SOLD_OUT_PRICE_TAIL_RE = re.compile(r'(?<=\S)\s+\d{1,3}(?:,\d{3})+\s*원?\s*$')
+
+
 def sold_out_option_matches(options: list[str], wanted: str | None) -> list[str]:
-    """선택지 중 '품절' 표시가 붙은 주문 옵션 항목(원문). 목록에 아예 없는 옵션은 품절 확증이 아니라 빈 목록이다."""
+    """선택지 중 '품절' 표시가 붙은 주문 옵션 항목(원문). 목록에 아예 없는 옵션은 품절 확증이 아니라 빈 목록이다.
+
+    롯데온은 살 수 있는 줄을 '이름 값'·'이름'·'값' 세 조각으로 주지만 품절 줄은 '[품절] L 43,600 품절' 한 덩이로만 준다.
+    값이 붙은 채로는 한 글자 사이즈(S·M·L)가 색과 같이 적힌 주문 옵션('블랙(Z1) / L')과 안 맞아, 품절 표시가 화면에
+    떠 있는데도 '선택지에 없다(품절 미확인)'로 멈췄다(실기 2026-11-30 롯데온 다이나핏 3485440400 2915195818).
+    값이 붙은 그대로 먼저 맞춰 보고(예전과 같다), 안 맞을 때만 끝의 값을 뗀 이름이 주문 옵션 조각 하나와 **똑같은**
+    품절 줄을 찾는다 — 품절 확증은 자동 취소로 이어지니 '포함'으로 넓히지 않는다(270 주문에 품절 '27' 금지).
+    """
     if not wanted:
         return []
     marked = {o: _SOLD_OUT_RE.sub('', o).strip() for o in options if _sold_out(o)}
     hits = set(matching_options(list(marked.values()), wanted))
-    return [o for o, bare in marked.items() if bare in hits]
+    found = [o for o, bare in marked.items() if bare in hits]
+    if found:
+        return found
+    pieces = {_norm(t) for t in re.split(r'[\s/]+', wanted.strip()) if _norm(t)}
+    same: dict[str, str] = {}
+    for o, bare in marked.items():
+        name = _SOLD_OUT_PRICE_TAIL_RE.sub('', bare).strip()
+        # 값이 붙어 있던 줄만 본다 — 값 없는 줄은 위에서 이미 맞춰 봤다
+        if name and name != bare and _norm(name) in pieces and not color_code_conflict(wanted, name):
+            same[o] = _norm(name)
+    # 서로 다른 조각에 걸린 품절 줄이 섞이면(색 줄과 사이즈 줄) 어느 것이 주문 옵션인지 모른다 — 확증이 아니다
+    return list(same) if len(set(same.values())) == 1 else []
 
 
 def sold_out_option_listed(options: list[str], wanted: str | None) -> bool:
