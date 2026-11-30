@@ -233,12 +233,33 @@ describe('롯데카드 앱카드(lottecard)', () => {
     el(5, 'PC 화면의 숫자코드를 입력해주세요.', { clickable: false }),
     el(6, '', { contentDesc: '숫자코드(7자리) 입력 키패드, 버튼' })
   ])
-  // 섞인 보안 키패드(contentDesc 숫자) + [입력완료]
+  // 숫자코드 키패드 화면(실기 2026-11-30 덤프): 제목 '숫자코드 입력' + 자리 표시 동그라미 circle_password_btn 7개
+  // (resource-id 때문에 isSecret 로 잡힌다 — 이것 때문에 비밀번호 화면으로 오판했다) + 섞인 키패드(desc 0~9·삭제·입력완료)
   const digits = ['2', '8', '6', '9', '7', '3', '1', '4', '0', '5']
   const codeKeypad = screen(APP, [
-    el(7, '숫자코드 입력', { clickable: false }),
-    ...digits.map((d, i) => el(10 + i, '', { contentDesc: d })),
-    el(30, '', { contentDesc: '입력완료' })
+    el(1, '', { className: 'android.view.ViewGroup', clickable: false, resourceId: rid('cl_root_view') }),
+    el(2, '', {
+      className: 'android.widget.RelativeLayout',
+      clickable: false,
+      resourceId: rid('transKeypad_main')
+    }),
+    el(7, '숫자코드 입력', {
+      className: 'android.widget.TextView',
+      clickable: false,
+      resourceId: rid('input_auth_title')
+    }),
+    ...Array.from({ length: 7 }, (_, k) =>
+      el(50 + k, '', {
+        resourceId: rid('circle_password_btn'),
+        clickable: false,
+        isSecret: true,
+        center: { x: 100 + k * 70, y: 300 },
+        bounds: { l: 80 + k * 70, t: 280, r: 120 + k * 70, b: 320 }
+      })
+    ),
+    ...digits.map((d, i) => el(10 + i, '', { className: 'android.widget.ImageView', contentDesc: d })),
+    el(29, '', { className: 'android.widget.ImageView', contentDesc: '삭제' }),
+    el(30, '', { className: 'android.widget.ImageView', contentDesc: '입력완료' })
   ])
   const password = screen(APP, [
     el(8, '결제 비밀번호 6자리', { clickable: false }),
@@ -247,13 +268,16 @@ describe('롯데카드 앱카드(lottecard)', () => {
   const done = screen(APP, [el(10, '결제가 완료되었습니다', { clickable: false })])
 
   const withCodeKeypad = (h: Harness): void => {
-    // 코드 키패드는 화면에서 읽는다(안내 화면엔 키패드가 없다) — 비밀번호 키패드만 시험용 배치
+    // 코드 키패드는 화면에서 읽는다(안내 화면엔 키패드가 없다) — 비밀번호 키패드만 시험용 배치.
+    // 숫자코드 화면에도 비밀 칸(circle_password_btn)이 있으니 isSecret 가 아니라 제목 글자로 가른다
     h.deps.keypad.fromUiTree = (s) =>
-      s.elements.some((e) => e.isSecret) ? fullLayout : keypadFromUiTree(s)
+      s.elements.some((e) => e.text.includes('숫자코드')) ? keypadFromUiTree(s) : fullLayout
   }
+  /** 코드 입력 뒤 [입력완료]를 누르기까지: 코드 친 화면 + 남아 있는 화면 3번(3번째에 누름) */
+  const codeThenDone = [codeKeypad, codeKeypad, codeKeypad, codeKeypad]
 
   it('LOCA 가 이미 선택돼 있으면 쓸지 않고 숫자 코드 → 키패드 뷰 → 코드 → 입력완료 → 결제 비밀번호 → 완료(appOnly)', async () => {
-    const h = harness({ screens: [home, codeIntro, codeKeypad, codeKeypad, password, done] })
+    const h = harness({ screens: [home, codeIntro, ...codeThenDone, password, done] })
     withCodeKeypad(h)
     const r = await runPayApproval(h.deps, request({ provider: 'lottecard', code: '7826101' }))
     expect(r).toEqual({ ok: true })
@@ -352,6 +376,104 @@ describe('롯데카드 앱카드(lottecard)', () => {
     expect(r.reason).toBe('stuck')
     expect(h.taps).toEqual([])
     expect(h.swipes).toEqual([])
+    expect(h.tapPassword).not.toHaveBeenCalled()
+  })
+
+  // --- 숫자코드 화면 ≠ 결제 비밀번호 화면(실기 2026-11-30: 코드 7칸 중 6칸에 결제 비밀번호가 눌림) ---------------
+
+  /** 비밀번호 입력이 불렸을 때까지 누른 탭 수를 남긴다 */
+  const trackPasswordAt = (h: Harness): number[] => {
+    const at: number[] = []
+    h.tapPassword.mockImplementation(async () => {
+      at.push(h.taps.length)
+      return 'ok'
+    })
+    return at
+  }
+  const CODE_YS = [1430, 1130, 1030, 1230, 1630, 1830, 1630]
+  const DONE_Y = 3030
+
+  it('숫자코드 화면은 캡처 차단 판정(isSecretScreen)은 그대로 비밀 화면이다', () => {
+    expect(isSecretScreen(codeKeypad, LC)).toBe(true)
+  })
+
+  it('① 자리 표시 동그라미(isSecret)가 있는 숫자코드 화면에서 결제 비밀번호가 아니라 코드 7자리를 누른다', async () => {
+    const h = harness({ screens: [home, codeKeypad, password, done] })
+    withCodeKeypad(h)
+    const vaultGet = vi.fn(() => ({ value: '149072' }))
+    h.deps.vault.getPaymentSecretForFill = vaultGet
+    const at = trackPasswordAt(h)
+    await runPayApproval(h.deps, request({ provider: 'lottecard', code: '7826101' }))
+    const ys = h.taps.map((t) => t[2])
+    expect(ys[0]).toBe(NUMBER_CODE.y)
+    expect(ys.slice(1, 8)).toEqual(CODE_YS)
+    // 비밀번호는 코드 7자리를 다 누른 뒤에야(코드 화면이 사라진 뒤) 한 번 — 그 전엔 금고 조회도 없다
+    expect(at).toEqual([8])
+    expect(vaultGet).not.toHaveBeenCalled()
+    expect(h.steps.some((s) => s.label === '결제창 숫자코드 입력')).toBe(true)
+  })
+
+  it('② 코드를 넣은 뒤 숫자코드 화면이 계속 남아 있으면 비밀번호를 누르지 않고 기다리다 stuck', async () => {
+    const h = harness({ screens: [home, codeKeypad] })
+    withCodeKeypad(h)
+    const r = await runPayApproval(h.deps, request({ provider: 'lottecard', code: '7826101' }))
+    expect(r.reason).toBe('stuck')
+    expect(h.tapPassword).not.toHaveBeenCalled()
+    const ys = h.taps.map((t) => t[2])
+    expect(ys.slice(1, 8)).toEqual(CODE_YS)
+    // ③ 남아 있는 동안 [입력완료]는 한 번만
+    expect(ys.filter((y) => y === DONE_Y)).toHaveLength(1)
+    expect(ys).toHaveLength(9)
+  })
+
+  it('③ [입력완료]는 코드 화면이 2폴링 넘게 남을 때만 — 2폴링 안에 넘어가면 누르지 않는다', async () => {
+    const quick = harness({ screens: [home, codeKeypad, codeKeypad, codeKeypad, password, done] })
+    withCodeKeypad(quick)
+    expect(
+      await runPayApproval(quick.deps, request({ provider: 'lottecard', code: '7826101' }))
+    ).toEqual({ ok: true })
+    expect(quick.taps.map((t) => t[2])).not.toContain(DONE_Y)
+
+    const slow = harness({ screens: [home, ...codeThenDone, codeKeypad, password, done] })
+    withCodeKeypad(slow)
+    const at = trackPasswordAt(slow)
+    expect(
+      await runPayApproval(slow.deps, request({ provider: 'lottecard', code: '7826101' }))
+    ).toEqual({ ok: true })
+    const ys = slow.taps.map((t) => t[2])
+    // 숫자 코드 → 코드 7자리 → (2폴링 대기) → 입력완료 한 번 → (남아 있어도 다시 안 누름) → 비밀번호
+    expect(ys).toEqual([NUMBER_CODE.y, ...CODE_YS, DONE_Y])
+    expect(at).toEqual([9])
+  })
+
+  it('④ 코드 뒤 비밀번호 화면(codeHint 글자 없음)에서 other 항목으로 비밀번호를 누르고 완료', async () => {
+    const h = harness({ screens: [lcHome(1), ...codeThenDone, password, done] })
+    withCodeKeypad(h)
+    const at = trackPasswordAt(h)
+    const r = await runPayApproval(
+      h.deps,
+      request({ provider: 'lottecard', code: '7826101', vaultProvider: 'other' })
+    )
+    expect(r).toEqual({ ok: true })
+    expect(h.swipes).toEqual([])
+    expect(h.tapPassword).toHaveBeenCalledTimes(1)
+    expect(h.tapPassword.mock.calls[0][0]).toMatchObject({ provider: 'other', accountId: 7 })
+    expect(at).toEqual([9])
+  })
+
+  it('⑤ dryRunDigits 를 줘도 숫자코드는 전부 넣고, 비밀번호만 일부 누른 뒤 취소한다', async () => {
+    const h = harness({ screens: [home, codeKeypad, password, password] })
+    withCodeKeypad(h)
+    const r = await runPayApproval(
+      h.deps,
+      request({ provider: 'lottecard', code: '7826101', dryRunDigits: 2 })
+    )
+    expect(r.ok).toBe(false)
+    expect(r.reason).toBe('dry-run')
+    expect(h.taps.map((t) => t[2]).slice(1, 8)).toEqual(CODE_YS)
+    expect(h.tapPassword).toHaveBeenCalledTimes(1)
+    expect(h.tapPassword.mock.calls[0][0]).toMatchObject({ maxDigits: 2 })
+    expect(h.backs).toEqual([SERIAL])
   })
 
   it('코드 키패드가 떴는데 요청에 code 가 없으면 아무것도 누르지 않고 code-missing', async () => {

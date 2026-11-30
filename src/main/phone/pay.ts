@@ -271,6 +271,8 @@ export const PAY_APP_ACCOUNT_HOST: Partial<Record<PayProvider, string>> = {
 export const MAX_PAY_STEPS = 30
 /** 화면이 그대로일 때 다음 확인까지 기다리는 시간 */
 export const PAY_POLL_MS = 1000
+/** 숫자코드를 넣은 뒤 코드 화면이 이 폴링 수를 넘게 남아 있으면 [입력완료]를 한 번 누른다 */
+export const CODE_DONE_AFTER_POLLS = 2
 
 export type PayGate = 'ok' | 'bad-amount' | 'vault-locked'
 
@@ -1005,6 +1007,9 @@ export async function runPayApproval(deps: PayRunDeps, req: PayRequest): Promise
   // 앱 안 경로(appPath)에서 다음에 누를 버튼 차례, 숫자코드를 넣었는가
   let pathIdx = 0
   let codeTyped = false
+  // 코드를 넣은 뒤 숫자코드 화면이 남아 있던 폴링 수, [입력완료]를 눌렀는가(한 번만)
+  let codeScreenPolls = 0
+  let codeDoneTapped = false
   // 쓸어서 고르는 카드(롯데카드 로카페이): 맞추기 전에는 [숫자 코드]도 코드 입력도 하지 않는다
   let swipeReady = swipeSpec === undefined
   let swipes = 0
@@ -1017,6 +1022,14 @@ export async function runPayApproval(deps: PayRunDeps, req: PayRequest): Promise
     screen = await deps.phones.screen(req.serial)
     const next = nextPayState(state, screen, spec)
     state = next.state
+    // 숫자코드 화면(롯데카드 로카페이): 자리 표시 동그라미(circle_password_btn)가 비밀 입력칸으로 잡혀 password 로
+    // 판정된다 — 그대로 두면 결제 비밀번호를 숫자코드 칸에 누른다(실기 2026-11-30). codeHint 글자가 있고
+    // passwordHint 글자가 없으면 비밀번호 화면이 아니라 숫자코드 화면으로 본다. 캡처 차단(isSecretScreen)은 그대로 둔다
+    const codeScreen =
+      spec.codeHint !== undefined &&
+      hasText(screen, spec.codeHint) &&
+      !hasText(screen, spec.passwordHint)
+    if (codeScreen && state === 'password') state = 'app_steps'
     // 비밀 화면을 벗어났으면 입력 직후 유예도 끝난다 — 다음 비밀 화면(카드사 PIN)은 새로 센다
     if (state !== 'password') secretAt = -1
 
@@ -1177,6 +1190,22 @@ export async function runPayApproval(deps: PayRunDeps, req: PayRequest): Promise
       lastTapped = null
       idlePolls = 0
       deps.onStep(tr('phone.payCodeTyped'), true)
+      await sleep(PAY_POLL_MS)
+      continue
+    }
+    // 코드를 넣은 뒤에도 숫자코드 화면이 남아 있으면 넘어가는 중일 수 있다 — 결제 비밀번호는 절대 누르지 않고 기다린다.
+    // CODE_DONE_AFTER_POLLS 폴링 넘게 남아 있으면 [입력완료](contentDesc)를 한 번만 누른다(다시 누르지 않는다).
+    // 끝내 안 넘어가면 MAX_PAY_STEPS 뒤 stuck
+    if (codeScreen && codeTyped) {
+      codeScreenPolls += 1
+      if (codeScreenPolls > CODE_DONE_AFTER_POLLS && !codeDoneTapped) {
+        const doneKey = screen.elements.find((e) => (e.contentDesc ?? '').trim() === '입력완료')
+        if (doneKey) {
+          codeDoneTapped = true
+          deps.onStep(tr('phone.payPathTap', { label: '입력완료' }), true)
+          await deps.phones.tap(req.serial, doneKey.center.x, doneKey.center.y)
+        }
+      }
       await sleep(PAY_POLL_MS)
       continue
     }
