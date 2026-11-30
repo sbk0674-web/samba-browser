@@ -16,7 +16,8 @@ import subprocess
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Self
 
@@ -41,12 +42,47 @@ class PhoneLock:
     같은 스레드가 다시 들어와도(재진입) 막히지 않는다.
     """
 
+    # 2026-11-30 폰 관제탑: 파일 잠금을 잡은 뒤 관제탑 열쇠도 받는다(SAMBA 브라우저·다른 PC·andrew·사람과 순서를 맞춘다).
+    # 급한 일(결제 승인·사람 손)이 오면 Phone._run 이 check_yield 로 알아채 PhoneYield 를 던지고 손을 뗀다.
+    YIELD_CHECK_S = 3.0
+
     def __init__(self, path: str, poll_s: float = 0.5) -> None:
         self._path = path
         self._poll = poll_s
         self._rlock = threading.RLock()
         self._depth = 0
         self._fh: object | None = None
+        self._owner_tid: int | None = None
+        self._lease_owner: str | None = None
+        self._last_check = 0.0
+        self._local = threading.local()
+
+    @property
+    def serial(self) -> str:
+        return os.environ.get('SAMBA_PAY_PHONE') or DEFAULT_PHONE
+
+    @contextmanager
+    def priority(self, level: str, purpose: str = '') -> Iterator[None]:
+        """이 스레드가 다음에 잡는 열쇠의 급한 정도(pay·gift·batch)와 용도. 기본은 batch."""
+        old = getattr(self._local, 'prio', None)
+        self._local.prio = (level, purpose)
+        try:
+            yield
+        finally:
+            self._local.prio = old
+
+    def check_yield(self) -> None:
+        """이 스레드가 열쇠를 쥐고 있는데 더 급한 일이 기다리면 PhoneYield. 3초에 한 번만 묻는다."""
+        if self._depth == 0 or self._owner_tid != threading.get_ident() or self._lease_owner is None:
+            return
+        now = time.monotonic()
+        if now - self._last_check < self.YIELD_CHECK_S:
+            return
+        self._last_check = now
+        from samba_agent.ops import phone_arbiter_client as arbiter
+
+        if arbiter.must_yield(self.serial, self._lease_owner):
+            raise PhoneYield('폰 관제탑: 더 급한 일(결제 승인·사람)이 폰을 기다린다 — 지금 작업을 멈추고 양보')
 
     def _try_file_lock(self) -> bool:
         fh = open(self._path, 'a+b')  # noqa: SIM115 — 잠금을 쥐고 있는 동안 열어 둔다
@@ -76,12 +112,34 @@ class PhoneLock:
                     self._rlock.release()
                     return False
                 time.sleep(self._poll)
+            if not self._take_lease(None if end is None else max(0.0, end - time.monotonic())):
+                self._drop_file_lock()
+                self._rlock.release()
+                return False
         self._depth += 1
         return True
 
-    def release(self) -> None:
-        self._depth -= 1
-        if self._depth == 0 and self._fh is not None:
+    def _take_lease(self, wait_s: float | None) -> bool:
+        from samba_agent.ops import phone_arbiter_client as arbiter
+
+        level, purpose = getattr(self._local, 'prio', None) or ('batch', '')
+        owner = f'harness-phone:{os.getpid()}:{threading.get_ident()}'
+        try:
+            ok = arbiter.acquire(
+                self.serial, owner, priority=level, purpose=purpose or '하네스 폰 작업',
+                wait_s=1800.0 if wait_s is None else wait_s,
+            )
+        except Exception:
+            log.warning('폰 관제탑 열쇠 요청 실패 — 파일 잠금만으로 진행', exc_info=True)
+            ok, owner = True, None  # type: ignore[assignment]
+        if ok:
+            self._lease_owner = owner
+            self._owner_tid = threading.get_ident()
+            self._last_check = time.monotonic()
+        return ok
+
+    def _drop_file_lock(self) -> None:
+        if self._fh is not None:
             fh, self._fh = self._fh, None
             try:
                 if os.name == 'nt':
@@ -91,6 +149,19 @@ class PhoneLock:
                     msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
             finally:
                 fh.close()  # type: ignore[attr-defined]
+
+    def release(self) -> None:
+        self._depth -= 1
+        if self._depth == 0:
+            owner, self._lease_owner, self._owner_tid = self._lease_owner, None, None
+            if owner is not None:
+                from samba_agent.ops import phone_arbiter_client as arbiter
+
+                try:
+                    arbiter.release(self.serial, owner)
+                except Exception:
+                    log.warning('폰 관제탑 열쇠 놓기 실패', exc_info=True)
+            self._drop_file_lock()
         self._rlock.release()
 
     def __enter__(self) -> Self:
@@ -188,6 +259,8 @@ class Phone:
         self.serial = serial
 
     def _run(self, *args: str, timeout: float = 20) -> str:
+        # 폰 관제탑이 양보를 요청했으면(결제 승인·사람 손) 다음 동작 전에 멈춘다
+        PHONE_BUSY.check_yield()
         done = subprocess.run(
             [self.adb, *adb_server_args(), '-s', self.serial, *args],
             capture_output=True,
@@ -344,6 +417,10 @@ def find_phone_serial(adb: str, want: str = DEFAULT_PHONE) -> str | None:
 
 class GiftAcceptError(Exception):
     """선물 수락 실패 — 사유는 사람에게 넘길 한 줄(개인정보 없음)."""
+
+
+class PhoneYield(GiftAcceptError):
+    """폰 관제탑이 양보를 요청했다 — 더 급한 일(결제 승인·사람 손)을 위해 지금 폰 작업을 멈춘다. 나중에 다시 한다."""
 
 
 def _visible(nodes: list[Node], text: str) -> Node | None:
@@ -611,7 +688,7 @@ def make_after_done(
             return 'SSG 선물 수락 못 함 — 결제 폰이 연결돼 있지 않다(카카오톡에서 직접 수락 필요, 기한 1주일)'
         phone = Phone(adb_path, serial)
         # 득물 구매·롯데ON 선물 송장과 폰 화면을 두고 부딪치지 않게 자물쇠를 잡고 한다
-        with PHONE_BUSY:
+        with PHONE_BUSY.priority('gift', 'SSG 선물 수락'), PHONE_BUSY:
             try:
                 foreground = phone.top_package()
                 if foreground not in (KAKAO, SSG_APP, 'com.sec.android.app.launcher', 'com.android.launcher', 'com.android.launcher3', 'launcher'):

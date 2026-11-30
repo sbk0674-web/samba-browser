@@ -525,7 +525,7 @@ def start_lotteon_gift_tracking_loop(
                         '[롯데ON 선물 송장] 폰 연결을 못 찾아 건너뜀 — %d분 뒤 다시', RETRY_S // 60
                     )
                     continue
-                with PHONE_BUSY:
+                with PHONE_BUSY.priority('batch', '롯데ON 선물 송장 읽기'), PHONE_BUSY:
                     if not idle():
                         wait = RETRY_S
                         continue

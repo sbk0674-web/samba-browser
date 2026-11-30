@@ -32,6 +32,11 @@ def test_shared_lock_call_and_user_screen_guards(monkeypatch, calls, foreground,
             events.append('unlock')
 
     class Busy:
+        @contextmanager
+        def priority(self, level, purpose=''):
+            assert level == 'gift'  # 선물 수락은 폰 관제탑에서 gift 급
+            yield
+
         def acquire(self, timeout):
             assert timeout == 0
             events.append('busy')

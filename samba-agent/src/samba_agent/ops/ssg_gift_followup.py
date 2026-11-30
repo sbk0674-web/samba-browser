@@ -26,7 +26,9 @@ def _shared_phone_lock(serial: str, owner: str):
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.PhoneLock(serial, owner, minutes=10, wait=0, note='SSG 선물 수락·독립 재확인')
+    return module.PhoneLock(
+        serial, owner, minutes=10, wait=0, note='SSG 선물 수락·독립 재확인', priority='gift'
+    )
 
 
 def make_phone_session():
@@ -57,7 +59,9 @@ def make_phone_session():
             raise GiftAcceptError('선물 확인 실기기 일련번호 불일치')
         owner = f'ssg-gift-followup:{os.getpid()}:{threading.get_ident()}'
         with _shared_phone_lock(real, owner):
-            if not PHONE_BUSY.acquire(timeout=0):
+            with PHONE_BUSY.priority('gift', 'SSG 선물 수락·재확인'):
+                got = PHONE_BUSY.acquire(timeout=0)
+            if not got:
                 raise GiftAcceptError('다른 하네스 폰 작업 중')
             try:
                 calls = re.findall(
@@ -189,7 +193,7 @@ def make_verify_only():
         serial = find_phone_serial(adb, want)
         if serial is None:
             raise GiftAcceptError('선물 독립 확인 폰 연결 없음')
-        with PHONE_BUSY:
+        with PHONE_BUSY.priority('gift', 'SSG 선물 독립 확인'), PHONE_BUSY:
             try:
                 line = accept_ssg_gift_by_search(
                     Phone(adb, serial),

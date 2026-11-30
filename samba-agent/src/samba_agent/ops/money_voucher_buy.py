@@ -763,12 +763,23 @@ class PhoneLocks:
     @contextlib.contextmanager
     def hold(self) -> Iterator[None]:
         """두 잠금을 차례로 잡고, 끝나면 역순으로 푼다. 못 잡으면 Abort(승인 시작 전)."""
-        if not self.shared.acquire(
-            self.serial, self.owner, minutes=LOCK_MINUTES, wait=LOCK_WAIT_S, note=self.note
-        ):
+        # 결제 승인은 폰 관제탑에서 가장 급한 일(pay) — 조회·선물 작업에 양보를 요청하고 먼저 받는다(2026-11-30)
+        try:
+            got = self.shared.acquire(
+                self.serial, self.owner, minutes=LOCK_MINUTES, wait=LOCK_WAIT_S, note=self.note,
+                priority='pay',
+            )
+        except TypeError:  # 관제탑 이전 판 공용 잠금(priority 인자 없음)
+            got = self.shared.acquire(
+                self.serial, self.owner, minutes=LOCK_MINUTES, wait=LOCK_WAIT_S, note=self.note
+            )
+        if not got:
             raise Abort('임성희폰 공용 잠금을 10분 안에 못 잡음 — 결제하지 않음')
         try:
-            if not self.harness.acquire(timeout=LOCK_WAIT_S):
+            level = getattr(self.harness, 'priority', None)
+            with level('pay', self.note) if callable(level) else contextlib.nullcontext():
+                got_harness = self.harness.acquire(timeout=LOCK_WAIT_S)
+            if not got_harness:
                 raise Abort('하네스 폰 잠금(phone.lock)을 10분 안에 못 잡음 — 결제하지 않음')
             try:
                 yield
@@ -1009,6 +1020,10 @@ class Runner:
         }
         if dry:
             args['dryRunDigits'] = self.dry_run_digits
+        if self.phone_locks is not None:
+            # 폰 관제탑 열쇠를 이미 쥐고 있다 — 앱의 결제 승인이 같은 열쇠로 하게 주인 이름을 넘긴다
+            # (안 넘기면 앱이 같은 급(pay)인 우리 열쇠를 기다리다 60초 뒤 거절한다)
+            args['leaseOwner'] = self.phone_locks.owner
         try:
             _res = self.bridge.call('phone_approve_payment', **args)
             approved = _res.result
