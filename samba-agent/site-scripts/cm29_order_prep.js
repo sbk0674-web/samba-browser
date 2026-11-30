@@ -6,8 +6,11 @@ const CK = /29cm\.co\.kr\/order\/checkout/
 const num = s => parseInt(String(s || '').replace(/[^\d]/g, ''), 10) || 0
 const out = { ok: false, total: null, coupon: 0, cart_coupon: 0, points_balance: null, points_used: 0, prepay: false, reward: 0, profile: args.profile || null, note: null }
 const text = async () => { const t = (await page.get({})).tree; return { t, tx: (t.split('PAGE TEXT:')[1] || '').replace(/\s+/g, ' ') } }
+// 금액 줄 이름은 스냅샷·결제수단 견적 스크립트와 같은 모양으로 읽는다('총 결제금액'·'최종 결제 금액').
+// 스냅샷은 '최종'도 읽어 원가를 주는데 여기는 '총'만 읽어, 같은 주문서에서 정돈만 실패했다(2026-11-30 새벽 9번 연속).
+const TOTAL = /(?:총|최종) 결제 ?금액 ([\d,]+)원/
 const read = tx => {
-  out.total = num((tx.match(/총 결제 ?금액 ([\d,]+)원/) || [])[1]) || null
+  out.total = num((tx.match(TOTAL) || [])[1]) || null
   out.coupon = num((tx.match(/ㄴ 상품 쿠폰 -?([\d,]+)원/) || [])[1])
   out.cart_coupon = num((tx.match(/ㄴ 장바구니 쿠폰 -?([\d,]+)원/) || [])[1])
   out.points_used = num((tx.match(/ㄴ 보유 적립금 사용 -?([\d,]+)원/) || [])[1])
@@ -18,10 +21,18 @@ if (args.profile && c.some(x => x.profile === args.profile)) c = c.filter(x => x
 if (!c.length) { out.note = 'no checkout tab'; return out }
 const tab = c.length === 1 ? c[0] : (c.find(x => x.active) || c[c.length - 1])
 await tabs.switch(tab.id)
-await page.waitFor(/총 결제 ?금액/, 8000).catch(() => {})
+await page.waitFor(/(?:총|최종) 결제 ?금액/, 8000).catch(() => {})
 let { t, tx } = await text()
 read(tx)
-if (!out.total) { out.note = '총 결제금액 못 읽음'; return out }
+// 금액 숫자가 늦게 채워지는 때가 있다 — 조금 더 기다리며 다시 읽는다
+for (let i = 0; i < 8 && !out.total; i++) { await sleep(500); ({ t, tx } = await text()); read(tx) }
+if (!out.total) {
+  // 그래도 못 읽으면 화면에 무엇이 보였는지(금액 줄 이름만 — 이름·주소·전화는 넣지 않는다) 남긴다. 다음엔 원인을 바로 알 수 있다
+  const seen = [...tx.matchAll(/[가-힣]{0,4} ?(?:결제|주문) ?금액 ?[\d,]{0,9}원?/g)].map(m => m[0].trim()).slice(0, 3).join('|')
+  const where = String(await page.url().catch(() => '')).replace(/^https?:\/\/[^/]+/, '').split('?')[0].slice(0, 20)
+  out.note = '총 결제금액 못 읽음(' + where + ' ' + tx.length + '자, 금액 줄: ' + (seen || '없음') + ')'
+  return out
+}
 const lim = tx.match(/사용 가능 ([\d,]+)원 ?\/ ?보유 ([\d,]+)원/)
 out.points_balance = lim ? num(lim[2]) : null
 const avail = lim ? num(lim[1]) : 0

@@ -47,7 +47,7 @@ const l=L0[i],n=nm(l)
 if(/\] (link|checkbox) /.test(l)||/카드사별|전체보기|삼성카드|자세히|혜택|적립|구매하기"|선물하기|더보기|도움돼요/.test(l))break
 if(/\] button "/.test(l)&&n&&n.length<30&&!SOLD.test(n)&&!/전체/.test(n)&&(!EX.test(n)||(n==='SIZE'&&!gs.length)))gs.unshift({id:ID(l),name:n})
 }
-const LET=/(?<![A-Za-z])(XXS|XS|S|M|L|XL|XXL|XXXL|FREE|ONE)(?![A-Za-z])/g
+const LET=/(?<![A-Za-z])(\dX[SL]|XXS|XS|S|M|L|XL|XXL|XXXL|FREE|ONE)(?![A-Za-z])/g
 const lets=s=>[...new Set(String(s).toUpperCase().replace(/(프리|원)\s*사이즈/g,' FREE ').match(LET)||[])].sort().join()
 const CM={화이트:'white',블랙:'black'}
 const canon=s=>{let x=String(s).replace(/샌디/g,'샌드');for(const k in CM)x=x.split(k).join(CM[k]+' ');return x.replace(/(?<![A-Za-z])(SM|MD|LG)(?![A-Za-z])/gi,m=>m[0])}
