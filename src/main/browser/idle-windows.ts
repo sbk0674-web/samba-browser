@@ -43,9 +43,14 @@ export function pickIdleWindows(
     .map((c) => c.id)
 }
 
-/** 사람 탭 주소가 빈 페이지·새 탭 페이지인가 — 사용자가 열어 둔 사이트가 아니다 */
-export function isBlankUrl(url: string): boolean {
-  return url === '' || url.startsWith('about:') || url.startsWith('samba://')
+/**
+ * 사람 탭 주소가 빈 페이지·새 탭 페이지·홈 주소인가 — 사용자가 열어 둔 사이트가 아니다.
+ * 새 창은 설정의 홈 주소(예: 네이버)로 열리므로 홈 주소 그대로인 탭도 '건드리지 않은 것'으로 본다
+ */
+export function isBlankUrl(url: string, home = ''): boolean {
+  if (url === '' || url.startsWith('about:') || url.startsWith('samba://')) return true
+  const strip = (u: string): string => u.replace(/\/+$/, '')
+  return home !== '' && strip(url) === strip(home)
 }
 
 /** 창별 '쓴 시각'·진행 중 호출 수 기록 */

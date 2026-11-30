@@ -381,6 +381,7 @@ export function registerIpc(
       return // 종료 중
     }
     const alive = windows.all()
+    const home = defaultTabUrl(settings.get())
     const ids = pickIdleWindows(
       alive.map((e) => ({
         id: e.id,
@@ -392,7 +393,7 @@ export function registerIpc(
         blank: e.tabs
           .listAll()
           .filter((t) => t.kind !== 'popup' && e.tabs.isUserTab(t.id))
-          .every((t) => isBlankUrl(t.url))
+          .every((t) => isBlankUrl(t.url, home))
       })),
       Date.now()
     )

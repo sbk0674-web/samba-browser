@@ -87,4 +87,10 @@ describe('isBlankUrl', () => {
     expect(isBlankUrl('samba://newtab')).toBe(true)
     expect(isBlankUrl('https://www.musinsa.com/')).toBe(false)
   })
+
+  it('홈 주소 그대로인 탭도 빈 것으로 본다(새 창은 홈 주소로 열린다 — 2026-11-30 네이버 창이 안 닫힘)', () => {
+    expect(isBlankUrl('https://www.naver.com/', 'https://www.naver.com')).toBe(true)
+    expect(isBlankUrl('https://www.naver.com/news', 'https://www.naver.com')).toBe(false)
+    expect(isBlankUrl('https://www.naver.com/')).toBe(false)
+  })
 })

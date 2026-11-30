@@ -59,5 +59,8 @@ if ($r -ne 'ok' -and -not $Force) { throw '큐가 비지 않아 재시작을 포
 Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'electron.exe' -and $_.CommandLine -like '*samba_browser\node_modules\electron*' } |
   ForEach-Object { cmd /c "taskkill /PID $($_.ProcessId) /T /F" | Out-Null }
 Start-Sleep -Seconds 4
-Start-Process -FilePath (Join-Path $main 'node_modules\electron\dist\electron.exe') -ArgumentList '.', '--remote-debugging-port=9502' -WorkingDirectory $main
+# 앱 출력은 로그 파일로 남긴다(워치독과 같은 이름) — [창] 열림·닫힘 같은 수명 로그를 나중에 볼 수 있게
+$alog = Join-Path $env:TEMP ('samba-app-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
+Start-Process -FilePath (Join-Path $main 'node_modules\electron\dist\electron.exe') -ArgumentList '.', '--remote-debugging-port=9502' -WorkingDirectory $main -RedirectStandardOutput $alog -RedirectStandardError "$alog.err"
+Write-Host "앱 로그: $alog"
 Write-Host '재시작했다. 로그인 화면 아래 판 표시가 위 커밋과 같은지 확인한다.'

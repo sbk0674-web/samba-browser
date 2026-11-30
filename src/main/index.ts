@@ -21,6 +21,8 @@ import type { SyncEngineHolder } from './sync/engine'
 import { runLoginHarness, writeVaultLocked } from './e2e/login-harness'
 import { chromeUserAgent } from './browser/webstore-ua'
 import { humanBusyInWindow } from './browser/human-activity'
+import { isBlankUrl } from './browser/idle-windows'
+import { defaultTabUrl } from '../shared/settings'
 
 // 브라우저 프로세스 크래시 덤프를 로컬에 남긴다(서버 업로드 없음). 원인 추적용
 crashReporter.start({ uploadToServer: false, compress: false })
@@ -210,16 +212,19 @@ app
       if (activeId) entry.tabs.activate(activeId)
     }
     // 창 별칭(브릿지가 이름으로 찾는 창)도 함께 되살린다 — 첫 창은 이미 만들어져 있으니 이름만 붙인다
-    loadSavedWindowGroups(savedTabsFile).forEach((group, i) => {
+    // 첫 창(주문처리 기본 창)은 이름 없는 저장 창에만 쓴다 — 이름 있는 창을 첫 창에 붙이면 기본 창이 그 별칭 창이 된다
+    // (예: 저장 파일 맨 앞이 hair_booking 이면 주문처리 창이 'hair_booking' 으로 바뀌어 그 호출이 주문처리 창에 탭을 만들었다)
+    let firstUsed = false
+    for (const group of loadSavedWindowGroups(savedTabsFile)) {
       let entry: WindowEntry
-      if (i === 0) {
+      if (!firstUsed && group.name === null) {
         entry = first
-        first.name = group.name
+        firstUsed = true
       } else {
         entry = wm.create(group.name ? { name: group.name } : {})
       }
       restoreInto(entry, group.tabs)
-    })
+    }
     // 되살린 탭이 하나도 없는 창(첫 실행·전부 실패)은 빈 창으로 두지 않는다
     for (const entry of wm.all()) {
       if (entry.tabs.list().length === 0) entry.tabs.create({ user: true })
@@ -237,12 +242,17 @@ app
       if (saveTimer) clearTimeout(saveTimer)
       saveTimer = setTimeout(() => {
         if (savingStopped) return
+        const home = defaultTabUrl(ipc.settings.get())
         writeSavedWindowGroups(
           savedTabsFile,
-          wm.all().map((e) => ({
-            name: e.name,
-            tabs: savedTabsOf(e.tabs.listAll(), (id) => e.tabs.isUserTab(id))
-          }))
+          wm
+            .all()
+            .map((e) => ({
+              name: e.name,
+              tabs: savedTabsOf(e.tabs.listAll(), (id) => e.tabs.isUserTab(id))
+            }))
+            // 별칭 창이 홈·빈 페이지뿐이면 저장하지 않는다 — 호출자가 다시 만들 창이 재시작마다 되살아나 쌓였다
+            .filter((g) => g.name === null || !g.tabs.every((t) => isBlankUrl(t.url, home)))
         )
       }, 800)
     }
