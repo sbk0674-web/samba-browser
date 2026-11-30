@@ -1,6 +1,8 @@
 """가격X·재고X 표시 — 토글 버튼이라 이미 붙어 있으면 누르지 않고, 누른 뒤 태그로 확인한다."""
 
+from samba_agent.failures import FailReason
 from samba_agent.wave.client import (
+    WaveError,
     WaveOrderDetail,
     infer_lotteon_prefix,
     infer_musinsa_product_id,
@@ -59,6 +61,90 @@ def test_해당_없는_사유는_아무것도_안_한다():
     wave = _Wave([])
     assert FlagMarker(wave).mark('A1', 'captcha') is None  # type: ignore[arg-type]
     assert wave.calls == []
+
+
+class _FlakyWave(_Wave):
+    """처음 몇 번은 삼바웨이브가 오류를 내는 가짜 — 취소중 바꾸기(put)·주문 읽기(get) 를 따로 고장 낼 수 있다."""
+
+    def __init__(self, errors: list[WaveError], *, on: str = 'put', status: str = '') -> None:
+        super().__init__([])
+        self.errors = errors
+        self.on = on
+        self.status = status
+
+    def get_order(self, order_no: str) -> WaveOrderDetail:
+        if self.on == 'get' and self.errors:
+            raise self.errors.pop(0)
+        return WaveOrderDetail(
+            order_number=order_no, action_tag=','.join(self.tags), status=self.status
+        )
+
+    def set_cancel_requested(self, order_no: str, reason: str, flag: str | None = None) -> bool:
+        if self.on == 'put' and self.errors:
+            raise self.errors.pop(0)
+        return super().set_cancel_requested(order_no, reason, flag)
+
+
+def _gateway(status: int = 502) -> WaveError:
+    return WaveError(FailReason.UNKNOWN, f'삼바웨이브 {status}:', status)
+
+
+def test_삼바웨이브가_잠깐_502면_기다렸다_다시_해서_취소중으로_바꾼다():
+    """실기 2026-11-30 09:46 20261129054784: 품절 확인 뒤 취소중으로 바꾸는 순간 502 — 한 번만 부르고 끝내
+    메모만 붙고 주문접수에 남았다. 기다렸다 다시 부르면 된다."""
+    wave = _FlakyWave([_gateway(), _gateway()])
+    waited: list[float] = []
+    marker = FlagMarker(wave, sleep=waited.append)  # type: ignore[arg-type]
+    assert marker.mark('A1', 'out_of_stock', 'M (품절) 확인') == '재고X 표시함 · 취소요청으로 바꿈'
+    assert waited == [5.0, 15.0]
+    assert wave.calls == [('A1', 'M (품절) 확인', 'no_stock')]
+
+
+def test_연결_실패와_시간_초과도_다시_한다():
+    wave = _FlakyWave(
+        [WaveError(FailReason.BRIDGE_DOWN, '삼바웨이브 시간 초과: /orders/A1/status')]
+    )
+    waited: list[float] = []
+    out = FlagMarker(wave, sleep=waited.append).mark('A1', 'margin')  # type: ignore[arg-type]
+    assert out == '가격X 표시함 · 취소요청으로 바꿈'
+    assert waited == [5.0]
+
+
+def test_끝까지_안_되면_실패로_알린다():
+    wave = _FlakyWave([_gateway() for _ in range(9)])
+    waited: list[float] = []
+    out = FlagMarker(wave, sleep=waited.append).mark('A1', 'out_of_stock')  # type: ignore[arg-type]
+    assert out == '재고X·취소요청 실패: 삼바웨이브 502:'
+    assert waited == [5.0, 15.0, 30.0, 60.0]
+    assert wave.calls == []
+
+
+def test_일시_오류가_아니면_기다리지_않고_바로_실패로_알린다():
+    """행이 여럿(422)·권한(401) 같은 오류는 다시 불러도 같다."""
+    wave = _FlakyWave([_gateway(422)])
+    waited: list[float] = []
+    out = FlagMarker(wave, sleep=waited.append).mark('A1', 'out_of_stock')  # type: ignore[arg-type]
+    assert out == '재고X·취소요청 실패: 삼바웨이브 422:'
+    assert waited == []
+
+
+def test_취소중_확인도_잠깐_안_되면_짧게_다시_본다():
+    wave = _FlakyWave([_gateway()], on='get', status='cancelling')
+    wave.tags.append('no_stock')
+    waited: list[float] = []
+    marker = FlagMarker(wave, sleep=waited.append)  # type: ignore[arg-type]
+    assert marker.confirmed('A1', 'out_of_stock') is True
+    assert waited == [5.0]
+    # 확인은 두 번까지만 기다린다(5초·15초) — 끝내 안 되면 오류를 그대로 올린다(작업은 수리 상태로 남는다)
+    down = _FlakyWave([_gateway() for _ in range(9)], on='get', status='cancelling')
+    waited.clear()
+    try:
+        FlagMarker(down, sleep=waited.append).confirmed('A1', 'out_of_stock')  # type: ignore[arg-type]
+    except WaveError as e:
+        assert e.status == 502
+    else:
+        raise AssertionError('오류가 올라와야 한다')
+    assert waited == [5.0, 15.0]
 
 
 def test_상품명_끝_숫자로_무신사_상품번호를_추정한다():
