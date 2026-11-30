@@ -48,7 +48,17 @@ j = sqlite3.connect(sys.argv[1], timeout=30)
 n = j.execute("select count(*) from jobs where state in ('queued','running')").fetchone()[0]
 m = j.execute('select max(updated_at) from jobs').fetchone()[0]
 age = (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(m)).total_seconds()
-print('ok' if n == 0 and age >= 30 else 'wait')
+# 폰 관제탑에서 결제 승인(pay)이 폰을 쥐고 있으면 기다린다 — 앱을 끄면 결제 도중에 끊긴다(2026-11-30 상품권 충전)
+paying = False
+try:
+    import importlib.util as u
+    sp = u.spec_from_file_location('pl', 'C:/Users/canno/workspace/phone-locks/phone_lock.py')
+    pl = u.module_from_spec(sp); sp.loader.exec_module(pl)
+    st = pl._call('/status', timeout=5) or {}
+    paying = any((p.get('holder') or {}).get('priority') == 'pay' for p in st.get('phones', []))
+except Exception:
+    paying = False
+print('ok' if n == 0 and age >= 30 and not paying else 'wait')
 '@ | Set-Content -Encoding UTF8 $idleCheck
 for ($i = 0; $i -lt 180; $i++) {
   $r = (& $py $idleCheck $jobs | Select-Object -Last 1)

@@ -30,7 +30,17 @@ export interface PlaybookDto {
    * 이 칸이 생기기 전에 저장된 플레이북도 그대로 읽힌다
    */
   schedule?: PlaybookSchedule
+  /**
+   * 이 PC 에서만 실행한다(2026-11-30: 공용 폰을 쓰는 취반품 수거 처리를 폰 관제탑이 있는 PC 로 모은다).
+   * 다른 PC 에서 부르면 절차 대신 "그 PC 에서 실행하라"는 안내만 붙는다. 칸이 없으면 어느 PC 에서나 된다
+   */
+  deviceOnly?: PlaybookDevice
   updatedAt: number
+}
+
+export interface PlaybookDevice {
+  id: string
+  name: string
 }
 
 /** 저장·복원용 스키마. 손상된 값은 호출부가 통째로 버린다(부분 복구는 하지 않는다) */
@@ -43,6 +53,8 @@ export const playbookSchema = z.object({
   builtin: z.boolean().optional(),
   // 옛 플레이북에는 이 칸이 없다. 값이 깨져 있어도 예약만 버리고 플레이북은 살린다
   schedule: playbookScheduleSchema.optional().catch(undefined),
+  // 값이 깨져 있으면 제한만 버린다(플레이북은 살린다)
+  deviceOnly: z.object({ id: z.string().min(1), name: z.string() }).optional().catch(undefined),
   updatedAt: z.number()
 })
 
@@ -57,6 +69,8 @@ export interface PlaybookInput {
   enabled: boolean
   /** 주지 않으면 저장돼 있던 예약 설정을 그대로 둔다 */
   schedule?: PlaybookSchedule
+  /** 주지 않으면 그대로, null 이면 'PC 제한'을 푼다 */
+  deviceOnly?: PlaybookDevice | null
 }
 
 /** 내장 플레이북 id — 기본값 복원이 이 id 를 기준으로 찾는다 */
@@ -187,6 +201,24 @@ export function matchesTrigger(prompt: string, playbook: PlaybookDto): boolean {
 }
 
 /** 사용자 문장에 걸리는 플레이북 전부(목록 순서 유지) */
+/**
+ * 'PC 제한'(deviceOnly)이 걸린 플레이북을 이 PC 기준으로 바꾼다 — 다른 PC 것이면 절차를 지우고 안내만 남긴다.
+ * 트리거는 그대로라 다른 PC 에서 불러도 걸리고, 모델은 아무 작업 없이 "그 PC 에서 실행하라"고만 답한다
+ */
+export function localizePlaybooks(playbooks: readonly PlaybookDto[], deviceId: string): PlaybookDto[] {
+  return playbooks.map((p) =>
+    p.deviceOnly && p.deviceOnly.id !== deviceId
+      ? {
+          ...p,
+          instructions:
+            `이 플레이북은 ${p.deviceOnly.name} PC 에서만 실행한다(공용 폰·폰 관제탑이 그 PC 에 있다). ` +
+            `이 PC 에서는 페이지를 열거나 폰을 만지는 등 아무 작업도 하지 말고, ` +
+            `"이 작업은 ${p.deviceOnly.name} PC 에서 실행해 주세요" 라고만 답하고 끝낸다.`
+        }
+      : p
+  )
+}
+
 export function matchPlaybooks(prompt: string, playbooks: readonly PlaybookDto[]): PlaybookDto[] {
   return playbooks.filter((p) => matchesTrigger(prompt, p))
 }

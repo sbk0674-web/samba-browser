@@ -60,7 +60,7 @@ import { PlaybookStore } from '../playbooks/store'
 import { parseAgentImages } from '../../shared/agent-image'
 import { fetchClaudeUsage } from '../ai/usage'
 import { fetchCodexUsage } from '../ai/usage-codex'
-import type { PlaybookInput } from '../../shared/playbook'
+import { localizePlaybooks, type PlaybookInput } from '../../shared/playbook'
 import { ScheduleRunStore } from '../schedule/runs'
 import { PlaybookScheduler } from '../schedule/scheduler'
 import { ActivityStore } from '../activity/store'
@@ -293,7 +293,8 @@ export function registerIpc(
     os.hostname()
   )
   const playbooks = new PlaybookStore(settings, undefined, undefined, scheduleDevice)
-  agent.setPlaybooks(() => playbooks.list())
+  // PC 제한(deviceOnly)이 걸린 플레이북은 다른 PC 에서 절차 대신 안내만 붙는다
+  agent.setPlaybooks(() => localizePlaybooks(playbooks.list(), scheduleDevice.id))
   // AI 가 배운 절차를 플레이북에 덧붙일 수 있게 한다(저장 전 확인 카드는 도구가 띄운다)
   agent.setPlaybookEditor(playbooks)
   // 사이트 기억. 파일은 이 PC 의 userData 안에만 있고 동기화 대상이 아니다.

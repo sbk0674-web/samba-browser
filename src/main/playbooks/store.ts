@@ -121,6 +121,9 @@ export class PlaybookStore {
       ...(input.schedule === undefined ? {} : { schedule: this.ownedSchedule(input.schedule) }),
       updatedAt: now
     }
+    // PC 제한: 주지 않으면 그대로, null 이면 푼다
+    if (input.deviceOnly === null) delete updated.deviceOnly
+    else if (input.deviceOnly !== undefined) updated.deviceOnly = input.deviceOnly
     const next = [...rows]
     next[index] = updated
     this.save(next)
