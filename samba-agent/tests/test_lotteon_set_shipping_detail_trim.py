@@ -102,3 +102,35 @@ def test_detail_trim_always_ends(detail: str, typed: str):
 def test_script_stays_within_app_code_limit():
     """앱 저장 스크립트는 8,000자까지다(save_script 한도)."""
     assert len(SCRIPT.read_text(encoding='utf-8')) <= 8000
+
+
+# ---- 판매처가 가려 보낸 이름('홍길*') ----
+
+
+def test_masked_name_keeps_star_for_the_script():
+    """이름 정리는 괄호·기호만 빼고 가린 글자 '*' 는 남긴다 — 빼면 두 글자만 들어가 되읽기가 어긋난다.
+
+    실기 2026-11-30 20261129061786: 현대H몰이 받는 분 끝 글자를 '*' 로 가려 보냈고, 11-29 에 넣은 이름 정리가
+    '*' 까지 지워 '배송지 입력 검증에 실패'로 멈췄다.
+    """
+    from samba_agent.agents.buyer import _same_name, lotteon_recipient_name
+
+    assert lotteon_recipient_name('홍길*') == '홍길*'
+    assert lotteon_recipient_name('홍*동') == '홍*동'
+    # 괄호·기호는 예전처럼 뺀다(실기 2026-11-29 '천서O(이영희)')
+    assert lotteon_recipient_name('천서O(이영희)') == '천서O이영희'
+    assert lotteon_recipient_name(' 홍길동 ') == '홍길동'
+    assert _same_name('홍길*', lotteon_recipient_name('홍길*'))
+
+
+def test_masked_name_is_typed_with_o_and_read_back_matches():
+    """스크립트는 '*' 를 'O' 로 바꿔 넣고, 되읽기에는 넘겨받은 이름을 돌려줘 하네스 대조가 맞는다."""
+    from samba_agent.agents.buyer import lotteon_recipient_name
+
+    order = {'name': '홍길*', 'address': ROAD, 'address_detail': '101동 1203호'}
+    out = run_script({**order, 'name': lotteon_recipient_name(order['name'])}, {ROAD: [ROAD_LINE]})
+    result = out['result']
+    assert result.get('error') is None, result
+    assert [40, '홍길O'] in out['typed']
+    assert result['name'] == '홍길*'
+    assert shipping_matches(order, result)

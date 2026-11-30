@@ -312,6 +312,18 @@ def join_jibun(shipping: dict[str, object]) -> dict[str, object]:
     return {**shipping, 'address': f'{base} {m.group(1)}', 'address_detail': m.group(2).strip()}
 
 
+def lotteon_recipient_name(name: object) -> str:
+    """롯데온 배송지 스크립트에 넘길 받는 분 이름 — 괄호·기호는 빼되 판매처가 가린 글자 '*' 는 남긴다.
+
+    롯데온 받는 분 칸은 한글·영문·숫자만 받아 '천서O(이영희)' 의 괄호가 저장을 막았다(실기 2026-11-29
+    20261127075442) — 괄호·기호는 뺀다. 다만 '*' 까지 빼면 '홍길*' 이 '홍길' 두 글자로 들어가고, 되읽은 이름이
+    주문 이름과 달라 '배송지 입력 검증에 실패'로 멈춘다(실기 2026-11-30 20261129061786, 현대H몰이 끝 글자를 가려 보냄).
+    '*' 는 배송지 스크립트(lotteon_set_shipping·lotteon_save_edited)가 스스로 'O' 로 바꿔 넣고, 되읽기에는 넘겨받은
+    이름을 그대로 돌려준다.
+    """
+    return re.sub(r'[^가-힣A-Za-z0-9 *]', '', str(name or '')).strip()
+
+
 def _same_name(want: str, got: str) -> bool:
     """받는 분 이름이 같은가. 사이트가 가려 보여 주는 글자('장순O'·'장*희'·'장순○')는 그 자리만 건너뛴다
     (실기 2026-11-10 롯데온 선물 20261109102050: 되읽은 이름 '장순O' 를 다른 이름으로 봐서 멈췄다)."""
@@ -5936,7 +5948,7 @@ try {
         if source_of(self.spec.name).key == 'lotteon':
             # 롯데온 받는 분 칸은 한글·영문·숫자만 받는다 — '천서O(이영희)' 의 괄호가 빨간 오류로 저장을 막았다
             # (실기 2026-11-29 20261127075442). 괄호·기호를 빼고 넣는다(대조는 _norm 이 괄호를 무시해 그대로 맞는다)
-            clean_name = re.sub(r'[^가-힣A-Za-z0-9 ]', '', str(args['name'])).strip()
+            clean_name = lotteon_recipient_name(args['name'])
             if clean_name:
                 args['name'] = clean_name
         if source_of(self.spec.name).key == 'musinsa':
