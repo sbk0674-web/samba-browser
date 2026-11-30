@@ -9,12 +9,14 @@
 import json
 import logging
 import re
+import time
 from collections.abc import Callable, Mapping
 
 from samba_agent.agents.contracts import OrderRef
 from samba_agent.bridge.client import BridgeClient
 from samba_agent.sources import default_sources
 from samba_agent.wave.client import WaveClient, WaveError
+from samba_agent.wave.flags import is_transient
 
 log = logging.getLogger(__name__)
 
@@ -96,23 +98,47 @@ def lookup_order_api(wave: 'WaveClient', key: str) -> OrderRef:
     return ref.model_copy(update={'source': default_sources().normalize(ref.source)})
 
 
-def parse_order_fn(wave: 'WaveClient | None', bridge: BridgeClient) -> Callable[..., OrderRef]:
+def parse_order_fn(
+    wave: 'WaveClient | None',
+    bridge: BridgeClient,
+    *,
+    retry_waits_s: tuple[float, ...] = (),
+    sleep: Callable[[float], None] = time.sleep,
+) -> Callable[..., OrderRef]:
     """조회 통로 하나로 묶는다 — 삼바웨이브 API 가 있으면 그쪽, 없으면 앱 저장 스크립트.
 
     API 가 있어도 그 주문이 삼바웨이브에 없거나(404) 필드가 모자라면 스크립트로 한 번 더 찾는다 —
     수기로 넣은 주문이 API 목록에 안 잡히는 경우가 있다.
+
+    ``retry_waits_s`` 를 주면 삼바웨이브가 잠깐 안 될 때(502·504·연결 실패·시간 초과) 그 초만큼씩 기다렸다
+    API 를 다시 부른다. 그런 때는 앱 스크립트도 같은 서버를 읽어 빈 값만 돌려주므로, 바로 넘어가면
+    '주문 조회 실패'로 작업이 멈춘다(실기 2026-11-30 09:46: 502 가 93초 이어지는 동안 대기 작업 9건이
+    3초에 하나씩 전부 멈췄고, 그 뒤 손으로 다시 넣은 작업은 자동 재시도 여유(attempts)가 없어
+    10:43 앱 멈춤 때 다시 살아나지 못했다 — 20261129061786). 비워 두면 예전처럼 바로 넘어간다.
     """
+
+    def api_lookup(api: 'WaveClient', key: str) -> OrderRef | None:
+        """API 조회. 못 찾았으면 None(앱 스크립트로 넘어간다). 행이 여럿이면 AmbiguousOrder 를 그대로 던진다."""
+        waits = iter(retry_waits_s)
+        while True:
+            try:
+                return lookup_order_api(api, key)
+            except AmbiguousOrder:
+                raise  # 행이 여럿 — 앱 스크립트도 첫 행을 집을 뿐이라 넘어가지 않는다
+            except WaveError as e:
+                wait = next(waits, None) if is_transient(e) else None
+                if wait is None:
+                    log.warning('삼바웨이브 조회 실패 — 앱 스크립트로 넘어간다: %s', e)
+                    return None
+                log.warning('삼바웨이브 일시 오류(%s) — %.0f초 뒤 주문 조회를 다시 한다', e, wait)
+                sleep(wait)
+            except ValueError as e:
+                log.warning('삼바웨이브 조회 실패 — 앱 스크립트로 넘어간다: %s', e)
+                return None
 
     def parse(order_no: str, options: Mapping[str, str], key: str | None = None) -> OrderRef:
         """``key`` 는 삼바웨이브 행 id(있으면). 앱 스크립트 폴백은 상품주문번호로만 찾는다."""
-        ref: OrderRef | None = None
-        if wave is not None:
-            try:
-                ref = lookup_order_api(wave, key or order_no)
-            except AmbiguousOrder:
-                raise  # 행이 여럿 — 앱 스크립트도 첫 행을 집을 뿐이라 넘어가지 않는다
-            except (WaveError, ValueError) as e:
-                log.warning('삼바웨이브 조회 실패 — 앱 스크립트로 넘어간다: %s', e)
+        ref = api_lookup(wave, key or order_no) if wave is not None else None
         if ref is None:
             ref = lookup_order(bridge, order_no, options)
         return with_overrides(ref, options)

@@ -83,7 +83,7 @@ from samba_agent.settings import Settings, load_settings
 from samba_agent.supervisor.graph import build_supervisor
 from samba_agent.version import harness_version
 from samba_agent.wave.client import WaveClient, WaveError
-from samba_agent.wave.flags import FlagMarker
+from samba_agent.wave.flags import RETRY_WAITS_S, FlagMarker
 
 log = logging.getLogger(__name__)
 
@@ -311,6 +311,9 @@ def main() -> None:
 
     # 조회 통로: 삼바웨이브 API 우선, 실패하면 앱 저장 스크립트
     _parse_order = parse_order_fn(wave, lookup_bridge)
+    # 작업을 시작할 때의 조회만 삼바웨이브 일시 장애(502·504·연결 실패)를 기다렸다 다시 본다(모두 110초).
+    # 바로 넘어가면 장애 동안 대기 작업이 전부 '주문 조회 실패'로 멈춘다(실기 2026-11-30 09:46 9건)
+    _parse_order_patient = parse_order_fn(wave, lookup_bridge, retry_waits_s=RETRY_WAITS_S)
 
     def _source_sku_of(job: Job) -> tuple[str, str]:
         order = _parse_order(job.order_no, job.options, job.wave_id)
@@ -496,7 +499,7 @@ def main() -> None:
             version=version_fn,  # 콜러블 그대로 넘긴다 — tick 마다 다시 불러 규칙 변경을 반영한다
             report=_report,
             # 행 id(wave_id)가 있으면 그것으로 조회한다 — 같은 상품주문번호의 다른 행을 읽지 않게
-            parse_order=lambda job: _parse_order(job.order_no, job.options, job.wave_id),
+            parse_order=lambda job: _parse_order_patient(job.order_no, job.options, job.wave_id),
             # 같은 주문을 취소 뒤 다시 접수하면 job id(=스레드)가 같다 — 끝난 실행의 attempts·results 가
             # 남은 채 새 입력이 들어가면 재시도 횟수가 이어져 버린다(실기). 끝난 스레드는 지우고 시작한다
             reset_thread=checkpointer.delete_thread,

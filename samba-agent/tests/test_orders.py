@@ -352,3 +352,103 @@ def test_api_가_없으면_앱_스크립트만_쓴다():
         )
         parse = parse_order_fn(None, client())
         assert parse('1001', {}).source == 'ABCmart'
+
+
+# ---- 삼바웨이브 일시 장애 때 기다렸다 다시 조회 ----
+
+
+@respx.mock
+def test_삼바웨이브가_잠깐_안_되면_기다렸다_다시_조회한다():
+    """실기 2026-11-30 09:46 20261129061786 — 502 가 93초 이어지는 동안 대기 작업 9건이 '주문 조회 실패'로 멈췄다."""
+    from samba_agent.queue.orders import parse_order_fn
+
+    api = respx.get(f'{WAVE_API}/orders/1001').mock(
+        side_effect=[
+            httpx.Response(502, text='Bad Gateway'),
+            httpx.Response(504, text=''),
+            httpx.Response(200, json=WAVE_ORDER),
+        ]
+    )
+    script = respx.post(f'{URL}/tool/run_script').mock(return_value=found({}))
+    slept: list[float] = []
+    parse = parse_order_fn(
+        wave_client(), client(), retry_waits_s=(5.0, 15.0, 30.0), sleep=slept.append
+    )
+    assert parse('1001', {}).source == 'ABCmart'
+    assert slept == [5.0, 15.0]
+    assert api.call_count == 3
+    # 장애 동안 앱 스크립트로 넘어가지 않는다(같은 서버를 읽어 빈 값만 온다)
+    assert not script.called
+
+
+@respx.mock
+def test_연결_실패도_기다렸다_다시_조회한다():
+    from samba_agent.queue.orders import parse_order_fn
+
+    respx.get(f'{WAVE_API}/orders/1001').mock(
+        side_effect=[httpx.ConnectError('down'), httpx.Response(200, json=WAVE_ORDER)]
+    )
+    slept: list[float] = []
+    parse = parse_order_fn(wave_client(), client(), retry_waits_s=(5.0, 15.0), sleep=slept.append)
+    assert parse('1001', {}).source == 'ABCmart'
+    assert slept == [5.0]
+
+
+@respx.mock
+def test_기다려도_안_되면_예전처럼_앱_스크립트로_넘어간다():
+    from samba_agent.queue.orders import parse_order_fn
+
+    api = respx.get(f'{WAVE_API}/orders/1001').mock(return_value=httpx.Response(502, text=''))
+    respx.post(f'{URL}/tool/run_script').mock(
+        return_value=found({'source': '무신사', 'seller': '포이즌', 'sku': 'SKU1', 'qty': 1})
+    )
+    slept: list[float] = []
+    parse = parse_order_fn(wave_client(), client(), retry_waits_s=(5.0, 15.0), sleep=slept.append)
+    assert parse('1001', {}).source == 'MUSINSA'
+    assert slept == [5.0, 15.0]
+    assert api.call_count == 3
+
+
+@respx.mock
+def test_주문을_모르는_응답은_기다리지_않고_바로_넘어간다():
+    from samba_agent.queue.orders import parse_order_fn
+
+    api = respx.get(f'{WAVE_API}/orders/1001').mock(
+        return_value=httpx.Response(404, json={'detail': '없음'})
+    )
+    respx.post(f'{URL}/tool/run_script').mock(
+        return_value=found({'source': '무신사', 'seller': '포이즌', 'sku': 'SKU1', 'qty': 1})
+    )
+    slept: list[float] = []
+    parse = parse_order_fn(wave_client(), client(), retry_waits_s=(5.0, 15.0), sleep=slept.append)
+    assert parse('1001', {}).source == 'MUSINSA'
+    assert slept == []
+    assert api.call_count == 1
+
+
+@respx.mock
+def test_기다림을_안_주면_일시_장애에도_바로_넘어간다():
+    """작업 시작 조회만 기다린다 — 다른 조회(승인 요약·AI 대행 설명)는 예전처럼 바로 넘어간다."""
+    from samba_agent.queue.orders import parse_order_fn
+
+    api = respx.get(f'{WAVE_API}/orders/1001').mock(return_value=httpx.Response(502, text=''))
+    respx.post(f'{URL}/tool/run_script').mock(
+        return_value=found({'source': '무신사', 'seller': '포이즌', 'sku': 'SKU1', 'qty': 1})
+    )
+    parse = parse_order_fn(wave_client(), client())
+    assert parse('1001', {}).source == 'MUSINSA'
+    assert api.call_count == 1
+
+
+@respx.mock
+def test_행이_여럿인_주문은_기다림이_있어도_그대로_알린다():
+    from samba_agent.queue.orders import AmbiguousOrder, parse_order_fn
+
+    respx.get(f'{WAVE_API}/orders/1001').mock(
+        return_value=httpx.Response(422, json={'detail': '행이 2개'})
+    )
+    slept: list[float] = []
+    parse = parse_order_fn(wave_client(), client(), retry_waits_s=(5.0,), sleep=slept.append)
+    with pytest.raises(AmbiguousOrder):
+        parse('1001', {})
+    assert slept == []
