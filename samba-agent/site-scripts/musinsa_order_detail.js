@@ -51,17 +51,23 @@ R.recipient = R.shipping.name; R.address = R.shipping.address; R.address_detail 
 // 주문 상품 옵션·수량: '판매자 정보 상품명 옵션 / N개 금액원'
 try {
   const links = (await get({ interactive: 1 })).split('\n')
-  let pname = ''
+  // 첫 상품의 링크 글자들 — 유즈드(USED)는 등급 배지('A+등급')와 상품명이 같은 상품 링크다
+  const names = []; let pid = ''
   for (const x of links) {
-    const m = x.match(/^\[\d+\] link "([^"]+)" href=\S*\/products\/\d+/)
-    if (m && !/상품 ?상세로 이동|샵으로 이동/.test(m[1])) { pname = nz(m[1]); break }
+    const m = x.match(/^\[\d+\] link "([^"]+)" href=\S*\/products\/(\d+)/)
+    if (!m || /상품 ?상세로 이동|샵으로 이동/.test(m[1])) continue
+    if (!pid) pid = m[2]
+    if (m[2] === pid) names.push(nz(m[1]))
   }
-  const si = t.indexOf('판매자 정보', t.indexOf('주문 상품'))
-  const seg = si >= 0 ? t.slice(si + 6, t.indexOf('결제 정보')) : ''
+  // 유즈드 상품은 '판매자 정보' 줄이 없다 — '주문 상품' 뒤부터 본다(2026-11 eBay 주문 3건이 결제 뒤 수량 미확인으로 멈춤)
+  const oi = t.indexOf('주문 상품'), si = t.indexOf('판매자 정보', oi)
+  const seg = si >= 0 ? t.slice(si + 6, t.indexOf('결제 정보')) : oi >= 0 ? t.slice(oi + 5, t.indexOf('결제 정보')) : ''
   const q = seg.match(/(?:^|\s)\/?\s*(\d+)개\s+[\d,]+원/)
   let before = q ? seg.slice(0, q.index) : ''
-  if (pname && before.includes(pname)) before = before.slice(before.indexOf(pname) + pname.length)
-  else if (pname) before = ''
+  let end = -1
+  for (const n of names) { const i = before.indexOf(n); if (i >= 0 && i + n.length > end) end = i + n.length }
+  if (end >= 0) before = before.slice(end)
+  else if (names.length) before = ''
   before = nz(before).replace(/\/\s*$/, '').replace(/^\//, '').trim()
   if (q) R.qty = parseInt(q[1], 10)
   if (before) R.selected = R.option = before
