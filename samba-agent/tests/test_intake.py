@@ -532,6 +532,28 @@ def test_after_hours_kakao_wait_requeues_in_work_hours(tmp_path, monkeypatch, ks
     assert again.attempts == 1  # 대기는 실패가 아니라 횟수를 늘리지 않는다
 
 
+def test_musinsa_hold_waits_then_requeues_without_attempt(tmp_path, monkeypatch):
+    from samba_agent.ops import musinsa_hold
+
+    hold_file = tmp_path / 'hold.json'
+    monkeypatch.setattr(musinsa_hold, 'HOLD_FILE', hold_file)
+    reg = Registry.load(DEFAULT_ROOT)
+    q = JobQueue(tmp_path / 'jobs.sqlite')
+    slack = _Slack()
+    intake = Intake(_FakeWave([wave_order('M7', source='MUSINSA')]), q, reg, slack.post_new, slack.post_line, days=7)
+    intake.run_once()
+    job = q.get('M7')
+    q._db.execute('UPDATE jobs SET attempts=1 WHERE id=?', (job.id,))
+    q.finish(job.id, 'needs_ai', error=musinsa_hold.HOLD_ERROR)
+    with musinsa_hold.hold('채우기', hold_file):
+        intake.run_once()
+        assert q.get('M7').state == 'needs_ai'  # 채우기 중엔 그대로 기다린다
+    intake.run_once()
+    again = q.get('M7')
+    assert again.state == 'queued'  # 끝나면 다시 산다
+    assert again.attempts == 1
+
+
 class _CancelWave(_FakeWave):
     """마켓 취소 정리까지 흉내 낸다."""
 

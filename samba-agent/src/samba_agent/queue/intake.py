@@ -471,6 +471,15 @@ class Intake:
                 except Exception as exc:  # noqa: BLE001 — 메모 실패는 무시
                     log.warning('카카오페이 미승인 메모 실패(무시): %s %s', job.order_no, exc)
             return self._requeue_kakao_unapproved(job)
+        if job.state == 'needs_ai' and job.error == 'musinsa_hold':
+            # 무신사머니 채우기 중이라 비켜 둔 주문 — 보류가 풀리면 횟수와 상관없이 다시 넣는다(사장님 2026-12-01)
+            from samba_agent.ops import musinsa_hold
+
+            if musinsa_hold.active():
+                return False
+            self._queue.requeue_waiting(job.id, musinsa_hold.HOLD_ERROR)
+            log.info('무신사 보류가 풀려 다시 큐에 넣었다: %s', job.order_no)
+            return True
         if job.state == 'needs_ai' and job.error == 'after_hours':
             # 밤에 카카오페이 승인을 미룬 결제 전 대기 — 업무시간이 되면 횟수와 상관없이 다시 넣는다
             # (실기 2026-11-05 08:21: 롯데온 4건이 아침까지 그대로 멈춰 있었다)

@@ -313,7 +313,14 @@ def main(argv: list[str] | None = None) -> int:
                 wait_s=a.wait_s,
             )
             try:
-                out = filler.run()
+                # 채우기 동안 하네스의 무신사·29CM 주문을 보류한다(사장님 2026-12-01). 이미 사는 중인 주문은 끝날 때까지 기다린다
+                from samba_agent.ops import musinsa_hold
+
+                with musinsa_hold.hold('무신사머니 상품권 채우기'):
+                    busy = musinsa_hold.wait_harness_idle()
+                    if busy:
+                        notify.post(f'참고: 하네스가 {busy} 를 사는 중이라 끝나기를 기다리지 못하고 시작합니다')
+                    out = filler.run()
             except Exception as e:  # 예상 못 한 오류도 슬랙에 남기고 멈춘다
                 notify.post(
                     f'⛔ 채우기 중단 — 오류 {type(e).__name__} · 결제 {filler.paid}장 · 주문 {filler.orders}'

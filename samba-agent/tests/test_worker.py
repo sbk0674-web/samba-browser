@@ -1118,3 +1118,19 @@ def test_수단_라디오_대응_실패_재시도는_29cm_비교를_끈다(setup
     other = w._retry_transient(job2, '得物 검색 버튼(搜索)을 못 찾았다')
     assert other is not None
     assert 'no_cross' not in other.options
+
+
+def test_무신사_보류_중에는_사지_않고_비켜_둔다(setup, tmp_path, monkeypatch):
+    from samba_agent.ops import musinsa_hold
+
+    q, log, sent, make = setup
+    hold_file = tmp_path / 'hold.json'
+    monkeypatch.setattr(musinsa_hold, 'HOLD_FILE', hold_file)
+    q.enqueue('A1', 'U1', {}, 'ts1')
+    with musinsa_hold.hold('무신사머니 상품권 채우기', hold_file):
+        job = make(gate=False).tick()
+    assert job.state == 'needs_ai'
+    assert job.error == musinsa_hold.HOLD_ERROR
+    assert log == []  # 구매 단계에 들어가지 않았다
+    assert job.attempts <= 1
+    assert any('보류' in s for s in sent)

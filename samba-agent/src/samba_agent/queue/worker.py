@@ -170,6 +170,15 @@ class Worker:
             self.d.queue.finish(job.id, 'needs_ai', error=why)
             self.d.report(job, f'{job.order_no} 건너뜀 — {why}')
             return self.d.queue.get_by_id(job.id)
+        # 무신사머니 상품권 채우기 중에는 무신사·29CM 주문을 사지 않고 비켜 둔다(사장님 2026-12-01).
+        # 보류가 풀리면 접수기가 다시 큐에 넣는다(시도 횟수 안 늘림) — ops/musinsa_hold.py
+        from samba_agent.ops import musinsa_hold
+
+        held = musinsa_hold.blocks(order.source)
+        if held:
+            self.d.queue.finish(job.id, 'needs_ai', error=musinsa_hold.HOLD_ERROR)
+            self.d.report(job, f'{job.order_no} 잠시 보류 — {held} 중이라 끝나면 자동으로 다시 산다')
+            return self.d.queue.get_by_id(job.id)
         handler = self.d.phone_sources.get(order.source.upper())
         if handler is not None:
             if self.d.tabs is not None:
