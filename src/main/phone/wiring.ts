@@ -21,6 +21,7 @@ import type { HandoffResult } from '../agent/handoff'
 import type { PayToolRequest, PhoneOps, SmsCodeOutcome } from '../agent/tools-phone'
 import { execOutArgs, shellArgs, type AdbRunner } from './adb'
 import { ensureAwake } from './input'
+import { appLeaseOwner, arbiterConfig, createArbiterClient, type ArbiterClient } from './arbiter'
 import { runSmsAuth } from './auth-flow'
 import { keypadFromUiTree } from './pay-secret'
 import type { PaySecretVault } from './pay-secret'
@@ -42,6 +43,9 @@ import { tr } from '../i18n'
 
 /** 비밀번호 화면으로 본 뒤 이 시간 동안은 프레임을 내보내지 않는다 */
 export const SECRET_SCREEN_TTL_MS = 5000
+
+/** 결제 승인이 폰 열쇠를 기다리는 최대 시간 — 결제창은 몇 분 안에 끝내야 한다 */
+export const PAY_LEASE_WAIT_MS = 60_000
 
 /**
  * "지금 이 폰은 비밀번호 화면인가" 를 동기로 답하는 표식.
@@ -306,6 +310,8 @@ export interface PhoneWiringDeps {
   progress: AgentProgressRelay
   now?: () => number
   sleep?: (ms: number) => Promise<void>
+  /** 폰 관제탑(공용 폰 열쇠). 주지 않으면 환경변수·이 PC 열쇠 글로 만든다 */
+  arbiter?: ArbiterClient
 }
 
 /** 폰 도구가 받는 두 함수. 나머지(phones/assigned)는 handlers 가 직접 넘긴다 */
@@ -329,6 +335,7 @@ const defaultSleep = (ms: number): Promise<void> =>
 export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge {
   const now = deps.now ?? ((): number => Date.now())
   const sleep = deps.sleep ?? defaultSleep
+  const arbiter = deps.arbiter ?? createArbiterClient(arbiterConfig())
 
   const online = (): PhoneDto[] => deps.phones.list().filter((p) => p.state === 'online')
 
@@ -641,6 +648,14 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
       handoff: ctx.handoff
     }
 
+    // 폰 관제탑: 결제 승인은 가장 급한 일(pay) — 조회·선물 작업에 양보를 받고 열쇠를 쥔 채 승인한다.
+    // 바깥에서 이미 열쇠를 쥔 호출(무신사머니 상품권 등)은 그 주인 이름(leaseOwner)으로 같이 쓴다(스스로를 기다리지 않게)
+    const leaseOwner = req.leaseOwner?.trim() || appLeaseOwner('pay')
+    const lease = await arbiter.acquire(serial, leaseOwner, 'pay', `결제 승인 ${req.methodLabel}`, PAY_LEASE_WAIT_MS)
+    if (!lease.ok) {
+      ctx.onStep(tr('phone.payRejected', { reason: `폰을 다른 작업이 쓰는 중(${lease.holder})` }), false)
+      return { ok: false, reason: 'no-phone', detail: `phone busy: ${lease.holder}` }
+    }
     try {
       return await runPayApproval(runDeps, {
         provider: req.provider,
@@ -663,6 +678,8 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
     } finally {
       // 결제가 끝나면 화면 전송을 곧바로 되살린다(만료를 기다리지 않는다)
       deps.secretGate.clear(serial)
+      // 우리가 받은 열쇠만 놓는다 — 바깥 주인(leaseOwner)의 열쇠는 그쪽이 놓는다
+      if (!req.leaseOwner?.trim() && !('skipped' in lease)) await arbiter.release(serial, leaseOwner).catch(() => {})
     }
   }
 

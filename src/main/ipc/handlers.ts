@@ -168,6 +168,7 @@ import {
   createPhoneAgentBridge,
   SecretScreenGate
 } from '../phone/wiring'
+import { arbiterConfig, createArbiterClient, createPhoneToolLease } from '../phone/arbiter'
 // === 화면 번역 · 이미지 번역 — 배선은 translate/register.ts 한 곳에 모여 있다 ==========
 import { registerTranslate } from '../translate/register'
 // === 사진·영상 캡처 — 배선은 capture/capture-ipc.ts 한 곳에 모여 있다 =================
@@ -1839,6 +1840,8 @@ export function registerIpc(
   agent.setPhones({
     phones: phoneOps,
     assigned: () => phoneBridge.defaultSerial(),
+    // 공용 폰 관제탑 — AI 폰 조작도 열쇠를 받고 한다(하네스·결제 승인·사람과 부딪치지 않게)
+    lease: createPhoneToolLease(createArbiterClient(arbiterConfig())),
     waitForSmsCode: phoneBridge.waitForSmsCode,
     approvePayment: phoneBridge.approvePayment
   })

@@ -110,7 +110,7 @@ export interface PlaybookEditor {
  * 폰 도구 배선. 권한 모드·호출 상한·확인 카드는 웹 도구 것을 그대로 쓰므로
  * 배선부는 폰 조작 능력과 배정 폰만 넘긴다(금고는 넘기지 않는다)
  */
-export type PhoneBridge = Pick<PhoneToolContext, 'phones' | 'assigned'> & {
+export type PhoneBridge = Pick<PhoneToolContext, 'phones' | 'assigned' | 'lease'> & {
   /**
    * 문자 인증 흐름(phone/wiring.ts). 붙어 있지 않으면 wait_for_sms_code 도구가
    * "sms auth is not available" 만 돌려준다
@@ -942,6 +942,7 @@ ${CODEX_NO_IMAGE_NOTE}`
             tick,
             onStep: (label, ok) => emit({ type: 'step', label, ok }),
             confirm: o.confirm,
+            ...(phones.lease === undefined ? {} : { lease: phones.lease }),
             ...(phones.waitForSmsCode === undefined
               ? {}
               : { waitForSmsCode: (host?: string) => waitSms(host) })

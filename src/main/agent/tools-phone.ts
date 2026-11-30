@@ -119,6 +119,11 @@ export interface PhoneToolContext {
    * 인증번호 값은 돌려주지 않는다 — 이미 페이지에 채워졌기 때문이다
    */
   waitForSmsCode?: (host?: string) => Promise<SmsCodeOutcome>
+  /**
+   * 폰 관제탑 열쇠(공용 폰을 하네스·사람과 번갈아 쓴다). 화면을 바꾸는 도구 전에 부른다.
+   * null 이면 써도 된다, 글자면 그 거부 문구를 그대로 돌려준다. 배선 전이면 없다(예전처럼 바로 조작)
+   */
+  lease?: (serial: string, label: string) => Promise<string | null>
 }
 
 // 스키마가 서로 다른 도구를 한 배열에 담기 위한 공통 타입(웹 도구 배열과 같은 취지).
@@ -194,6 +199,11 @@ export function createPhoneTools(ctx: PhoneToolContext): PhoneTool[] {
 
     // guard 모드에서 간편결제·은행 앱을 조작하기 전에는 사용자 확인 카드를 받는다.
     // 판정 근거는 모델이 준 값이 아니라 폰이 보고한 최상위 패키지명이다
+    // 공용 폰은 관제탑 열쇠를 받은 뒤에만 조작한다(결제 승인·사람·하네스와 부딪치지 않게)
+    if (write && ctx.lease) {
+      const refused = await ctx.lease(serial, '앱 AI 폰 조작')
+      if (refused) return { ok: false, message: refused }
+    }
     if (write && ctx.mode === 'guard') {
       const app = (await screen()).app
       if (PAYMENT_PACKAGES.includes(app)) {
@@ -462,6 +472,11 @@ export interface PayToolRequest {
    * 실기에서 키패드 자동 입력이 되는지만 보고 결제는 하지 않는다
    */
   dryRunDigits?: number
+  /**
+   * 폰 관제탑 열쇠를 이미 쥔 바깥 호출(무신사머니 상품권 등)의 주인 이름.
+   * 주면 그 열쇠를 같이 쓴다 — 안 주면 결제 승인이 스스로 열쇠를 받는다(바깥 열쇠를 기다리다 막히지 않게)
+   */
+  leaseOwner?: string
 }
 
 export interface PayToolContext {
@@ -523,6 +538,13 @@ export function createPayTool(ctx: PayToolContext): PhoneTool {
           'lottecard only: the numeric code (7 digits) shown in the PC card window (sps.lottecard.co.kr) — ' +
             'the tool types it into the LOCA Pay code screen on the phone. Not a password.'
         ),
+      leaseOwner: z
+        .string()
+        .max(120)
+        .optional()
+        .describe(
+          'Phone arbiter lease owner that the external caller already holds for this phone. Harness scripts only - models must not pass it.'
+        ),
       payAccount: z
         .string()
         .optional()
@@ -553,7 +575,8 @@ export function createPayTool(ctx: PayToolContext): PhoneTool {
           ...(args.vaultProvider === undefined ? {} : { vaultProvider: args.vaultProvider }),
           ...(args.dryRunDigits === undefined ? {} : { dryRunDigits: args.dryRunDigits }),
           ...(args.payAccount === undefined ? {} : { payAccount: args.payAccount }),
-          ...(args.code === undefined ? {} : { code: args.code })
+          ...(args.code === undefined ? {} : { code: args.code }),
+          ...(args.leaseOwner === undefined ? {} : { leaseOwner: args.leaseOwner })
         })
         // 사유는 상태 이름뿐이다 — 화면 값은 담지 않는다(진행 로그는 실행기가 남긴다).
         // detail 은 실행기가 고른 덧붙임(계정 아이디 목록 등)이라 그대로 전한다

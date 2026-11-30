@@ -84,6 +84,7 @@ function build(
     typeResult?: 'ok' | 'unsupported-text'
     tick?: () => string | null
     waitForSmsCode?: PhoneToolContext['waitForSmsCode']
+    lease?: PhoneToolContext['lease']
   } = {}
 ): Built {
   const list = opts.phones ?? [fakePhone()]
@@ -110,7 +111,8 @@ function build(
     confirm,
     tick: opts.tick ?? ((): string | null => null),
     onStep: (label, ok) => steps.push({ label, ok }),
-    waitForSmsCode: opts.waitForSmsCode
+    waitForSmsCode: opts.waitForSmsCode,
+    ...(opts.lease ? { lease: opts.lease } : {})
   }
   return { tools: createPhoneTools(ctx) as unknown as ToolStub[], ops, confirm, steps, ctx }
 }
@@ -485,5 +487,35 @@ describe('phone_open_window', () => {
     ctx.phones.openWindow = (s: string): void => void opened.push(s)
     expect(textOut(await get(tools, 'phone_open_window').handler({}))).toBe('ok')
     expect(opened.length).toBe(1)
+  })
+})
+
+describe('폰 관제탑 열쇠', () => {
+  it('조작 도구는 열쇠를 받은 뒤에만 폰을 만진다', async () => {
+    const lease = vi.fn(async () => null)
+    const { tools, ops } = build({ lease })
+    await get(tools, 'phone_tap').handler(ARGS.phone_tap)
+    expect(lease).toHaveBeenCalledWith(SERIAL, '앱 AI 폰 조작')
+    expect(ops.tap).toHaveBeenCalled()
+  })
+
+  it('다른 작업이 쓰는 중이면 거부 문구를 돌려주고 폰을 건드리지 않는다', async () => {
+    const lease = vi.fn(async () => 'refused: phone busy - pay-1 is using the phone (phone arbiter). Try again later.')
+    const { tools, ops } = build({ lease })
+    for (const name of WRITE_TOOLS) {
+      const out = textOut(await get(tools, name).handler(ARGS[name]))
+      expect(out).toMatch(/phone busy/)
+    }
+    expect(ops.tap).not.toHaveBeenCalled()
+    expect(ops.swipe).not.toHaveBeenCalled()
+    expect(ops.typeText).not.toHaveBeenCalled()
+    expect(ops.key).not.toHaveBeenCalled()
+  })
+
+  it('화면 읽기는 열쇠 없이 된다', async () => {
+    const lease = vi.fn(async () => 'refused: phone busy')
+    const { tools } = build({ lease })
+    await get(tools, 'phone_get_screen').handler({})
+    expect(lease).not.toHaveBeenCalled()
   })
 })
