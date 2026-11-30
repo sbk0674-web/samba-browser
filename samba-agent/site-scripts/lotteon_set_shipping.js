@@ -59,7 +59,7 @@ await C(hit.id);await S(800);
 let lt=hit.text;let mz=lt.match(/\[(\d{5})\]/);R.zip=mz?mz[1]:(A.postal_code||null);
 let dd=await E('상세주소');for(let i=0;i<8&&!L(dd,e=>X(e)&&e.id>hit.id);i++){await S(500);dd=await E('상세주소')}let d=L(dd,X);let tr=s=>{for(let p;s.length>20&&p!==s;)p=s,s=s.replace(/\s*\(+[^()]*\)+\s*$/,'');return s.slice(0,20)};if(d)await page.type(d.id,tr(detail),false);if(R.edited){let en=String(A.entrance||'');let x=L(await E('예: #1234'),X);if(x)await page.type(x.id,en,false);if(en)R.entrance=!!x;x=L(await E('공동현관 출입정보'),e=>e.role=='checkbox');if(x&&(x.value=='on')==!en)await C(x.id);x=L(await E('배송 요청사항'),X);if(x)await page.type(x.id,'',false)}
 R.address_detail=detail||null;
-let use=L(dd,e=>B(e)&&e.text==='사용')||L(await E(0,'[role=dialog]'),e=>B(e)&&e.text==='사용');
+let use=L(dd,e=>B(e)&&e.text==='사용')||L(await E('사용'),e=>B(e)&&e.text==='사용'&&e.id>hit.id);
 if(use){await C(use.id);await S(800)}
 if(!R.gift){let ag=L(await E('수취인정보'),e=>e.role==='checkbox');if(ag&&ag.value!=='on')await C(ag.id)}
 let ad=lt.replace(/^\[\d{5}\]\s*/,'');let ri=ad.indexOf('도로명 ');
