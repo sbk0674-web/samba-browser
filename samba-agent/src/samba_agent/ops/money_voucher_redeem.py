@@ -1,0 +1,729 @@
+"""무신사머니 상품권 번호를 카카오톡 알림톡에서 읽어 지정 계정(edelvise06·cannonfort)에 등록한다.
+
+사장님 지시(2026-12-01). 실행: `bash tmp/mvb/py.sh -m samba_agent.ops.money_voucher_redeem --stage <read|form|redeem>`
+
+- (a) 임성희폰 카카오톡 '무신사스토어' 채팅방 → 알림톡 본문 끝 '■ 상품권 번호 : XXXX-XXXX-XXXX-XXXX' 를 uiautomator 로 읽는다.
+  폰 잠금은 money_voucher_buy.PhoneLocks(공용 → 하네스 phone.lock, 급 'gift')를 잡고 읽는다.
+  번호는 stdout·상태 파일·슬랙에 남기지 않는다(끝 4자리만). 이미 쓴 번호(끝 4자리)는 건너뛰고 가장 아래(최신) 번호를 쓴다.
+- (b) PC 삼바브라우저 전용 창·레인(money-topup)에서 대상 계정 프로필로 무신사 마이페이지 → [무신사머니] →
+  [등록/내역] → [상품권/포인트 교환권 등록하기](https://money.musinsapayments.com/voucher) → 번호 입력 → [등록하기].
+  money.musinsapayments.com 은 직접 열면 계정에 따라 '로그인 세션을 찾을 수 없습니다'가 떠서(실기 2026-12-01 cannonfort)
+  반드시 마이페이지 [무신사머니] 버튼으로 들어간다.
+- (c) 등록 전·후 마이페이지 잔액이 정확히 70,000원 늘었는지로만 성공을 판정한다(화면 문구로 판정하지 않는다).
+
+단계: read(번호 끝 4자리만 출력) / form(등록 화면까지 열고 닫음, 입력 안 함) / redeem(--account 필수).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import logging
+import os
+import re
+import sys
+import time
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+import httpx
+
+from samba_agent.bridge.client import BridgeClient, BridgeError
+from samba_agent.ops import money_voucher_buy as buy
+from samba_agent.ops.masking import mask_text
+
+log = logging.getLogger(__name__)
+
+ROOT = buy.ROOT
+STATE_PATH = ROOT / 'output' / 'money_voucher_redeem_state.json'
+STATE_KEEP = 300
+
+ACCOUNTS = ('edelvise06', 'cannonfort')
+AMOUNT_KRW = buy.AMOUNT_KRW
+CHANNEL = '무신사스토어'
+REDEEM_URL = 'https://money.musinsapayments.com/voucher'
+MYPAGE_URL = 'https://www.musinsa.com/mypage'
+TOOLS = ('run_js', 'list_tabs', 'close_tab')
+
+# 알림톡 본문의 상품권 번호 — '■ 상품권 번호 :  XXXX-XXXX-XXXX-XXXX'
+VOUCHER_RE = re.compile(r'상품권\s*번호\s*:?\s*([0-9A-Za-z]{4}(?:\s*-\s*[0-9A-Za-z]{4}){3})')
+# 로그·화면 문구에 섞여 나올 수 있는 번호 꼴(하이픈 있든 없든) — 가린다
+_ANY_NUMBER_RE = re.compile(r'\b[0-9A-Za-z]{4}(?:-?[0-9A-Za-z]{4}){3}\b')
+ALIMTALK_RID = ':id/alimtalk_title'
+
+# 폰 화면 — 720×1600(ssg_gift_accept 와 같은 기준)
+TAB_BAR_MIN_Y = 1350
+LIST_TRIES = 10
+MAX_LIST_SWIPES = 4
+DEFAULT_WAIT_S = 180.0
+POLL_S = 10.0
+BALANCE_TRIES = 3
+BALANCE_GAP_S = 5.0
+
+# 결과
+R_READ = '읽음'
+R_FORM = '등록 화면 확인'
+R_REDEEMED = '등록됨'
+R_FAIL = '실패'
+R_MISMATCH = '잔액 불일치'
+
+
+class RedeemError(Exception):
+    """이 실행을 멈출 사유(사람에게 넘길 한 줄, 번호 전체 없음)."""
+
+
+# ───────────────────────── 순수 함수(단위 테스트 대상) ─────────────────────────
+
+
+def normalize(number: str) -> str:
+    """번호에서 하이픈·공백을 빼고 대문자로."""
+    return re.sub(r'[^0-9A-Za-z]', '', number).upper()
+
+
+def last4(number: str) -> str:
+    return normalize(number)[-4:]
+
+
+def mask_voucher(number: str) -> str:
+    """'****-****-****-ABCD' — 끝 4자리만 보인다."""
+    return '****-****-****-' + last4(number)
+
+
+def scrub(text: str, numbers: Iterable[str] = ()) -> str:
+    """문구에서 번호(넘긴 번호·번호 꼴)를 끝 4자리만 남기고 가린 뒤 개인정보도 가린다."""
+    out = text
+    for n in numbers:
+        if not n:
+            continue
+        out = out.replace(n, mask_voucher(n)).replace(normalize(n), mask_voucher(n))
+    out = _ANY_NUMBER_RE.sub(lambda m: mask_voucher(m.group(0)), out)
+    return mask_text(out)
+
+
+@dataclass(frozen=True)
+class Voucher:
+    """읽은 상품권 번호. repr·str 에는 끝 4자리만 나온다."""
+
+    number: str = field(repr=False)
+    y: int = 0
+
+    @property
+    def last4(self) -> str:
+        return last4(self.number)
+
+    @property
+    def masked(self) -> str:
+        return mask_voucher(self.number)
+
+    def __str__(self) -> str:
+        return self.masked
+
+    def __repr__(self) -> str:
+        return f'Voucher({self.masked}, y={self.y})'
+
+
+class _NodeLike(Protocol):
+    text: str
+    desc: str
+    rid: str
+    x: int
+    y: int
+
+
+def find_vouchers(nodes: Iterable[_NodeLike]) -> list[Voucher]:
+    """화면 요소에서 상품권 번호들 — 위(오래된 것)부터 아래(최신) 순. 같은 번호는 가장 아래 것 하나."""
+    best: dict[str, Voucher] = {}
+    for n in nodes:
+        if n.y <= 0:
+            continue
+        for src in (n.text, n.desc):
+            for m in VOUCHER_RE.finditer(src or ''):
+                num = re.sub(r'\s+', '', m.group(1))
+                key = normalize(num)
+                if key not in best or best[key].y < n.y:
+                    best[key] = Voucher(num, n.y)
+    return sorted(best.values(), key=lambda v: v.y)
+
+
+def pick_voucher(vouchers: Iterable[Voucher], used_last4: Iterable[str]) -> Voucher | None:
+    """이미 쓴 번호(끝 4자리)에 없는 가장 아래(최신) 번호. 없으면 None."""
+    used = {u.upper() for u in used_last4}
+    fresh = [v for v in vouchers if v.last4 not in used]
+    return max(fresh, key=lambda v: v.y) if fresh else None
+
+
+def in_room(nodes: list[_NodeLike]) -> bool:
+    """무신사스토어 채팅방 안인가 — 방 이름이 보이고 알림톡(제목 id 또는 상품권 번호)이 보인다. 아래 탭 막대는 없다."""
+    if not any(n.text == CHANNEL for n in nodes):
+        return False
+    if chat_tab(nodes) is not None:
+        return False
+    return any(n.rid.endswith(ALIMTALK_RID) for n in nodes) or bool(find_vouchers(nodes))
+
+
+def room_item(nodes: list[_NodeLike]) -> _NodeLike | None:
+    """채팅 목록의 무신사스토어 줄(화면 안)."""
+    from samba_agent.ops.ssg_gift_accept import SCREEN_BOTTOM, SCREEN_TOP
+
+    return next((n for n in nodes if n.text == CHANNEL and SCREEN_TOP < n.y < SCREEN_BOTTOM), None)
+
+
+def chat_tab(nodes: list[_NodeLike]) -> _NodeLike | None:
+    """카카오톡 아래 탭 막대의 '채팅' 탭(설명·글자가 '채팅'으로 시작, 화면 아래쪽)."""
+    for n in nodes:
+        label = n.desc or n.text
+        if n.y >= TAB_BAR_MIN_Y and label.startswith('채팅') and '오픈' not in label:
+            return n
+    return None
+
+
+def judge_balance(
+    before: int | None, after: int | None, amount: int = AMOUNT_KRW
+) -> tuple[bool, str]:
+    """등록 전·후 잔액으로 성공 판정 → (성공, 사유). 정확히 amount 만큼 늘어야 성공."""
+    if before is None or after is None:
+        return False, f'잔액을 못 읽음(전 {before}, 후 {after})'
+    diff = after - before
+    if diff == amount:
+        return True, f'잔액 {before:,} → {after:,} (+{amount:,})'
+    if diff == 0:
+        return False, f'잔액 그대로 {before:,}원'
+    return False, f'잔액 차이 {diff:+,}원(전 {before:,}, 후 {after:,}) ≠ +{amount:,}'
+
+
+# ─── 상태 파일(쓴 번호 끝 4자리) ───
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    try:
+        v = json.loads(path.read_text(encoding='utf-8'))
+        if isinstance(v, dict) and isinstance(v.get('redeemed'), list):
+            return v
+    except (OSError, ValueError):
+        pass
+    return {'redeemed': []}
+
+
+def record(path: Path, entry: dict[str, Any]) -> None:
+    """등록 시도 한 건(끝 4자리·계정·결과)을 붙인다. 번호 전체는 넣지 않는다."""
+    if 'last4' in entry and len(str(entry['last4'])) != 4:
+        raise ValueError('상태 파일에는 끝 4자리만 남긴다')
+    state = load_state(path)
+    state['redeemed'] = [*state['redeemed'], dict(entry)][-STATE_KEEP:]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
+    tmp.replace(path)
+
+
+def used_from_state(state: dict[str, Any]) -> set[str]:
+    """한 번이라도 등록을 눌러 본 번호(끝 4자리) — 다시 넣지 않는다."""
+    return {
+        str(r.get('last4')).upper()
+        for r in state.get('redeemed', [])
+        if r.get('submitted') and r.get('last4')
+    }
+
+
+# ───────────────────────── 폰(카카오톡) ─────────────────────────
+
+
+class _PhoneLike(Protocol):
+    def nodes(self) -> list[Any]: ...
+    def tap(self, x: int, y: int) -> None: ...
+    def swipe_up(self) -> None: ...
+    def key(self, code: str) -> None: ...
+    def launch(self, package: str) -> None: ...
+
+
+@dataclass
+class KakaoReader:
+    """카카오톡 무신사스토어 방에서 상품권 번호를 읽는다. 폰 잠금은 바깥(hold)에서 잡는다."""
+
+    phone: _PhoneLike
+    sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], float] = time.monotonic
+
+    def open_room(self) -> list[Any]:
+        from samba_agent.ops.ssg_gift_accept import KAKAO
+
+        self.phone.launch(KAKAO)
+        self.sleep(3)
+        # 새로 뜰 때 목록이 나오기까지 10~20초(ssg_gift_accept 실기 2026-10-06) — 방·목록·탭 막대가 보일 때까지 기다린다
+        end = self.clock() + 30
+        nodes = self.phone.nodes()
+        while not (in_room(nodes) or room_item(nodes) or chat_tab(nodes)) and self.clock() < end:
+            self.sleep(2)
+            nodes = self.phone.nodes()
+        tapped_tab = False
+        swipes = 0
+        for _ in range(LIST_TRIES):
+            if in_room(nodes):
+                return nodes
+            item = room_item(nodes)
+            tab = chat_tab(nodes)
+            if item is not None and tab is not None:
+                # 목록(아래 탭 막대가 있다)에서 방 줄을 찾았다
+                self.phone.tap(item.x, item.y)
+                self.sleep(3)
+            elif tab is not None and not tapped_tab:
+                # 친구 탭 등에 있으면 채팅 탭으로(친구 목록의 채널 줄을 누르면 프로필이 열린다)
+                self.phone.tap(tab.x, tab.y)
+                tapped_tab = True
+                self.sleep(2)
+            elif tab is not None:
+                if swipes >= MAX_LIST_SWIPES:
+                    raise RedeemError(
+                        f'카카오톡 채팅 목록에서 {CHANNEL} 방을 {swipes}번 내려도 못 찾음'
+                    )
+                self.phone.swipe_up()
+                swipes += 1
+                self.sleep(1.5)
+            else:
+                # 다른 방·인앱 브라우저 — 뒤로 가서 목록을 찾는다
+                self.phone.key('4')
+                self.sleep(1.5)
+            nodes = self.phone.nodes()
+        if in_room(nodes):
+            return nodes
+        raise RedeemError(f'카카오톡 {CHANNEL} 방을 못 엶')
+
+    def read_all(self) -> list[Voucher]:
+        """방을 열고 지금 화면의 번호들(기다리지 않음)."""
+        try:
+            return find_vouchers(self.open_room())
+        finally:
+            self.leave()
+
+    def wait_new(self, used_last4: Iterable[str], wait_s: float = DEFAULT_WAIT_S) -> Voucher:
+        """방을 열고, 쓴 번호에 없는 가장 아래 번호가 보일 때까지(최대 wait_s) 기다린다."""
+        used = {u.upper() for u in used_last4}
+        try:
+            nodes = self.open_room()
+            end = self.clock() + wait_s
+            v = pick_voucher(find_vouchers(nodes), used)
+            while v is None and self.clock() < end:
+                self.sleep(POLL_S)
+                v = pick_voucher(find_vouchers(self.phone.nodes()), used)
+            if v is None:
+                raise RedeemError(
+                    f'{int(wait_s)}초 안에 새 상품권 번호 알림톡이 안 보임(쓴 번호 {len(used)}개 제외)'
+                )
+            return v
+        finally:
+            self.leave()
+
+    def leave(self) -> None:
+        """카카오톡을 홈으로 내린다 — 다음 결제 승인이 이 화면에 막히지 않게."""
+        with contextlib.suppress(Exception):
+            self.phone.key('3')  # HOME
+
+
+def make_phone_locks(note: str) -> buy.PhoneLocks:
+    from samba_agent.ops.ssg_gift_accept import DEFAULT_PHONE, PHONE_BUSY
+
+    return buy.PhoneLocks(
+        shared=buy._load_shared_lock(),
+        harness=PHONE_BUSY,
+        serial=DEFAULT_PHONE,
+        owner=f'money-voucher-redeem:{os.getpid()}:0',
+        note=note,
+        priority='gift',
+    )
+
+
+def make_kakao_reader() -> KakaoReader:
+    from samba_agent.ops.ssg_gift_accept import DEFAULT_ADB, DEFAULT_PHONE, Phone, find_phone_serial
+
+    adb = os.environ.get('SAMBA_ADB') or DEFAULT_ADB
+    serial = find_phone_serial(adb, os.environ.get('SAMBA_PAY_PHONE') or DEFAULT_PHONE)
+    if serial is None:
+        raise RedeemError('임성희폰을 adb 에서 못 찾음')
+    return KakaoReader(Phone(adb, serial))
+
+
+@dataclass
+class PhoneSide:
+    """잠금 → 카카오톡 읽기. 테스트는 reader_factory·locks 를 가짜로 넣는다."""
+
+    reader_factory: Callable[[], KakaoReader] = make_kakao_reader
+    locks: buy.PhoneLocks | None = None
+
+    def _hold(self) -> contextlib.AbstractContextManager[None]:
+        return self.locks.hold() if self.locks is not None else contextlib.nullcontext()
+
+    def read_all(self) -> list[Voucher]:
+        try:
+            with self._hold():
+                return self.reader_factory().read_all()
+        except buy.Abort as e:
+            raise RedeemError(str(e)) from e
+
+    def wait_new(self, used_last4: Iterable[str], wait_s: float = DEFAULT_WAIT_S) -> Voucher:
+        from samba_agent.ops.ssg_gift_accept import GiftAcceptError
+
+        try:
+            with self._hold():
+                return self.reader_factory().wait_new(used_last4, wait_s)
+        except buy.Abort as e:
+            raise RedeemError(str(e)) from e
+        except GiftAcceptError as e:  # 폰 관제탑 양보(PhoneYield) 등
+            raise RedeemError(f'폰 작업 중단: {e}') from e
+
+
+# ───────────────────────── PC 등록 화면(run_js) ─────────────────────────
+
+# 마이페이지 → [무신사머니 N원] → [등록/내역] → [상품권/포인트 교환권 등록하기]. 개인정보·번호는 돌려주지 않는다
+_OPEN_FORM_JS = r"""
+const id = (String(await tabs.open({url:__URL__, profile:__PROFILE__})).match(/tab (\S+)/)||[])[1]
+if (!id) return JSON.stringify({ok:false, why:'탭 열기 실패'})
+await tabs.switch(id)
+try { await page.waitFor('무신사머니', 12000) } catch(e) {}
+await sleep(800)
+const T = async () => String((await page.get({interactive:1})).tree||'')
+const waitUrl = async (re, ms) => { const end = Date.now() + ms; while (Date.now() < end) { if (re.test(String(await page.url()))) return true; await sleep(700) } return re.test(String(await page.url())) }
+let tr = await T()
+if (!/로그아웃/.test(tr)) return JSON.stringify({ok:false, tab:id, why:'로그인 안 됨(로그아웃 링크 없음)'})
+const steps = [
+  [/^\[(\d+)\] button "무신사머니\s+[\d,]+\s*원"/m, '마이페이지 무신사머니 버튼', /money\.musinsapayments\.com\/?(\?|#|$)/],
+  [/^\[(\d+)\] link "등록\/내역"/m, '등록/내역 링크', /money\.musinsapayments\.com\/voucher\/history/],
+  [/^\[(\d+)\] (?:link|button) "무신사머니 상품권\/포인트 교환권 등록하기"/m, '등록하기 화면 링크', /money\.musinsapayments\.com\/voucher\/?(\?|#|$)/],
+]
+for (const [re, label, urlRe] of steps) {
+  let m = null
+  for (let k = 0; k < 8 && !m; k++) { tr = await T(); m = tr.match(re); if (!m) await sleep(1000) }
+  if (!m) return JSON.stringify({ok:false, tab:id, why:label + ' 없음', url:String(await page.url())})
+  await page.click(parseInt(m[1]))
+  if (!(await waitUrl(urlRe, 15000))) return JSON.stringify({ok:false, tab:id, why:label + ' 뒤 주소가 다름', url:String(await page.url())})
+  await sleep(1500)
+}
+let box = null, btn = null
+for (let k = 0; k < 8 && !(box && btn); k++) {
+  tr = await T()
+  box = tr.match(/^\[(\d+)\] textbox "상품권\/포인트 교환권 번호를 입력해주세요"/m)
+  btn = tr.match(/^\[(\d+)\] button "등록하기"/m)
+  if (!(box && btn)) await sleep(1000)
+}
+const url = String(await page.url())
+if (/\/error\//.test(url)) return JSON.stringify({ok:false, tab:id, why:'무신사머니 오류 화면', url})
+return JSON.stringify({ok: !!(box && btn), tab:id, url, box: !!box, button: !!btn, why: (box && btn) ? '' : '입력칸·등록하기 버튼 없음'})
+"""
+
+# 번호 입력(엔터 없이) → 되읽어 같은지 확인 → [등록하기] → (확인 창이 뜨면 [확인]). 번호는 돌려주지 않는다
+_SUBMIT_JS = r"""
+const TAB = __TAB__, NUM = __NUM__
+await tabs.switch(TAB)
+const T = async () => String((await page.get({interactive:1})).tree||'')
+const norm = s => String(s||'').replace(/[^0-9A-Za-z]/g, '').toUpperCase()
+const hide = s => String(s||'').replace(/[0-9A-Za-z]{4}(-?[0-9A-Za-z]{4}){3}/g, '<번호>')
+if (!/money\.musinsapayments\.com\/voucher\/?(\?|#|$)/.test(String(await page.url()))) return JSON.stringify({ok:false, clicked:false, why:'등록 화면이 아님'})
+let tr = await T()
+const box = tr.match(/^\[(\d+)\] textbox "상품권\/포인트 교환권 번호를 입력해주세요"/m)
+if (!box) return JSON.stringify({ok:false, clicked:false, why:'번호 입력칸 없음'})
+await page.type(parseInt(box[1]), NUM, false)
+await sleep(800)
+tr = await T()
+const v = (tr.match(/textbox "상품권\/포인트 교환권 번호를 입력해주세요" value="([^"]*)"/)||[])[1] || ''
+if (norm(v) !== norm(NUM)) return JSON.stringify({ok:false, clicked:false, why:'입력값 되읽기 불일치', len:v.length})
+const btn = tr.match(/^\[(\d+)\] button "등록하기"/m)
+if (!btn) return JSON.stringify({ok:false, clicked:false, why:'등록하기 버튼 없음'})
+const hadOk = /^\[\d+\] button "확인"/m.test(tr)
+await page.click(parseInt(btn[1]))
+await sleep(3000)
+tr = await T()
+let confirm = false
+const c = tr.match(/^\[(\d+)\] button "확인"/m)
+if (c && !hadOk) { await page.click(parseInt(c[1])); confirm = true; await sleep(2500) }
+const tx = (String((await page.get({})).tree||'').split('PAGE TEXT:')[1]||'').replace(/\s+/g, ' ')
+return JSON.stringify({ok:true, clicked:true, confirm, url:String(await page.url()), msg: hide(tx).slice(0, 200)})
+"""
+
+
+def balance_js(profile: str) -> str:
+    from samba_agent.ops.money_alerts import MUSINSA_BALANCE_JS
+
+    return 'const PROFILE=' + json.dumps(profile) + ';\n' + MUSINSA_BALANCE_JS
+
+
+@dataclass
+class Registrar:
+    """전용 창·레인 브릿지로 잔액 읽기·등록 화면 열기·등록."""
+
+    bridge: BridgeClient
+
+    def js(self, code: str) -> dict[str, Any]:
+        return buy._json(self.bridge.call('run_js', code=code).result)
+
+    def balance(self, account: str) -> int | None:
+        try:
+            v = self.js(balance_js(account))
+        except BridgeError as e:
+            log.warning('잔액 읽기 실패(%s): %s', account, e.reason)
+            return None
+        if v.get('verified') is not True:
+            return None
+        b = v.get('balance')
+        return b if isinstance(b, int) and not isinstance(b, bool) and b >= 0 else None
+
+    def open_form(self, account: str) -> dict[str, Any]:
+        return self.js(buy._js(_OPEN_FORM_JS, URL=MYPAGE_URL, PROFILE=account))
+
+    def submit(self, tab: str, number: str) -> dict[str, Any]:
+        return self.js(buy._js(_SUBMIT_JS, TAB=tab, NUM=normalize(number)))
+
+    def close_all(self) -> int:
+        n = 0
+        try:
+            items = buy._json_list(self.bridge.call('list_tabs').result)
+        except BridgeError:
+            return 0
+        for t in sorted(items, key=lambda x: 0 if x.get('kind') == 'popup' else 1):
+            if t.get('id'):
+                with contextlib.suppress(BridgeError):
+                    self.bridge.call('close_tab', id=str(t['id']))
+                    n += 1
+        return n
+
+
+@dataclass
+class RedeemResult:
+    ok: bool
+    result: str
+    reason: str = ''
+    last4: str | None = None
+    before: int | None = None
+    after: int | None = None
+    submitted: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            'ok': self.ok,
+            'result': self.result,
+            'reason': self.reason,
+            'last4': self.last4,
+            'balance_before': self.before,
+            'balance_after': self.after,
+            'submitted': self.submitted,
+        }
+
+
+def read_balance_after(
+    reg: Registrar, account: str, before: int, sleep: Callable[[float], None] = time.sleep
+) -> int | None:
+    """등록 뒤 잔액 — 반영이 늦을 수 있어 바뀔 때까지 몇 번 다시 읽는다."""
+    after: int | None = None
+    for i in range(BALANCE_TRIES):
+        if i:
+            sleep(BALANCE_GAP_S)
+        after = reg.balance(account)
+        if after is not None and after != before:
+            return after
+    return after
+
+
+def redeem_once(
+    reg: Registrar,
+    phone: PhoneSide,
+    account: str,
+    used_last4: Iterable[str],
+    *,
+    state_path: Path = STATE_PATH,
+    wait_s: float = DEFAULT_WAIT_S,
+    notify: buy.Notifier | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> RedeemResult:
+    """번호 읽기 → 등록 전 잔액 → 등록 화면 → 입력·등록 → 등록 후 잔액. 잔액 +70,000 일 때만 성공."""
+    if account not in ACCOUNTS:
+        return RedeemResult(False, R_FAIL, f'모르는 계정 {account}')
+    used = {u.upper() for u in used_last4} | used_from_state(load_state(state_path))
+    try:
+        v = phone.wait_new(used, wait_s)
+    except RedeemError as e:
+        return RedeemResult(False, R_FAIL, f'번호 읽기: {e}')
+    before = reg.balance(account)
+    if before is None:
+        return RedeemResult(False, R_FAIL, '등록 전 잔액을 못 읽음 — 등록하지 않음', last4=v.last4)
+    try:
+        form = reg.open_form(account)
+        if not form.get('ok'):
+            return RedeemResult(
+                False,
+                R_FAIL,
+                f'등록 화면: {form.get("why") or "알 수 없음"}',
+                last4=v.last4,
+                before=before,
+            )
+        sub = reg.submit(str(form.get('tab') or ''), v.number)
+    except BridgeError as e:
+        # 등록을 눌렀는지 모른다 — 잔액으로만 본다(같은 번호는 다시 넣지 않게 시도로 남긴다)
+        sub = {'ok': False, 'clicked': None, 'why': f'브릿지: {e.reason}'}
+    finally:
+        reg.close_all()
+    clicked = sub.get('clicked')
+    if clicked is False:
+        return RedeemResult(
+            False,
+            R_FAIL,
+            f'입력·등록: {sub.get("why") or "알 수 없음"}(등록 안 누름)',
+            last4=v.last4,
+            before=before,
+        )
+    after = read_balance_after(reg, account, before, sleep)
+    ok, why = judge_balance(before, after)
+    msg = scrub(str(sub.get('msg') or ''), [v.number])[:120]
+    res = RedeemResult(
+        ok,
+        R_REDEEMED if ok else R_MISMATCH,
+        why + (f' · 화면: {msg}' if msg and not ok else ''),
+        last4=v.last4,
+        before=before,
+        after=after,
+        submitted=True,
+    )
+    record(
+        state_path,
+        {
+            'at': buy.now_kst().isoformat(timespec='seconds'),
+            'account': account,
+            'last4': v.last4,
+            'submitted': True,
+            'result': res.result,
+            'before': before,
+            'after': after,
+        },
+    )
+    if notify is not None:
+        notify.post(f'상품권 {v.masked} → {account} {res.result}: {why}')
+    return res
+
+
+# ───────────────────────── 실행 ─────────────────────────
+
+
+@contextlib.contextmanager
+def window_session(slack: bool) -> Iterator[tuple[Registrar, buy.Notifier]]:
+    """전용 창을 열고 (Registrar, Notifier) 를 준다. 끝나면 레인 탭·이 실행이 만든 창을 닫는다."""
+    s = buy._settings()
+    token = s.bridge_token.get_secret_value()
+    base = s.bridge_url.rstrip('/')
+    bridge = buy._WindowBridge(
+        base, token, allowed=TOOLS, lane=buy.LANE, busy_retries=buy.BUSY_TRIES - 1, busy_wait_s=1.0
+    )
+    guard = buy.WindowGuard(base, token)
+    reg = Registrar(bridge)
+    notify = buy.Notifier(slack, s)
+    try:
+        guard.open()
+        yield reg, notify
+    finally:
+        try:
+            have = buy.WINDOW in guard.names()
+        except httpx.HTTPError:
+            have = False
+        if have:
+            reg.close_all()
+            with contextlib.suppress(Exception):
+                guard.close()
+        bridge.close()
+
+
+def _parse_used(raw: str | None) -> set[str]:
+    out = set()
+    for part in (raw or '').split(','):
+        p = normalize(part)
+        if len(p) == 4:
+            out.add(p)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description='무신사머니 상품권 번호 읽기·등록(카카오톡 알림톡 → 무신사머니)'
+    )
+    ap.add_argument('--stage', required=True, choices=('read', 'form', 'redeem'))
+    ap.add_argument(
+        '--account',
+        choices=ACCOUNTS,
+        default=None,
+        help='등록할 계정(redeem 필수, form 기본 edelvise06)',
+    )
+    ap.add_argument('--used', default='', help='이미 쓴 번호 끝 4자리(쉼표로)')
+    ap.add_argument(
+        '--wait-s', type=float, default=None, help='새 번호를 기다릴 초(redeem 기본 180, read 0)'
+    )
+    ap.add_argument('--no-phone-lock', action='store_true')
+    ap.add_argument(
+        '--slack', action=argparse.BooleanOptionalAction, default=None, help='기본: redeem 만 켜짐'
+    )
+    ap.add_argument('--state', default=str(STATE_PATH))
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    state_path = Path(a.state)
+    summary: dict[str, Any] = {'stage': a.stage, 'account': a.account}
+    used = _parse_used(a.used)
+    code = 1
+
+    def phone_side() -> PhoneSide:
+        locks = None if a.no_phone_lock else make_phone_locks('무신사머니 상품권 번호 읽기')
+        return PhoneSide(locks=locks)
+
+    try:
+        if a.stage == 'read':
+            vs = phone_side().read_all()
+            all_used = used | used_from_state(load_state(state_path))
+            pick = pick_voucher(vs, all_used)
+            summary.update(
+                result=R_READ,
+                seen_last4=[v.last4 for v in vs],
+                pick_last4=pick.last4 if pick else None,
+                used_last4=sorted(all_used),
+            )
+            code = 0
+        elif a.stage == 'form':
+            account = a.account or ACCOUNTS[0]
+            summary['account'] = account
+            with window_session(bool(a.slack)) as (reg, _n):
+                form = reg.open_form(account)
+                summary.update(
+                    result=R_FORM if form.get('ok') else R_FAIL,
+                    url=form.get('url'),
+                    box=form.get('box'),
+                    button=form.get('button'),
+                    reason=form.get('why') or '',
+                )
+                code = 0 if form.get('ok') else 2
+        else:
+            if not a.account:
+                summary.update(result=R_FAIL, reason='--account 필요')
+                print(json.dumps(summary, ensure_ascii=False))
+                return 2
+            slack = a.slack if a.slack is not None else True
+            with window_session(slack) as (reg, notify):
+                res = redeem_once(
+                    reg,
+                    phone_side(),
+                    a.account,
+                    used,
+                    state_path=state_path,
+                    wait_s=DEFAULT_WAIT_S if a.wait_s is None else a.wait_s,
+                    notify=notify,
+                )
+                summary.update(res.as_dict())
+                code = 0 if res.ok else (4 if res.submitted else 2)
+                if not res.ok:
+                    notify.post(f'등록 실패 — {res.reason}')
+    except RedeemError as e:
+        summary.update(result=R_FAIL, reason=str(e))
+        code = 2
+    except Exception as e:  # noqa: BLE001 — 마지막 JSON 은 반드시 찍는다(번호는 가린다)
+        summary.update(result=R_FAIL, reason=f'{type(e).__name__}: {scrub(str(e))[:120]}')
+        code = 5
+    print(json.dumps(summary, ensure_ascii=False))
+    return code
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

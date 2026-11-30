@@ -531,3 +531,208 @@ def test_recipient_option_beats_env(monkeypatch, tmp_path: Path):
     captured.clear()
     run([*base, '--recipient-name', '옵션'])
     assert captured['name'] == '옵션' and captured['phone'] == '01000000000'
+
+
+# ─── 비밀번호 입력 뒤 폰 거절 → [결제 완료] 재시도(2026-12-01) ───
+
+PIN_STEPS = [
+    ('결제창 숫자코드 입력', True),
+    ('결제 비밀번호 입력(6자리)', True),
+    ('결제 실패: verify-failed', False),
+]
+
+
+class _ResS(_Res):
+    def __init__(self, result: str, steps: list) -> None:
+        super().__init__(result)
+        self.steps = steps
+
+
+class DoneBridge(FakeBridge):
+    """폰 승인은 거절+진행 로그, [결제 완료] 누른 횟수·완료 확인 응답을 흉내 낸다."""
+
+    def __init__(self, events: list, steps: list, done_after: int | None) -> None:
+        super().__init__(events, approve_reply='refused: verify-failed')
+        self.steps = steps
+        self.done_after = done_after  # [결제 완료]를 이만큼 누른 뒤 완료 화면(None 이면 끝까지 안 뜸)
+        self.done_clicks = 0
+
+    def call(self, name: str, **kw: object) -> _Res:
+        if name == 'phone_approve_payment':
+            self.events.append('approve')
+            self.approve_args = dict(kw)
+            return _ResS(self.approve_reply, self.steps)
+        code = str(kw.get('code') or '')
+        if name == 'run_js' and code == m._LOTTECARD_DONE_JS:
+            self.events.append('done_click')
+            self.done_clicks += 1
+            return _Res('{"clicked": true}')
+        if name == 'run_js' and 'amount70' in code:
+            self.events.append('done_check')
+            if self.done_after is not None and self.done_clicks >= self.done_after:
+                return _Res('{"done": true, "no": "202612011000000001", "amount70": true}')
+            return _Res('{"done": false}')
+        return super().call(name, **kw)
+
+
+class RecNotifier(m.Notifier):
+    def __init__(self) -> None:
+        super().__init__(False, None)
+        self.posts: list[str] = []
+        self.unmasked: list[str] = []
+
+    def post(self, text: str) -> bool:
+        self.posts.append(text)
+        return True
+
+    def post_unmasked(self, text: str) -> bool:
+        self.unmasked.append(text)
+        return True
+
+
+def _pin_runner(tmp_path: Path, b: FakeBridge, **kw: object) -> tuple[m.Runner, RecNotifier, list]:
+    run = m._new_run('pay')
+    run['pay_click_kst'] = run['started_kst']
+    notify = RecNotifier()
+    sleeps: list = []
+    r = m.Runner(
+        b,  # type: ignore[arg-type]
+        'pay',
+        'contact',
+        1,
+        notify,
+        tmp_path / 'state.json',
+        run,
+        sleep=sleeps.append,
+        **kw,  # type: ignore[arg-type]
+    )
+    return r, notify, sleeps
+
+
+def test_pin_entered():
+    assert m.pin_entered(PIN_STEPS)
+    assert not m.pin_entered([('결제창 숫자코드 입력', True), ('결제 비밀번호 입력(6자리)', False)])
+    assert not m.pin_entered([('결제창 숫자코드 입력', True), ('결제 실패: stuck', False)])
+    assert not m.pin_entered([])
+
+
+def test_refused_after_pin_presses_done_until_complete(tmp_path: Path):
+    ev: list = []
+    b = DoneBridge(ev, PIN_STEPS, done_after=3)
+    r, notify, sleeps = _pin_runner(tmp_path, b)
+    assert r.pay_lottecard([], _since()) == m.R_SUCCESS
+    assert b.done_clicks == 3
+    assert sleeps == [m.DONE_RETRY_GAP_S] * 3
+    # 숫자코드를 슬랙에 올리는 사람 입력 대기로 가지 않았다
+    assert notify.unmasked == []
+    assert not any('사람 입력 대기' in p for p in notify.posts)
+    st = m.load_state(tmp_path / 'state.json')['runs'][-1]
+    assert st['result'] == m.R_SUCCESS and st['order_no'] == '202612011000000001'
+    assert r.summary['pin_done_tries'] == 3
+
+
+def test_refused_after_pin_gives_up_after_six_then_history(tmp_path: Path):
+    ev: list = []
+    b = DoneBridge(ev, PIN_STEPS, done_after=None)
+    r, notify, sleeps = _pin_runner(tmp_path, b)
+    # 주문내역에 새 번호가 없으면 '안됨' — 재결제하지 않는다
+    assert r.pay_lottecard([], _since()) == m.R_NOT_PAID
+    assert b.done_clicks == m.DONE_RETRY_TIMES == 6
+    assert len(sleeps) == 6 and all(s == 8.0 for s in sleeps)
+    assert 'history' in ev
+    assert ev.count('approve') == 1
+    assert notify.unmasked == []
+    assert r.run['step'] == 'done'
+
+
+def test_refused_before_pin_keeps_human_wait(tmp_path: Path):
+    ev: list = []
+    steps = [('결제창 숫자코드 입력', True), ('결제 실패: stuck', False)]
+    b = DoneBridge(ev, steps, done_after=None)
+    r, notify, _ = _pin_runner(tmp_path, b)
+    waited: list = []
+
+    def fake_wait(seconds: float) -> None:
+        waited.append(r.run['step'])
+
+    r.wait_done = fake_wait  # type: ignore[method-assign]
+    assert r.pay_lottecard([], _since()) == m.R_NOT_PAID
+    # 지금 동작 그대로: 숫자코드 슬랙 + 사람 입력 대기, [결제 완료] 재시도 없음
+    assert b.done_clicks == 0
+    assert len(notify.unmasked) == 1 and '1234567' in notify.unmasked[0]
+    assert waited == ['waiting_human']
+
+
+def test_lcac_force_stop_before_approve(tmp_path: Path):
+    ev: list = []
+    b = FakeBridge(ev, approve_reply='refused: dry-run (typed 1 digits then cancelled)')
+
+    def stop() -> str:
+        ev.append('lcac')
+        return '끔'
+
+    r = _runner(tmp_path, b, dry_run_digits=1, stop_lcac=stop)
+    r.pay_lottecard([], _since())
+    assert ev.index('read_code') < ev.index('lcac') < ev.index('approve')
+    assert r.summary['lcac_stop'] == '끔'
+
+
+def test_lcac_force_stop_failure_only_warns(tmp_path: Path):
+    ev: list = []
+    b = FakeBridge(ev, approve_reply='refused: dry-run (typed 1 digits then cancelled)')
+
+    def boom() -> str:
+        raise OSError('adb 없음')
+
+    r = _runner(tmp_path, b, dry_run_digits=1, stop_lcac=boom)
+    assert r.pay_lottecard([], _since()) == m.R_DRY_RUN
+    assert 'approve' in ev
+    assert r.summary['lcac_stop'].startswith('오류')
+
+
+def test_force_stop_lcac_uses_adb_without_window(monkeypatch):
+    import subprocess
+
+    from samba_agent.ops import ssg_gift_accept as sga
+
+    calls: list = []
+    monkeypatch.setattr(sga, 'find_phone_serial', lambda adb, want: 'dev-1')
+    monkeypatch.delenv('SAMBA_ADB_SERVER', raising=False)
+
+    class Done:
+        returncode = 0
+
+    def fake_run(cmd, **kw):  # type: ignore[no-untyped-def]
+        calls.append((cmd, kw))
+        return Done()
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    assert m.force_stop_lcac(adb='adb.exe') == '끔'
+    cmd, kw = calls[0]
+    assert cmd == ['adb.exe', '-s', 'dev-1', 'shell', 'am', 'force-stop', 'com.lcacApp']
+    assert kw['creationflags'] == getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    # 폰을 못 찾으면 adb 를 부르지 않고 경고만
+    monkeypatch.setattr(sga, 'find_phone_serial', lambda adb, want: None)
+    assert m.force_stop_lcac(adb='adb.exe') == '폰 못 찾음'
+    assert len(calls) == 1
+
+
+def test_preflight_blocks_unfinished_pin_retry():
+    st = {'runs': [_run('pay', '2026-11-29T10:00:00+09:00', None, 'pin_done_retry')]}
+    assert m.preflight(st, '2026-11-30', force=False)
+
+
+def test_phone_locks_priority_passed():
+    ev: list = []
+    got: dict = {}
+
+    class Shared(FakeShared):
+        def acquire(self, serial, owner, minutes=30, wait=1800, note='', priority='batch'):  # type: ignore[no-untyped-def,override]
+            got['priority'] = priority
+            return True
+
+    locks = m.PhoneLocks(shared=Shared(ev), harness=FakeHarnessLock(ev), serial='S', owner='o', priority='gift')
+    with locks.hold():
+        pass
+    assert got['priority'] == 'gift'
+    assert m.PhoneLocks(shared=Shared(ev), harness=FakeHarnessLock(ev), serial='S', owner='o').priority == 'pay'

@@ -95,6 +95,15 @@ LOCK_MINUTES = 15
 LOCK_WAIT_S = 600
 # 잠금을 기다린 뒤 숫자코드 잔여 시간이 이보다 적으면 승인을 시작하지 않는다(중간에 코드가 만료되면 결과가 흐려진다)
 MIN_CODE_LEFT_S = 90
+# 폰 승인이 거절로 돌아와도 결제 비밀번호까지 눌렀으면 결제가 된 것일 수 있다(실기 2026-11-30 주문 202611301646590002:
+# verify-failed 인데 결제됨) — PC 롯데카드 창 [결제 완료]를 이 간격으로 이만큼 눌러 보며 주문 완료를 확인한다
+PIN_DONE_STEP = '결제 비밀번호 입력'
+DONE_RETRY_TIMES = 6
+DONE_RETRY_GAP_S = 8.0
+# 디지로카(로카페이) 앱 — 오래 켜져 있으면 '자동 로그아웃' 화면에 걸려 로카페이가 안 뜬다. 승인 직전에 끈다
+LCAC_PACKAGE = 'com.lcacApp'
+# 이 단계에서 끊기면 결과 모름(확인불가) — 재결제 금지
+APPROVAL_STEPS = ('approving', 'waiting_human', 'pin_done_retry')
 
 
 # ───────────────────────── 순수 함수(단위 테스트 대상) ─────────────────────────
@@ -272,6 +281,11 @@ def code_line(code: str, left: str | None) -> str:
     return f'숫자코드 {code} (잔여 {left or "?"}) — 디지로카 앱 로카페이에 직접 입력'
 
 
+def pin_entered(steps: Iterable[tuple[str, bool]]) -> bool:
+    """폰 승인 진행 로그에 '결제 비밀번호 입력(…)' 단계가 ok 로 있는가(= 비밀번호까지 눌렀다)."""
+    return any(ok and str(lbl).strip().startswith(PIN_DONE_STEP) for lbl, ok in steps)
+
+
 def pick_new_order(nos: Iterable[str], baseline: Iterable[str], since: datetime) -> str | None:
     """상품권 주문내역 번호 중 기준 목록에 없고 since(여유 60초) 뒤에 결제된 가장 새 번호."""
     base = set(baseline)
@@ -335,7 +349,7 @@ def preflight(state: dict[str, Any], today: str, *, force: bool) -> str | None:
         last = pays[-1]
         if last.get('result') == R_UNKNOWN:
             return f'직전 실행({last.get("started_kst")})이 확인불가 — 주문내역을 사람이 확인한 뒤 --force'
-        if last.get('result') in (None, '') and last.get('step') in ('approving', 'paying'):
+        if last.get('result') in (None, '') and last.get('step') in ('approving', 'paying', 'pin_done_retry'):
             return f'직전 실행({last.get("started_kst")})이 승인 단계에서 끝나지 않음 — 결제 여부 확인 뒤 --force'
     for r in pays:
         if r.get('result') in (R_SUCCESS, R_PAID) and str(r.get('started_kst', '')).startswith(today):
@@ -759,6 +773,11 @@ class PhoneLocks:
     serial: str
     owner: str
     note: str = '무신사머니 상품권 결제'
+    # 폰 관제탑 급: 결제 승인은 pay, 상품권 번호 읽기(money_voucher_redeem)는 gift
+    priority: str = 'pay'
+
+    def _skip_word(self) -> str:
+        return '결제하지 않음' if self.priority == 'pay' else '폰 작업하지 않음'
 
     @contextlib.contextmanager
     def hold(self) -> Iterator[None]:
@@ -767,26 +786,60 @@ class PhoneLocks:
         try:
             got = self.shared.acquire(
                 self.serial, self.owner, minutes=LOCK_MINUTES, wait=LOCK_WAIT_S, note=self.note,
-                priority='pay',
+                priority=self.priority,
             )
         except TypeError:  # 관제탑 이전 판 공용 잠금(priority 인자 없음)
             got = self.shared.acquire(
                 self.serial, self.owner, minutes=LOCK_MINUTES, wait=LOCK_WAIT_S, note=self.note
             )
         if not got:
-            raise Abort('임성희폰 공용 잠금을 10분 안에 못 잡음 — 결제하지 않음')
+            raise Abort(f'임성희폰 공용 잠금을 10분 안에 못 잡음 — {self._skip_word()}')
         try:
             level = getattr(self.harness, 'priority', None)
-            with level('pay', self.note) if callable(level) else contextlib.nullcontext():
+            with level(self.priority, self.note) if callable(level) else contextlib.nullcontext():
                 got_harness = self.harness.acquire(timeout=LOCK_WAIT_S)
             if not got_harness:
-                raise Abort('하네스 폰 잠금(phone.lock)을 10분 안에 못 잡음 — 결제하지 않음')
+                raise Abort(f'하네스 폰 잠금(phone.lock)을 10분 안에 못 잡음 — {self._skip_word()}')
             try:
                 yield
             finally:
                 self.harness.release()
         finally:
             self.shared.release(self.serial, self.owner)
+
+
+def force_stop_lcac(serial_want: str | None = None, adb: str | None = None) -> str:
+    """임성희폰 디지로카 앱을 끈다(다음 승인 때 새로 뜨게). 실패해도 결제 흐름은 멈추지 않는다 — 결과 한 줄을 돌려준다."""
+    import subprocess
+
+    from samba_agent.ops.ssg_gift_accept import (
+        DEFAULT_ADB,
+        DEFAULT_PHONE,
+        adb_server_args,
+        find_phone_serial,
+    )
+
+    adb_path = adb or os.environ.get('SAMBA_ADB') or DEFAULT_ADB
+    want = serial_want or os.environ.get('SAMBA_PAY_PHONE') or DEFAULT_PHONE
+    serial = find_phone_serial(adb_path, want)
+    if serial is None:
+        log.warning('디지로카 끄기 생략 — 임성희폰을 adb 에서 못 찾음')
+        return '폰 못 찾음'
+    try:
+        done = subprocess.run(
+            [adb_path, *adb_server_args(), '-s', serial, 'shell', 'am', 'force-stop', LCAC_PACKAGE],
+            capture_output=True,
+            timeout=20,
+            check=False,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.warning('디지로카 끄기 실패: %s', type(e).__name__)
+        return f'실패({type(e).__name__})'
+    if done.returncode != 0:
+        log.warning('디지로카 끄기 adb 종료 코드 %s', done.returncode)
+        return f'실패(adb {done.returncode})'
+    return '끔'
 
 
 @dataclass
@@ -807,6 +860,10 @@ class Runner:
     dry_run_digits: int | None = None
     # None 이면 잠금 없이(--no-phone-lock·바깥 잠금·테스트)
     phone_locks: PhoneLocks | None = None
+    # 승인 직전 디지로카 앱 끄기(결과 한 줄). None 이면 안 함(테스트). main 이 force_stop_lcac 를 넣는다
+    stop_lcac: Callable[[], str] | None = None
+    # [결제 완료] 재시도 간격 대기(테스트에서 바꾼다)
+    sleep: Callable[[float], None] = time.sleep
 
     def save(self, **kw: object) -> None:
         self.run.update(kw)
@@ -1024,8 +1081,17 @@ class Runner:
             # 폰 관제탑 열쇠를 이미 쥐고 있다 — 앱의 결제 승인이 같은 열쇠로 하게 주인 이름을 넘긴다
             # (안 넘기면 앱이 같은 급(pay)인 우리 열쇠를 기다리다 60초 뒤 거절한다)
             args['leaseOwner'] = self.phone_locks.owner
+        if self.stop_lcac is not None:
+            # 디지로카가 '자동 로그아웃' 화면에 걸려 있으면 로카페이가 안 뜬다 — 껐다가 승인 도구가 새로 띄우게 한다
+            try:
+                self.summary['lcac_stop'] = self.stop_lcac()
+            except Exception as e:  # noqa: BLE001 — 끄기 실패는 경고만, 승인은 그대로 한다
+                log.warning('디지로카 끄기 오류: %s', type(e).__name__)
+                self.summary['lcac_stop'] = f'오류({type(e).__name__})'
+        steps: list[tuple[str, bool]] = []
         try:
             _res = self.bridge.call('phone_approve_payment', **args)
+            steps = [(str(lbl), bool(ok)) for lbl, ok in _res.steps]
             approved = _res.result
             # 거절 사유 진단용 — 도구 응답과 진행 로그(비밀값은 도구가 원래 주지 않는다). 숫자코드는 가린다
             self.summary['phone_detail'] = mask_text(approved[:300]).replace(code, '<code>')
@@ -1056,6 +1122,10 @@ class Runner:
             if done:
                 return self.success(done)
             return self.finish_by_history(baseline, since, '폰 승인 ok 뒤 주문 완료 화면 안 보임')
+        if pin_entered(steps):
+            # 비밀번호까지 눌렀다 — 결제가 됐을 수 있다(실기 2026-11-30: verify-failed 인데 결제됨).
+            # 숫자코드를 슬랙에 올려 사람 입력을 기다리지 않는다(비밀번호가 이미 들어갔으므로 다시 넣으면 안 된다)
+            return self.press_done_after_pin(baseline, since, approved)
         # 폰 승인 실패 — 재결제 금지. 숫자코드를 슬랙에 올리고 잔여 시간 동안 사람 입력을 기다린다
         rest = parse_left_seconds(left)
         remain = max(30.0, (rest if rest is not None else 300) - (time.monotonic() - code_at))
@@ -1067,6 +1137,30 @@ class Runner:
         if done:
             return self.success(done)
         return self.finish_by_history(baseline, since, '폰 승인 실패 후 사람 입력 시간 만료')
+
+    def press_done_after_pin(self, baseline: list[str] | None, since: datetime, approved: str) -> str:
+        """비밀번호 입력 뒤 폰이 거절로 돌아왔을 때 — PC 롯데카드 창 [결제 완료]를 8초 간격 최대 6번 누르며 완료를 본다.
+
+        완료 화면이 뜨면 성공(주문번호는 success 가 확인). 끝까지 안 뜨면 주문내역 판정으로 끝낸다(재결제 금지).
+        """
+        self.save(step='pin_done_retry')
+        self.notify.post(
+            f'폰 승인 응답 거절({mask_text(approved[:60])})이지만 비밀번호 입력됨 — [결제 완료] 최대 {DONE_RETRY_TIMES}회 확인'
+        )
+        tries = 0
+        for i in range(DONE_RETRY_TIMES):
+            tries = i + 1
+            with contextlib.suppress(BridgeError):
+                self.bridge.call('run_js', code=_LOTTECARD_DONE_JS)
+            self.sleep(DONE_RETRY_GAP_S)
+            done = self.wait_done(0)
+            if done:
+                self.summary['pin_done_tries'] = tries
+                return self.success(done)
+        self.summary['pin_done_tries'] = tries
+        return self.finish_by_history(
+            baseline, since, f'비밀번호 입력 뒤 폰 거절 — [결제 완료] {tries}회에도 완료 화면 없음'
+        )
 
     def finish_dry_run(self, baseline: list[str] | None, since: datetime) -> str:
         """시험 입력 끝 — 결제 비밀번호를 일부만 누르고 취소했다. 롯데카드 창을 닫고 '시험'으로 남긴다.
@@ -1218,6 +1312,9 @@ def main(argv: list[str] | None = None) -> int:
                 owner=f'money-voucher:{os.getpid()}:0',
                 note='무신사머니 상품권 결제' + (' 시험' if a.dry_run_digits is not None else ''),
             )
+        if a.stage == 'pay':
+            # 승인 직전(_pay_lottecard)에 디지로카 앱을 끈다 — 잠금을 쥔 뒤라 다른 폰 작업과 안 겹친다
+            r.stop_lcac = force_stop_lcac
         guard.open()
         notify.post(f'시작 — 단계 {a.stage}, edelvise06, 최대 {r.max_retries}회')
         if a.stage == 'checkout':
@@ -1254,14 +1351,14 @@ def main(argv: list[str] | None = None) -> int:
         code = 2
     except BridgeError as e:
         # 승인 단계에 들어간 뒤면 결과 모름(재시도 금지), 그 전이면 결제 전 중단
-        res = R_UNKNOWN if r.run.get('step') in ('approving', 'waiting_human') else R_ABORT
+        res = R_UNKNOWN if r.run.get('step') in APPROVAL_STEPS else R_ABORT
         summary.update(result=res, reason=f'브릿지: {e}')
         r.save(result=res, reason=f'브릿지: {e}', step='done')
         notify.post(f'실패 — 브릿지 오류({res}): {e}')
         code = 2 if res == R_ABORT else 4
     except Exception as e:  # noqa: BLE001 — 마지막 JSON 은 반드시 찍는다
         step = r.run.get('step')
-        res = R_UNKNOWN if step in ('approving', 'waiting_human') else R_ABORT
+        res = R_UNKNOWN if step in APPROVAL_STEPS else R_ABORT
         summary.update(result=res, reason=f'{type(e).__name__}: {mask_text(str(e))[:120]}')
         r.save(result=res, reason=summary['reason'], step='done')
         notify.post(f'실패 — {summary["reason"]}')
