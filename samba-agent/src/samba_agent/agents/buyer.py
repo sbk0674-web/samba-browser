@@ -2818,10 +2818,14 @@ try {
                 'run_script', name=source.entry_script, args=json.dumps(args, ensure_ascii=False)
             )
         except AgentFailure as e:
+            # 앱이 꺼지거나 다시 켜지는 중에 끊긴 것(bridge_down)은 링크 스크립트 고장이 아니다 — 사유·상태를 지켜야
+            # 감독자 재시도와 '앱이 죽어 멈춘 작업 5분 뒤 다시 넣기'(intake)가 걸린다. unknown 으로 바꾸면 사람·자동
+            # 수리에게 넘어간다(실기 2026-11-30 20261130103243287:001 — 15:26 앱 재시작 중 ReadError)
+            down = e.fail_reason is FailReason.BRIDGE_DOWN
             raise AgentFailure(
-                'needs_ai',
+                e.status if down else 'needs_ai',
                 mask_text(f'{route} 진입 링크를 못 받았다 — 직접 진입하지 않는다: {e.reason[:80]}'),
-                FailReason.UNKNOWN,
+                FailReason.BRIDGE_DOWN if down else FailReason.UNKNOWN,
             ) from e
         url = str(out.get('entry_url') or '')
         if not out.get('ok') or not url.startswith('https://'):
