@@ -32,7 +32,6 @@ from samba_agent.agents.order_identity import (
 )
 from samba_agent.agents.registry import AgentSpec
 from samba_agent.failures import FailReason
-from samba_agent.ops import musinsa_stock
 from samba_agent.ops.masking import mask_text
 from samba_agent.sources import Source, default_sources
 from samba_agent.supervisor.policy import is_poison_seller
@@ -1951,15 +1950,6 @@ def order_qty_problem(want: int, snap: dict[str, object]) -> str | None:
     return f'주문서 수량 {got or "확인 안 됨"}개 ≠ 주문 수량 {want}개 — 결제하지 않는다'
 
 
-# 재고 부족(옵션은 팔지만 남은 수량이 주문 수량보다 적다) 실패 문구 머리 — 품절이 아니라 사람이 정할 일이다
-STOCK_SHORT = '재고 부족'
-
-
-def stock_short_reason(left: int, want: int, option: str) -> str:
-    """남은 재고가 주문 수량보다 적다는 사유 문구. 계정별 사유가 60자로 잘려도 수량이 남게 앞에 둔다."""
-    return f'{STOCK_SHORT}: 남은 {left}개 < 주문 {want}개 [{option}] (소싱처 재고 조회) — 결제하지 않는다'
-
-
 # 색 이름(주문 옵션·상품명에 쓰이는 표기). 영문은 낱말 단위로, 한글은 포함으로 찾는다
 _COLOR_WORDS_EN = frozenset(
     {
@@ -2728,25 +2718,8 @@ try {
         snap = self._snapshot_any(a, account)
         problem = order_qty_problem(a.order.qty, snap)
         if problem:
-            raise AgentFailure('fail', self._stock_short(a, snap) or problem, FailReason.UNKNOWN)
+            raise AgentFailure('fail', problem, FailReason.UNKNOWN)
         return snap
-
-    def _stock_short(self, a: Assignment, snap: dict[str, object]) -> str | None:
-        """주문서 수량이 모자랄 때, 그 옵션의 남은 재고가 주문 수량보다 적으면 그 사유(재고 부족). 아니면 None.
-
-        스크립트가 수량을 못 올린 것(고칠 일)과 재고가 모자란 것(사람이 정할 일)을 가른다 — 무신사만(공개 재고 조회).
-        품절 처리(재고X·취소중)로 넘기지 않는다: 살 수 있는 수량이 남아 있어 취소·부분 구매는 사람이 정한다.
-        (실기 2026-12-01 20261130083877 반스 235: '마지막 1개' 에 2개 주문 — 사유가 '주문서 수량 1개 ≠ 주문 수량 2개' 뿐이었다)
-        """
-        if source_of(self.spec.name).key != 'musinsa':
-            return None
-        names = [str(snap.get(k) or '') for k in ('chosen', 'selected')] + [str(a.order.option or '')]
-        left = musinsa_stock.stock_left(a.order.product_url or a.order.sku, names)
-        if left is None or left >= a.order.qty:
-            return None
-        reason = stock_short_reason(left, a.order.qty, str(a.order.option or ''))
-        self.note('재고 부족', mask_text(reason))
-        return reason
 
     def _warm_ssg_cart(self, account: str) -> None:
         """SSG — 상품 페이지 바로구매 전에 장바구니를 한 번 연다. 안 열면 배송지가 수십 개 있어도
