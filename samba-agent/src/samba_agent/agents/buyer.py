@@ -104,6 +104,25 @@ def lotteon_listing_url(product_url: str | None, sku_name: str | None) -> str | 
     return f'https://www.lotteon.com/p/product/{listing}'
 
 
+def lotteon_dept_mall_url(source_key: str, snap: dict[str, object], sku: str) -> str | None:
+    """롯데온 스냅샷이 구매 버튼을 누르고도 주문서를 못 열었을 때(error no-sheet) 다시 열 롯데백화점몰(mall_no=2) 주소.
+
+    '롯데백화점몰 전용 상품'은 롯데ON 몰 주소(몰 번호 없음·mall_no=1)에서 '바로 구매하기'를 누르면 "롯데백화점몰 전용
+    상품입니다. 롯데백화점몰 이동 후 구매 가능합니다." 알림만 뜨고 화면이 그대로다. 같은 상품을 ?mall_no=2 로 열면 주문서가
+    열린다(실기 2026-12-01 20261130086059 나이키 394053-005). 이미 롯데백화점몰 주소였거나, 주문서 미도달이 아닌 다른
+    결과이거나, 상품번호를 못 읽으면 None(다시 열지 않는다).
+    """
+    if source_key != 'lotteon' or snap.get('error') != 'no-sheet':
+        return None
+    url = sku if sku.startswith('http') else str(snap.get('product_url') or '')
+    if re.search(r'[?&]mall_no=2(?!\d)', url):
+        return None
+    pno = re.search(r'lotteon\.com/p/product/([A-Z]{2}\d+)', url)
+    if not pno:
+        return None
+    return f'https://www.lotteon.com/p/product/{pno.group(1)}?mall_no=2'
+
+
 def office_block_in(page: str) -> bool:
     """주문서 글자에 사무실 배송지(김사무 · 사무실길 58 · 1층 102호)가 한 덩어리로 보이는가.
 
@@ -2952,6 +2971,17 @@ try {
                 args['ship_name'] = ship['name']
                 args['ship_address'] = ship['address']
         args.update(extra or {})
+        # 이 실행에서 '롯데백화점몰 전용'으로 확인된 상품(아래 no-sheet 재시도가 기억해 둔다)은 처음부터 롯데백화점몰
+        # 주소로 연다 — 옵션 다시 고르기·결제수단을 바꿔 다시 열 때마다 알림 화면을 두 번씩 거치지 않게
+        known_sku = str(args.get('sku') or '')
+        known_pno = re.search(r'lotteon\.com/p/product/([A-Z]{2}\d+)', known_sku)
+        if (
+            source.key == 'lotteon'
+            and known_pno
+            and 'mall_no=' not in known_sku
+            and known_pno.group(1) in getattr(self, '_dept_mall_only', set())
+        ):
+            args['sku'] = f'https://www.lotteon.com/p/product/{known_pno.group(1)}?mall_no=2'
         check = snapshot_problem(
             a.order.option, lambda sel: self._selected_matches(sel, a.order.option)
         )
@@ -2988,6 +3018,32 @@ try {
             check=lambda o: None if pick_failed(o) else base_check(o),
         )
         snap = self._finish_orders_wizard(snap, args)
+        mall_sku = lotteon_dept_mall_url(source.key, snap, str(args.get('sku') or ''))
+        if mall_sku:
+            # '롯데백화점몰 전용 상품'은 롯데ON 몰 주소에서 '바로 구매하기'를 눌러도 "롯데백화점몰 전용 상품입니다. 롯데백화점몰
+            # 이동 후 구매 가능합니다." 알림만 뜨고 주문서가 안 열린다(스냅샷 error no-sheet). 선물 주문은 처음부터 mall_no=2 로
+            # 열지만 직배·까대기(바로구매)는 롯데ON 몰 주소 그대로라, 주문서 없이 배송지 단계로 넘어가 'order-tab-mismatch' 로
+            # 멈췄다(실기 2026-12-01 20261130086059 나이키 394053-005 245 — 2회). 같은 상품을 롯데백화점몰 주소로 한 번만
+            # 다시 연다 — 판매자(롯데백화점)·옵션·주문서 대조는 새 주소에서도 똑같이 거친다
+            self.note(
+                '상품 주소',
+                '구매 버튼을 눌러도 주문서가 안 열렸다(롯데백화점몰 전용 상품 알림) — 롯데백화점몰(mall_no=2) 주소로 다시 연다',
+            )
+            self._close_product_tabs(account, str(snap.get('product_url') or args.get('sku') or ''))
+            args = {**args, 'sku': mall_sku}
+            snap = self.script_json(
+                source.snapshot_script,
+                args,
+                goal=goal,
+                check=lambda o: None if pick_failed(o) else base_check(o),
+            )
+            snap = self._finish_orders_wizard(snap, args)
+            mall_pno = re.search(r'/p/product/([A-Z]{2}\d+)', mall_sku)
+            if mall_pno and (snap.get('cost') is not None or snap.get('methods')):
+                # 롯데백화점몰 주소에서 주문서가 열렸다 — 이 상품은 다음에도 그 주소부터 연다(실행 중 기억)
+                dept_only: set[str] = getattr(self, '_dept_mall_only', set())
+                dept_only.add(mall_pno.group(1))
+                self._dept_mall_only = dept_only
         if pick_failed(snap):
             # 하네스의 옵션 매칭(규칙·AI)이 하나로 정하면 그 선택지 글자로 한 번만 다시 연다
             # (실기 2026-09-28: AI 가 White-SM 으로 맞췄는데 스크립트에는 계속 '화이트 S' 를 줬다)
