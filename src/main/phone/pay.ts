@@ -212,10 +212,12 @@ export const PAY_PROVIDERS: Record<PayProvider, PayProviderSpec> = {
   // 7자리 숫자코드(잔여시간 10분)를 보여 준다(실기 2026-10-06 롯데온). 폰에서 로카페이 → 코드 입력 → 결제 비밀번호 →
   // 완료 뒤, PC 결제창의 [결제 완료]는 하네스가 누른다(appOnly: 웹 성공 확인은 하네스 몫)
   // 실기 2026-10-06 로카페이: 홈(카드 캐러셀·[숫자 코드]) → 숫자코드 화면('PC 화면의 숫자코드를 입력해주세요', 키패드 뷰 탭)
-  // → 섞인 보안 키패드(contentDesc 0~9·삭제·입력완료, 캡처 불가). 기본 카드는 LOCA Professional 1832(사용자 2026-10-06)
+  // → 섞인 보안 키패드(contentDesc 0~9·삭제·입력완료, 캡처 불가). 기본 카드는 LOCA Professional(사용자 2026-10-06)
   // 실기 2026-11-30: 카드 그림(c_card_root_view)을 누르면 이용내역 웹뷰가 열려 [숫자 코드]를 못 찾고 stuck 이었다 —
   // 카드는 가로 쓸기로만 바꾸고, 선택 카드는 tv_select_card_name + tv_select_card_number 글자로만 안다
   // (세 카드 모두 desc 에 '선택됨' 이 붙어 있어 desc 로는 선택 여부를 모른다)
+  // 카드는 끝 4자리 없이 이름으로만 맞춘다 — 폰마다 끝자리가 다르다(사장님 2026-12-01: 임성희폰 LOCA 1832·SKYPASS 7053,
+  // 서병기폰 LOCA 9641·SKYPASS 0865). 끝자리를 고정해 두어 서병기폰에서 카드를 못 찾고 stuck 이었다
   lottecard: {
     id: 'lottecard',
     packageName: 'com.lcacApp',
@@ -229,15 +231,15 @@ export const PAY_PROVIDERS: Record<PayProvider, PayProviderSpec> = {
     appPath: [/^숫자 ?코드$/, /숫자코드\(7자리\) 입력 키패드/],
     codeHint: /숫자코드 입력|PC 화면의 숫자코드/,
     swipeCard: {
-      default: 'LOCA Professional 1832',
+      default: 'LOCA Professional',
       selectedNameId: 'tv_select_card_name',
       selectedNumberId: 'tv_select_card_number',
       cardViewId: 'c_card_root_view',
       genericHint: /^(?:롯데|롯데카드|LOTTE|LOTTECARD)$/i,
-      // 키마스터 롯데카드 계정: 결제 수단 '롯데카드' 항목 = LOCA 1832(기본), '기타' 항목 = SKYPASS 7053
+      // 키마스터 롯데카드 계정: 결제 수단 '롯데카드' 항목 = LOCA Professional(기본), '기타' 항목 = SKYPASS 카드
       pairs: [
-        { card: 'LOCA Professional 1832', vaultProvider: 'lottecard' },
-        { card: 'SKYPASS롯데 플래티넘 체크카드 7053', vaultProvider: 'other' }
+        { card: 'LOCA Professional', vaultProvider: 'lottecard' },
+        { card: 'SKYPASS롯데 플래티넘 체크카드', vaultProvider: 'other' }
       ]
     }
   }
@@ -470,6 +472,32 @@ function normCard(text: string): string {
   return text.replace(/\s+/g, '').toLowerCase()
 }
 
+/**
+ * 카드 글자에서 끝 4자리를 뗀 이름('LOCA Professional 1832' → 'LOCA Professional'). 폰마다 끝자리가 달라
+ * 이름으로만 맞춘다. 숫자뿐인 글자('2818')는 그대로 둔다 — 그건 이름이 아니라 끝자리로 고르는 지시다
+ */
+export function cardNameOf(text: string): string {
+  const t = text.trim()
+  const m = /^(.*?)[\s·-]*\d{4}$/.exec(t)
+  if (!m) return t
+  const name = m[1].trim()
+  return /\D/.test(name.replace(/\s+/g, '')) ? name : t
+}
+
+/** 화면 폭 — 덤프에 크기가 없으면 요소들의 오른쪽 끝(그것도 없으면 720)으로 짐작한다(해상도: 720·1080 폭 폰) */
+function screenWidthOf(screen: PhoneScreen): number {
+  if (screen.width > 0) return screen.width
+  const right = screen.elements.reduce((max, e) => Math.max(max, e.bounds.r), 0)
+  return right > 0 ? right : 720
+}
+
+/** 화면 높이 — 덤프에 크기가 없으면 요소들의 아래 끝(그것도 없으면 1500)으로 짐작한다 */
+function screenHeightOf(screen: PhoneScreen): number {
+  if (screen.height > 0) return screen.height
+  const bottom = screen.elements.reduce((max, e) => Math.max(max, e.bounds.b), 0)
+  return bottom > 0 ? bottom : 1500
+}
+
 /** resource-id 끝 이름이 같은가('com.lcacApp:id/tv_select_card_name' ↔ 'tv_select_card_name') */
 function idIs(e: PhoneScreen['elements'][number], id: string): boolean {
   const rid = e.resourceId ?? ''
@@ -508,14 +536,17 @@ export function swipePairFromRequest(
   if (vaultProvider !== undefined && !byProvider) {
     return { kind: 'conflict', detail: `no card is paired with vault payment method ${vaultProvider}` }
   }
-  const hint = normCard(cardHint ?? '')
+  // 끝 4자리가 붙은 예전 요청('SKYPASS롯데 플래티넘 체크카드 7053')도 이름 부분으로 맞춘다.
+  // 숫자뿐인 요청('7053')은 어느 짝도 가리키지 않는다 — 폰마다 끝자리가 달라 숫자로 짝을 정하지 않는다
+  const hint = normCard(cardNameOf(cardHint ?? ''))
   const generic = hint === '' || (swipe.genericHint?.test(hint) ?? false)
-  const byCard = generic
-    ? []
-    : pairs.filter((p) => {
-        const card = normCard(p.card)
-        return card.includes(hint) || hint.includes(card)
-      })
+  const byCard =
+    generic || /^\d+$/.test(hint)
+      ? []
+      : pairs.filter((p) => {
+          const card = normCard(p.card)
+          return card.includes(hint) || hint.includes(card)
+        })
   // card 가 짝 하나만 가리킬 때만 그 짝으로 본다(짝 밖의 카드 '모바일이즐' 등은 짝을 정하지 않는다)
   const cardPair = byCard.length === 1 ? byCard[0] : undefined
   if (byProvider && cardPair && cardPair !== byProvider) {
@@ -526,6 +557,12 @@ export function swipePairFromRequest(
   }
   const pair = byProvider ?? cardPair
   return pair ? { kind: 'pair', pair } : { kind: 'none' }
+}
+
+/** 화면에 선택된 카드 글자(이름 + 끝자리)가 어느 짝의 카드인가 — 이름으로만 본다. 짝 밖의 카드면 undefined */
+export function swipePairOfCard(swipe: SwipeCardSpec, selected: string): SwipeCardPair | undefined {
+  const text = normCard(selected)
+  return (swipe.pairs ?? []).find((p) => text.includes(normCard(p.card)))
 }
 
 /** 진행 로그용 금고 결제 수단 이름 */
@@ -547,7 +584,7 @@ function centerCardView(
   screen: PhoneScreen,
   swipe: SwipeCardSpec
 ): PhoneScreen['elements'][number] | undefined {
-  const mid = (screen.width > 0 ? screen.width : 720) / 2
+  const mid = screenWidthOf(screen) / 2
   let best: PhoneScreen['elements'][number] | undefined
   for (const e of screen.elements) {
     if (!idIs(e, swipe.cardViewId)) continue
@@ -567,7 +604,8 @@ export type SwipeCardStep =
 
 /**
  * 쓸어서 고르는 캐러셀에서 다음 한 수. 카드 그림은 절대 누르지 않는다(누르면 이용내역 웹뷰가 열린다).
- *  - 선택 카드 글자(이름 + 끝 4자리)가 원하는 카드를 품으면 ready
+ *  - 선택 카드 글자(이름 + 끝 4자리)가 원하는 카드를 품으면 ready. 원하는 카드에 끝 4자리가 붙어 와도 이름으로만 본다
+ *    (폰마다 끝자리가 다르다). 숫자뿐인 지시('2818')는 끝자리로 본다
  *  - 아니면 원하는 카드의 그림이 가운데 카드보다 왼쪽이면 'prev'(왼쪽 카드를 가운데로), 오른쪽이면 'next'
  *  - 원하는 카드 그림이 가운데에 있는데 선택 글자가 아직 옛 카드면 화면이 바뀌는 중 — wait
  */
@@ -578,7 +616,7 @@ export function swipeCardStep(
 ): SwipeCardStep {
   const selected = swipeSelectedCard(screen, swipe)
   if (selected === null) return { kind: 'wait' }
-  const target = normCard(want)
+  const target = normCard(cardNameOf(want))
   if (target !== '' && normCard(selected).includes(target)) return { kind: 'ready', card: selected }
   const views = screen.elements.filter((e) => idIs(e, swipe.cardViewId))
   const center = centerCardView(screen, swipe)
@@ -590,17 +628,17 @@ export function swipeCardStep(
 
 /**
  * 쓸기 좌표. 'prev' 는 손가락을 왼→오로 밀어 왼쪽 카드를 가운데로, 'next' 는 반대.
- * 높이는 가운데 카드 그림의 y, 가로는 화면 폭 비율(실기 720 폭: 220 ↔ 520)
+ * 높이는 가운데 카드 그림의 y, 가로는 화면 폭 비율(실기 720 폭: 216 ↔ 518, 1080 폭: 324 ↔ 778) — 좌표를 고정하지 않는다
  */
 export function swipeCardCoords(
   screen: PhoneScreen,
   swipe: SwipeCardSpec,
   dir: SwipeDir
 ): { from: { x: number; y: number }; to: { x: number; y: number } } {
-  const w = screen.width > 0 ? screen.width : 720
+  const w = screenWidthOf(screen)
   const center = centerCardView(screen, swipe)
   // 카드 그림을 못 읽었으면 화면 높이의 27%(실기 1500 높이에서 카드 줄 y≈400)
-  const y = center?.center.y ?? Math.round((screen.height > 0 ? screen.height : 1500) * 0.27)
+  const y = center?.center.y ?? Math.round(screenHeightOf(screen) * 0.27)
   const left = Math.round(w * 0.3)
   const right = Math.round(w * 0.72)
   return dir === 'prev'
@@ -714,7 +752,7 @@ export interface PayRequest {
   /** 결제 앱 안에서 고를 카드 이름의 일부(예: "현대"). 지금 선택된 카드가 이와 다르면 바꾼 뒤 결제한다 */
   cardHint?: string
   /**
-   * 결제 비밀번호를 읽을 금고 결제 수단(롯데카드 로카페이만: 'lottecard' = LOCA 1832, 'other' = 키마스터 '기타' = SKYPASS 7053).
+   * 결제 비밀번호를 읽을 금고 결제 수단(롯데카드 로카페이만: 'lottecard' = LOCA Professional, 'other' = 키마스터 '기타' = SKYPASS 카드).
    * spec.swipeCard.pairs 에 있는 값일 때만 쓰고, 다른 결제앱에서는 무시한다
    */
   vaultProvider?: PaymentProvider
@@ -932,17 +970,20 @@ export async function runPayApproval(deps: PayRunDeps, req: PayRequest): Promise
   }
   const pair = pairChoice.kind === 'pair' ? pairChoice.pair : null
   // 결제 비밀번호(·CVV·PIN)를 읽을 금고 결제 수단 — 짝이 정해졌을 때만 바뀐다
-  const vaultProvider = pair?.vaultProvider ?? PAY_APP_TO_PAYMENT_PROVIDER[req.provider]
+  // 짝을 요청으로 못 정했고 vaultProvider 도 안 왔으면(숫자뿐인 cardHint '7053' 등) 쓸어 고른 화면의 카드로 정한다
+  let vaultProvider = pair?.vaultProvider ?? PAY_APP_TO_PAYMENT_PROVIDER[req.provider]
+  const vaultFromScreen = pair === null && req.vaultProvider === undefined
   // 쓸어서 고를 카드: 특정 카드를 적은 cardHint 가 있으면 그것(짝과 어긋나면 위에서 거절됐다),
   // 없으면 짝의 카드, 그것도 없으면 기본 카드
   const swipeHinted = swipeSpec ? swipeCardWant(swipeSpec, req.cardHint) : ''
   // cardHint 가 짝의 카드를 가리키면(예: 'SKYPASS') 짝의 전체 이름으로 맞춘다. 짝 밖의 카드('2818')는 cardHint 그대로
   const hintIsPair =
     swipeSpec !== undefined && swipePairFromRequest(swipeSpec, undefined, req.cardHint).kind === 'pair'
+  // 끝 4자리는 떼고 이름으로 고른다(폰마다 끝자리가 다르다). 숫자뿐인 지시('2818')는 그대로
   const swipeWant = swipeSpec
     ? pair && (swipeHinted === swipeSpec.default || hintIsPair)
       ? pair.card
-      : swipeHinted
+      : cardNameOf(swipeHinted)
     : ''
   if (swipeSpec) {
     // 어느 카드·어느 금고 결제 수단 항목으로 내는지 한 줄(값은 없다)
@@ -1130,6 +1171,23 @@ export async function runPayApproval(deps: PayRunDeps, req: PayRequest): Promise
     if (swipeSpec && !swipeReady && state === 'app_steps' && !codeTyped) {
       const step = swipeCardStep(screen, swipeSpec, swipeWant)
       if (step.kind === 'ready') {
+        // 화면에 선택된 카드가 짝의 카드면 그 짝의 금고 결제 수단과 맞아야 한다 — 어긋나면 다른 카드의 비밀번호를
+        // 누르게 된다(계정 잠금 위험). 요청으로 정해지지 않았으면 화면 카드의 짝으로 정하고, 정해졌으면 거절한다
+        const screenPair = swipePairOfCard(swipeSpec, step.card)
+        if (screenPair && screenPair.vaultProvider !== vaultProvider) {
+          if (vaultFromScreen) {
+            vaultProvider = screenPair.vaultProvider
+            deps.onStep(
+              `결제 카드: ${step.card} · 금고 결제 수단: ${VAULT_PROVIDER_LABEL[vaultProvider] ?? vaultProvider}(${vaultProvider})`,
+              true
+            )
+          } else {
+            const detail = `selected card "${step.card}" is paired with vault ${screenPair.vaultProvider} but vaultProvider is ${vaultProvider}`
+            deps.onStep(tr('phone.payRejected', { reason: detail }), false)
+            const failed = await fail('card-not-found', screen)
+            return { ...failed, detail }
+          }
+        }
         swipeReady = true
         idlePolls = 0
         deps.onStep(tr('phone.payCardReady', { card: step.card }), true)

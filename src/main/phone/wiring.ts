@@ -484,7 +484,7 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
   const approvePayment = async (ctx: PhoneRunContext, req: PayToolRequest): Promise<PayResult> => {
     const page = ctx.page ?? deps.page
     const siteHost = page.host()
-    // 롯데카드 로카페이: 카드 ↔ 금고 결제 수단 짝(LOCA 1832 ↔ 'lottecard', SKYPASS 7053 ↔ 'other' = 키마스터 '기타').
+    // 롯데카드 로카페이: 카드 ↔ 금고 결제 수단 짝(LOCA Professional ↔ 'lottecard', SKYPASS 카드 ↔ 'other' = 키마스터 '기타'; 끝자리 무관).
     // 요청(vaultProvider → card)으로 정하고, 못 정하면 계정이 가진 항목으로 정한다(기본 짝 먼저). 다른 결제앱은 짝이 없다
     const swipe = PAY_PROVIDERS[req.provider].swipeCard
     const pairs = swipe?.pairs

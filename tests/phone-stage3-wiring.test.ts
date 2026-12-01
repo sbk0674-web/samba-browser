@@ -846,18 +846,31 @@ describe('통합 ② 결제 도구 → 확인 카드 → 앱 승인 → 키패�
     expect(r).toEqual({ ok: true })
     expect(asked).toEqual([{ accountId: LOTTE.id, provider: 'other' }])
     expect(
-      h.steps.some((s) => s.label.includes('SKYPASS롯데 플래티넘 체크카드 7053') && s.label.includes('기타(other)'))
+      h.steps.some((s) => s.label.includes('SKYPASS롯데 플래티넘 체크카드') && s.label.includes('기타(other)'))
     ).toBe(true)
   })
 
-  it("c) 'lottecard' 항목이 있으면 지금 동작 그대로 — LOCA 1832·lottecard 항목", async () => {
+  it("c) 'lottecard' 항목이 있으면 지금 동작 그대로 — LOCA Professional·lottecard 항목", async () => {
     const asked: Array<{ accountId: number; provider?: string }> = []
     const h = lotteHarness(['lottecard', 'other'], asked)
     scriptLottePassword(h.adb)
     const r = await createPhoneAgentBridge(h.deps).approvePayment(h.ctx, lotteReq)
     expect(r).toEqual({ ok: true })
     expect(asked).toEqual([{ accountId: LOTTE.id, provider: 'lottecard' }])
-    expect(h.steps.some((s) => s.label.includes('LOCA Professional 1832'))).toBe(true)
+    // 카드는 끝 4자리 없이 이름으로 고른다(폰마다 끝자리가 다르다, 2026-12-01)
+    expect(h.steps.some((s) => s.label.includes('결제 카드: LOCA Professional ·'))).toBe(true)
+  })
+
+  it('예전 호출처럼 card 에 끝 4자리(7053)가 붙어 와도 이름으로 SKYPASS 짝 — other 항목', async () => {
+    const asked: Array<{ accountId: number; provider?: string }> = []
+    const h = lotteHarness(['lottecard', 'other'], asked)
+    scriptLottePassword(h.adb)
+    const r = await createPhoneAgentBridge(h.deps).approvePayment(h.ctx, {
+      ...lotteReq,
+      card: 'SKYPASS롯데 플래티넘 체크카드 7053'
+    })
+    expect(r).toEqual({ ok: true })
+    expect(asked).toEqual([{ accountId: LOTTE.id, provider: 'other' }])
   })
 
   it("c) 'lottecard' 항목만 있는 계정은 예전과 같다(짝 도입 전과 같은 계정·항목)", async () => {
