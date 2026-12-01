@@ -1135,7 +1135,9 @@ def test_집은_뒤에_보류가_걸리면_무신사_주문은_비켜_둔다(set
     assert any('보류' in s for s in sent)
 
 
-def test_상품권_채우기_중에는_하네스가_통째로_쉰다(setup, tmp_path, monkeypatch):
+def test_상품권_채우기_중에도_무신사_아닌_주문은_산다(setup, tmp_path, monkeypatch):
+    # 사장님 2026-12-01: 하네스 전체가 아니라 폰 쓰는 일과 무신사 주문만 쉰다
+    from samba_agent.agents.contracts import OrderRef
     from samba_agent.ops import musinsa_hold
 
     q, _log, _sent, make = setup
@@ -1143,7 +1145,7 @@ def test_상품권_채우기_중에는_하네스가_통째로_쉰다(setup, tmp_
     monkeypatch.setattr(musinsa_hold, 'HOLD_FILE', hold_file)
     q.enqueue('B1', 'U1', {}, 'ts1')
     w = make(gate=False)
+    w.d.parse_order = lambda job: OrderRef(order_no=job.order_no, source='LOTTEON', seller='x', sku='S1', qty=1)
     with musinsa_hold.hold('무신사머니 상품권 채우기', hold_file):
-        assert w.tick() is None
-        assert q.get('B1').state == 'queued'  # 집지도 않았다
-    assert w.tick().state == 'done'  # 끝나면 이어 간다
+        job = w.tick()
+    assert job is not None and job.error != musinsa_hold.HOLD_ERROR

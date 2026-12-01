@@ -138,22 +138,15 @@ class Worker:
         """queued 1건을 집어 끝까지(또는 승인 대기까지) 돌린다. 없으면 None."""
         if self.d.ready is not None and not self.d.ready():
             return None
-        # 무신사머니 상품권 채우기 중에는 하네스 구매를 통째로 쉰다(사장님 2026-11-30 "충전시 주문처리 잠시 멈추게",
-        # 12-01 "2시간짜리 일인데 왜 끼어들어") — 같은 SAMBA 브라우저·폰·무신사 계정을 두고 부딪치지 않게.
-        # 채우기가 끝나면(보류 파일이 없어지면) 다음 회차부터 그대로 이어 간다. 선물 수락 정리도 같이 쉰다
+        # 무신사머니 상품권 채우기 중에는 폰을 쓰는 일(SSG 선물 수락 정리)만 쉰다 — 구매 큐는 그대로 돈다
+        # (사장님 2026-12-01 "하네스 전체가 아니라 폰 컨트롤 부분만"). 무신사·29CM 주문만 아래에서 따로 비켜 둔다
         from samba_agent.ops import musinsa_hold
 
-        held = musinsa_hold.active()
-        if held:
-            now = time.monotonic()
-            if now - getattr(self, '_hold_logged', 0.0) > 300:
-                self._hold_logged = now
-                _log.info('하네스 구매 쉼 — %s 중(끝나면 자동으로 이어 감)', held)
-            return None
+        phone_held = musinsa_hold.active()
         # SSG 선물 업무폰 수락은 구매 큐가 비었을 때만 돌아 하루 종일 밀렸다(사용자 2026-11-04 컴플레인) —
         # 구매를 집기 전에 기한이 된 수락 1건을 먼저 처리한다
         drain = getattr(self.d.after_done, 'drain', None)
-        if not self.d.dry_run and callable(drain):
+        if not self.d.dry_run and callable(drain) and not phone_held:
             # 폰 화면 조작(adb)은 한 번에 5분 넘게 걸린다 — 같은 스레드에서 돌리면 그동안 구매 큐가 통째로 멈춘다
             # (실기 2026-11-29 16:07~: 대기 7건이 폰 선물 수락 재확인 뒤에 줄을 섰다, 사용자 "언제 주문처리할래").
             # 별도 스레드 하나에서 돌리고 구매는 바로 이어 간다. 폰이 이미 쓰이는 중이면 이번 회차는 건너뛴다
