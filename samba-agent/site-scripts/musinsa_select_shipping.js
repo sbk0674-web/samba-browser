@@ -7,6 +7,9 @@ const toks=ad.split(/[\s,]+/).filter(t=>t.length>=2);
 const esc=s=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
 const nmRe=new RegExp(nm.split('').map(esc).join('[*xX·]?'));
 const nmMask=nm.length>1?new RegExp('^'+esc(nm[0])+'[*xX]'+(nm.length>2?esc(nm[nm.length-1]):'')+'$'):/$^/;
+// 긴 이름은 주문서가 'POIZON K...' 처럼 잘라 보여 준다(실기 2026-12-01) — 잘린 앞부분이 5자 이상 같으면 같은 이름
+const nsp=s=>String(s||'').replace(/\s+/g,'');
+const nmCut=s=>{const m=String(s||'').trim().match(/^(.+?)\s*(?:\.{2,}|…)$/);return !!m&&nsp(m[1]).length>=5&&nsp(nm).startsWith(nsp(m[1]));};
 let list=await tabs.list();
 let __ofs=list.filter(t=>t.url&&t.url.includes('/order/order-form'));
 if(args.profile){const pf=__ofs.filter(t=>t.profile===args.profile);if(pf.length)__ofs=pf;}
@@ -95,7 +98,7 @@ let tx='';
 for(let k=0;k<6;k++){
   tx=((await G({query:'배송지'})).tree.split('PAGE TEXT:')[1]||'').replace(/\s+/g,' ');
   const mm=tx.match(/주문서\s+(.{1,20}?)\s*(?:기본 배송지|최근 사용)*\s*배송지 변경/);
-  if(!nm||(mm&&(mm[1].trim()===nm||nmRe.test(mm[1])||nmMask.test(mm[1].trim()))))break;
+  if(!nm||(mm&&(mm[1].trim()===nm||nmRe.test(mm[1])||nmMask.test(mm[1].trim())||nmCut(mm[1]))))break;
   await sleep(500);
 }
 const m2=tx.match(/주문서\s+(.{1,20}?)\s*(?:기본 배송지|최근 사용)*\s*배송지 변경\s+(.+?)\s+0\d{1,2}-\d{3,4}-\d{4}/);
@@ -103,7 +106,7 @@ if(m2){out.name=m2[1].trim();out.address=m2[2].trim();}
 else{out.name=(nm&&(tx.includes(nm)||nmRe.test(tx)))?nm:null;
   out.address=toks.filter(t=>tx.includes(t)).length>=Math.min(2,toks.length)?ad:null;}
 const hit2=toks.filter(t=>(out.address||'').includes(t)).length;
-let nOk=!nm||out.name===nm||nmRe.test(out.name||'')||nmMask.test(out.name||'');
+let nOk=!nm||out.name===nm||nmRe.test(out.name||'')||nmMask.test(out.name||'')||nmCut(out.name);
 if(!nOk&&fb&&out.name&&pickedName&&(out.name===pickedName||out.name===pickedFirst)){nOk=true;out.note='이름 배송지 없어 주소 일치 행 선택: '+out.name;}
 out.ok=!!(out.address&&hit2>=Math.max(2,toks.length-1)&&nOk);
 if(!out.ok&&!out.note)out.note='주문서 되읽기 불일치';

@@ -349,6 +349,11 @@ def _same_name(want: str, got: str) -> bool:
     a, b = _norm(want), _norm(got)
     if a == b:
         return True
+    # 긴 이름은 주문서가 끝을 잘라 '…' 로 보여 준다(실기 2026-12-01 무신사 'POIZON KR' → 'POIZON K...').
+    # 이걸 다른 사람으로 봐서 고른 줄을 버리고 새 배송지를 또 저장했다(포이즌 주소 18줄 쌓임) — 잘린 앞부분이 5자 이상 같으면 같은 이름
+    cut = re.match(r'^(.+?)(?:\.{2,}|…)$', b)
+    if cut and len(cut.group(1)) >= 5 and a.startswith(cut.group(1)):
+        return True
     if not a or len(a) != len(b):
         return False
     masks = set('o*○●x')
