@@ -1273,6 +1273,21 @@ def size_letter_options(options: list[str], wanted: str | None) -> list[str]:
     return same if len(same) == 1 else []
 
 
+def size_letter_conflict(wanted: str | None, option: str | None) -> bool:
+    """주문 옵션과 후보에 글자 사이즈(S·M·L·XL…)가 둘 다 있는데 하나도 안 겹치는가 — 그러면 다른 사이즈다.
+
+    주문 옵션에 사이즈 숫자가 있으면 보지 않는다(숫자가 사이즈이고 글자는 보조 표기다 — 숫자 겹침 규칙이 맡는다).
+    FREE·ONE 은 사이즈가 아니라서 뺀다. 후보에 사이즈 글자가 없으면(색만 적힌 후보) 여기서 가리지 않는다.
+    실기 2026-12-01 롯데온 20261130118416: 상의 사이즈 선택지 ['[품절] L', 'XL'] 에서 L 주문의 AI 후보가 XL 뿐이었고,
+    AI 가 "원래는 '없음'이 맞다" 면서 답 칸에 XL 을 적어 주문서를 XL 로 다시 열었다(배송지 단계가 멈춰 결제는 안 됐다).
+    """
+    if size_numbers(wanted or ''):
+        return False
+    want = size_letters(wanted or '') - {'FREE'}
+    got = size_letters(option or '') - {'FREE'}
+    return bool(want and got and not (want & got))
+
+
 # 한국 남성 상의 표 — 글자 사이즈 ↔ 선택지의 숫자 사이즈. 여성 표(S80·M85·L90)와 달라 남성 상품일 때만 쓴다
 _MEN_LETTER_KR_SIZE = {'S': 90, 'M': 95, 'L': 100, 'XL': 105, '2XL': 110, '3XL': 115}
 _LEADING_KR_SIZE_RE = re.compile(r'^0*(\d{2,3})(?=\s|\(|$)')
@@ -1370,7 +1385,11 @@ def number_letter_size_options(options: list[str], wanted: str | None) -> list[s
 
 
 _CAP_FRACTION_RE = re.compile(r'(?<![\d/])([5-8])\s+([1357])\s*/\s*(2|4|8)(?![\d/])')
-_NO_MATCH_REASON_RE = re.compile(r'(일치|해당)하는 (후보|옵션|선택지)[이가은는도]? ?없')
+_NO_MATCH_REASON_RE = re.compile(
+    r'(일치|해당)하는 (후보|옵션|선택지)[이가은는도]? ?없'
+    # "사이즈가 다르면 고르지 않아야 하므로 원래는 '없음'이 맞다" 라면서 답 칸에 후보를 적었다(실기 2026-12-01 20261130118416)
+    r"|['\"‘“]?없음['\"’”]?\s*이?\s*(맞|정답|옳)|고르지 (않아야|말아야)"
+)
 _CAP_OPTION_RE = re.compile(r'^(\d{3})(?=\(|\s|$)')
 
 
@@ -4276,6 +4295,16 @@ try {
             )
             return by_code
         pool = numeric_overlap_options(options, wanted)
+        # 글자 사이즈가 주문과 다른 후보(L 주문에 XL)는 '표기만 다른 같은 옵션'일 수 없다 — AI 에게 주지 않는다.
+        # 품절 줄을 뺀 후보가 XL 뿐일 때 AI 가 XL 을 답해 주문서를 다른 사이즈로 다시 열었다(실기 2026-12-01 20261130118416)
+        other_size = [o for o in pool if size_letter_conflict(wanted, o)]
+        if other_size:
+            pool = [o for o in pool if o not in other_size]
+            if not pool:
+                self.note(
+                    '옵션 AI 매칭',
+                    mask_text(f'[{wanted}] → 없음 (품절 아닌 후보가 모두 다른 글자 사이즈: {other_size[:6]})'),
+                )
         if not pool:
             return []
         cache: dict[tuple[str, tuple[str, ...]], list[str]] = getattr(self, '_option_ai', {})
