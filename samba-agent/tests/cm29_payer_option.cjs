@@ -1,0 +1,12 @@
+const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path");
+const s=fs.readFileSync(process.argv[2]||path.join(__dirname,"../site-scripts/checkout_enter_29cm.js"),"utf8");
+new Function("args","tabs","page","sleep",`return (async()=>{${s}})()`);
+const mismatch=new Function(s.slice(s.indexOf("function mismatch("),s.indexOf("async function radios()"))+"; return mismatch")();
+const check=(opt,order="블랙/001 M",selected="M",id="3451080")=>mismatch({nos:[id],opt},{option:order,selected,product_no:"3451080"});
+assert.equal(check("[성인 하의 사이즈]M"),null);
+assert.equal(check("[성인 하의 사이즈] M / 블랙/001"),null);
+for(const x of ["[성인 하의 사이즈]L","블랙/002 M","블랙 001","화이트 M","M 95", ""]) assert.notEqual(check(x),null,x);
+assert.notEqual(check("사이즈 260","블랙/001 270","270"),null);
+assert.equal(check("사이즈 270","270","270"),null);
+assert.notEqual(check("M","블랙/001 M","M","4567890"),null);
+console.log("11 payer option and identity checks passed");
