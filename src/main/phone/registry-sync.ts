@@ -71,7 +71,11 @@ export class PhoneRegistrySync {
       const accountId = repo.accountIdByRemote(link.account)
       const phone = bySerial.get(link.serial)
       if (accountId === null || !phone) continue
-      if (repo.phoneForAccount(accountId)?.id === phone.id) continue
+      const current = repo.phoneForAccount(accountId)
+      if (current?.id === phone.id) continue
+      // 보내기 직전(overwrite=false)에는 이 PC 에 이미 걸린 담당 폰을 옛 설정값으로 되돌리지 않는다 —
+      // 방금 바꾼 담당 폰이 올라가기 전에 이 줄이 옛 폰으로 덮어 계속 예전으로 돌아갔다(2026-12-01)
+      if (!overwrite && current) continue
       repo.assignAccount(accountId, phone.id)
       changed = true
     }

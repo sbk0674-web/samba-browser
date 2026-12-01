@@ -174,6 +174,8 @@ export class PhoneService {
 
   assign(accountId: number, phoneId: number | null): void {
     this.deps.repo.assignAccount(accountId, phoneId)
+    // 다른 창의 계정 화면도 새 담당 폰을 다시 읽도록 알린다
+    this.deps.emit(this.devices.list())
   }
 
   /** 계정의 담당 폰 id. 고르지 않았으면 null — 화면이 저장된 선택을 다시 보여 주는 데 쓴다 */

@@ -681,6 +681,16 @@ function PhoneAssignSection({ accountId }: { accountId: number }): React.JSX.Ele
       alive = false
     }
   }, [accountId, assignedFor, loadPhones])
+  // 다른 창·다른 PC 에서 담당 폰이 바뀌면 폰 목록 알림(phone:updated)이 오므로, 그때 저장된 값을 다시 읽는다
+  useEffect(() => {
+    let alive = true
+    void assignedFor(accountId).then((id) => {
+      if (alive) setAssigned((prev) => (prev === undefined ? prev : id))
+    })
+    return () => {
+      alive = false
+    }
+  }, [phones, accountId, assignedFor])
   const phone = assigned ? phones.find((p) => p.id === assigned) : undefined
   return (
     <section className="mb-5">

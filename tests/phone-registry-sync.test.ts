@@ -108,6 +108,36 @@ describe('PhoneRegistrySync', () => {
     expect(b.store.get().phoneAccountLinks).toEqual([{ account: 'acc-1', serial: 'R5' }])
   })
 
+  it('담당 폰을 바꾼 뒤 올리면 옛 설정값이 되돌리지 않고 새 담당 폰이 올라간다', () => {
+    const a = pc({ 'acc-1': 10 })
+    for (const serial of ['R5', 'S9']) {
+      a.repo.insertKnown({
+        serial,
+        label: serial,
+        country: 'KR',
+        transport: 'usb',
+        wifiAddress: null,
+        model: ''
+      })
+    }
+    const [r5, s9] = a.rows
+    a.repo.assignAccount(10, r5.id)
+    a.sync.publish()
+    expect(a.store.get().phoneAccountLinks).toEqual([{ account: 'acc-1', serial: 'R5' }])
+
+    // 사용자가 담당 폰을 S9 으로 바꾼다 → 올리기 전에 옛 값(R5)으로 되돌아가면 안 된다
+    a.repo.assignAccount(10, s9.id)
+    a.sync.publish()
+    expect(a.links.get(10)).toBe(s9.id)
+    expect(a.store.get().phoneAccountLinks).toEqual([{ account: 'acc-1', serial: 'S9' }])
+
+    // 다른 PC 에도 새 담당 폰으로 내려간다
+    const b = pc({ 'acc-1': 77 })
+    deliver(a, b)
+    b.sync.applyRemote()
+    expect(b.rows.find((r) => r.id === b.links.get(77))?.serial).toBe('S9')
+  })
+
   it('이름을 바꾸거나 폰을 지우면 다른 PC 에도 반영된다', () => {
     const a = pc()
     const b = pc()
