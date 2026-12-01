@@ -2332,6 +2332,9 @@ _LOGIN_SETTLE_MS = 2500
 _LOGIN_BUSY_WORDS = ('host unknown', 'page did not respond')
 # 앱 로그인 도구가 로그인 상태도 입력칸도 못 찾았을 때의 응답 머리
 LOGIN_FIELDS_NOT_FOUND = 'fields not found'
+# 앱 로그인 도구가 평문(http) 페이지라 비밀번호를 채우지 않겠다고 거절할 때의 문구(앱 tools.ts INSECURE_PAGE).
+# 이 거절은 앱이 맞다 — 하네스는 https 홈을 다시 열어 볼 뿐, 평문 페이지에서 로그인하게 만들지 않는다
+LOGIN_INSECURE_PAGE = 'insecure page'
 # 같은 소싱처에서 다른 계정으로 로그인을 이어 갈 때의 최소 간격(초). 연달아 바꾸면 사이트가 차단한다(실기: SSG)
 _ACCOUNT_SWITCH_GAP_S = 60.0
 
@@ -2508,6 +2511,52 @@ class BuyerAgent(AgentBase):
         if m:
             opened.append(m.group(1))
 
+    def _landed_page(self, opened: list[str]) -> str:
+        """방금 연 로그인 확인 탭이 실제로 내려선 주소(? 뒤는 뺀다)와 제목 — 근거용. 못 읽으면 빈 문자열."""
+        if not opened:
+            return ''
+        try:
+            tabs = json.loads(self.tool('list_tabs'))
+        except (AgentFailure, ValueError):
+            return ''
+        for t in tabs if isinstance(tabs, list) else []:
+            if isinstance(t, dict) and str(t.get('id') or '') == opened[-1]:
+                url = re.sub(r'[?#].*$', '', str(t.get('url') or ''))[:100]
+                title = str(t.get('title') or '').strip()[:40]
+                return f'{url} "{title}"' if title else url
+        return ''
+
+    def _login_on_home(self, account: str, opened: list[str]) -> str:
+        """앱 login 도구 1번. 홈이 평문(http)으로 열려 앱이 거절하면 https 홈을 다시 열어 두 번까지 다시 본다.
+
+        앱은 평문 페이지에 비밀번호를 채우지 않는다('refused: insecure page (https required)') — 그 거절은 그대로 둔다.
+        실기 2026-12-01 759904620806210: SSG 가 https 주문내역 주소를 4분 동안 네 번 모두 http 로 돌려보냈는데
+        (앱 로그 `committed … http://pay.ssg.com/myssg/orderInfo.ssg`), 하네스는 다시 열어 보지 않고 5초 만에 멈췄다.
+        끝까지 평문이면 내려선 주소·제목을 사유에 남긴다 — 확인 탭은 닫히고 실패 화면 캡처는 엉뚱한 탭을 찍는다.
+        """
+        for retry in (1, 2, 3):
+            try:
+                return self.tool('login', accountLabel=account).strip()
+            except AgentFailure as e:
+                if LOGIN_INSECURE_PAGE not in e.reason.lower():
+                    raise
+                landed = mask_text(self._landed_page(opened)) or '주소 못 읽음'
+                if retry == 3:
+                    raise AgentFailure(
+                        'needs_ai',
+                        f'로그인 확인 페이지가 평문(http)으로만 열린다({account}): {landed} — '
+                        '사이트가 https 주소를 http 로 돌려보냄, 비밀번호 입력 안 함',
+                        FailReason.PERMISSION_DENIED,
+                    ) from e
+                self.note(
+                    '로그인',
+                    f'{account}: 로그인 확인 페이지가 평문(http)으로 열림({landed}) — '
+                    f'https 홈을 다시 연다({retry}/2)',
+                )
+                self._open_home(account, opened)
+                self.tool('wait', ms=_LOGIN_SETTLE_MS * 2 * retry)
+        raise AssertionError('unreachable')  # 위 반복은 항상 돌려주거나 던진다
+
     def _login_check(self, account: str, opened: list[str]) -> None:
         self.step(f'{self.spec.name}: 로그인 확인({account})')
         if source_of(self.spec.name).key == 'lotteon':
@@ -2556,7 +2605,7 @@ try {
         # 계정 이름의 프로필로 탭을 연다 — 저장 스크립트도 같은 profile 인자를 받아 그 세션에서 돈다
         self._open_home(account, opened)
         self.tool('wait', ms=_LOGIN_SETTLE_MS)
-        out = self.tool('login', accountLabel=account).strip()
+        out = self._login_on_home(account, opened)
         # 계정 여럿을 동시에 돌려 앱이 바쁠 때 홈이 다 뜨기 전에 불리면 로그인 상태도 입력칸도 못 본다
         # (실기 2026-09-26: 로그인된 계정 4개가 모두 'fields not found'. 2026-09-28: 'host unknown'·
         # 'page did not respond' 로 6계정 전부 실패). 홈을 다시 열고 기다림을 늘려 두 번까지 다시 본다
@@ -2571,13 +2620,14 @@ try {
             if not out.startswith('error: page did not respond'):
                 self._open_home(account, opened)
             self.tool('wait', ms=_LOGIN_SETTLE_MS * 2 * retry)
-            out = self.tool('login', accountLabel=account).strip()
+            out = self._login_on_home(account, opened)
         if out.startswith(ALREADY_SIGNED_IN):
             self.note('로그인', '이미 로그인돼 있음')
             return
         if out.startswith(LOGIN_SUBMITTED):
             self.tool('wait', ms=_LOGIN_SETTLE_MS)
-            out = self.tool('login', accountLabel=account).strip()
+            # 제출 뒤 사이트가 평문(http) 주소로 돌려보내도 https 홈을 다시 열어 로그인됐는지 본다
+            out = self._login_on_home(account, opened)
             if out.startswith(ALREADY_SIGNED_IN):
                 self.note('로그인', f'{account} 로 로그인 완료')
                 return
