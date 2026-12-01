@@ -1,5 +1,6 @@
 """무신사머니 상품권 충전 스크립트의 순수 함수 — 팝업 분류·주문서 검사·재시도 한도·상태 파일."""
 
+import contextlib
 from datetime import datetime
 from pathlib import Path
 
@@ -280,15 +281,32 @@ class FakeShared:
 
 
 class FakeHarnessLock:
-    def __init__(self, events: list, ok: bool = True) -> None:
-        self.events, self.ok = events, ok
+    """PHONE_BUSY 흉내. lease 가 있으면 파일 잠금 뒤 관제탑 열쇠까지 받은 것(_lease_owner), None 이면 파일 잠금만."""
+
+    def __init__(self, events: list, ok: bool = True, lease: str | None = None) -> None:
+        self.events, self.ok, self.lease = events, ok, lease
+        self._lease_owner: str | None = None
+        self.prio_seen: tuple | None = None
+        self._prio: tuple | None = None
+
+    @contextlib.contextmanager
+    def priority(self, level: str, purpose: str = ''):  # type: ignore[no-untyped-def]
+        old, self._prio = self._prio, (level, purpose)
+        try:
+            yield
+        finally:
+            self._prio = old
 
     def acquire(self, timeout: float | None = None) -> bool:
         self.events.append('harness_acquire')
+        self.prio_seen = self._prio
+        if self.ok:
+            self._lease_owner = self.lease
         return self.ok
 
     def release(self) -> None:
         self.events.append('harness_release')
+        self._lease_owner = None
 
 
 def _runner(tmp_path: Path, bridge: FakeBridge, **kw: object) -> m.Runner:
@@ -423,20 +441,44 @@ def test_dry_run_refused_other_reason_aborts_without_human_wait(tmp_path: Path):
     assert r.run.get('step') != 'waiting_human'
 
 
-def test_phone_locks_order_and_release(tmp_path: Path):
+LEASE = 'harness-phone:42:7'
+
+
+def test_phone_locks_arbiter_on_only_harness_lock(tmp_path: Path):
+    # 관제탑 켜짐: PHONE_BUSY 가 파일 잠금 → 열쇠를 다 받는다. 공용 잠금을 따로(먼저) 잡지 않는다(교착 방지)
+    ev: list = []
+    b = FakeBridge(ev, approve_reply='refused: dry-run (typed 1 digits then cancelled)')
+    harness = FakeHarnessLock(ev, lease=LEASE)
+    locks = m.PhoneLocks(shared=FakeShared(ev), harness=harness, serial='SERIAL1', owner='money-voucher:1:0')
+    r = _runner(tmp_path, b, dry_run_digits=1, phone_locks=locks)
+    r.pay_lottecard([], _since())
+    assert 'shared_acquire' not in ev and 'shared_release' not in ev
+    assert ev[0] == 'harness_acquire' and ev[-1] == 'harness_release'
+    assert ev.index('approve') > ev.index('harness_acquire')
+    # 우선순위 문맥 안에서 잡았다
+    assert harness.prio_seen == ('pay', '무신사머니 상품권 결제')
+    # 앱 결제 승인에는 실제 열쇠 주인(하네스 잠금 owner)을 넘긴다
+    assert b.approve_args is not None and b.approve_args['leaseOwner'] == LEASE
+    assert locks.lease_owner() == 'money-voucher:1:0'  # hold 밖에서는 비어 있다
+
+
+def test_phone_locks_file_only_takes_shared_after_harness(tmp_path: Path):
+    # 열쇠 없이 파일 잠금만 잡힌 경우: 파일 잠금 → 공용 잠금 순서, 푸는 건 역순
     ev: list = []
     b = FakeBridge(ev, approve_reply='refused: dry-run (typed 1 digits then cancelled)')
     shared = FakeShared(ev)
     locks = m.PhoneLocks(shared=shared, harness=FakeHarnessLock(ev), serial='SERIAL1', owner='money-voucher:1:0')
     r = _runner(tmp_path, b, dry_run_digits=1, phone_locks=locks)
     r.pay_lottecard([], _since())
-    assert ev[:2] == ['shared_acquire', 'harness_acquire']
-    assert ev.index('approve') > ev.index('harness_acquire')
-    assert ev[-2:] == ['harness_release', 'shared_release']
+    assert ev[:2] == ['harness_acquire', 'shared_acquire']
+    assert ev.index('approve') > ev.index('shared_acquire')
+    assert ev[-2:] == ['shared_release', 'harness_release']
     assert shared.acquire_args == ('SERIAL1', 'money-voucher:1:0', 15, 600)
+    assert b.approve_args is not None and b.approve_args['leaseOwner'] == 'money-voucher:1:0'
 
 
-def test_phone_locks_released_on_error(tmp_path: Path):
+@pytest.mark.parametrize('lease', [LEASE, None])
+def test_phone_locks_released_on_error(tmp_path: Path, lease: str | None):
     ev: list = []
 
     class Boom(FakeBridge):
@@ -445,43 +487,52 @@ def test_phone_locks_released_on_error(tmp_path: Path):
                 raise RuntimeError('boom')
             return super().call(name, **kw)
 
-    locks = m.PhoneLocks(shared=FakeShared(ev), harness=FakeHarnessLock(ev), serial='S', owner='o')
+    harness = FakeHarnessLock(ev, lease=lease)
+    locks = m.PhoneLocks(shared=FakeShared(ev), harness=harness, serial='S', owner='o')
     r = _runner(tmp_path, Boom(ev), phone_locks=locks)
-    try:
+    with pytest.raises(RuntimeError):
         r.pay_lottecard([], _since())
-    except RuntimeError:
-        pass
-    assert ev[-2:] == ['harness_release', 'shared_release']
+    assert ev[-1] == 'harness_release'
+    assert ev.count('shared_acquire') == ev.count('shared_release')
+    assert harness._lease_owner is None and locks.lease_owner() == 'o'
 
 
-def test_shared_lock_busy_no_approval(tmp_path: Path):
+def test_phone_locks_release_harness_even_if_shared_release_fails():
     ev: list = []
-    b = FakeBridge(ev)
-    harness = FakeHarnessLock(ev)
-    locks = m.PhoneLocks(shared=FakeShared(ev, ok=False), harness=harness, serial='S', owner='o')
-    r = _runner(tmp_path, b, phone_locks=locks)
-    try:
-        r.pay_lottecard([], _since())
-        raise AssertionError('Abort 가 나야 한다')
-    except m.Abort:
+
+    class BadRelease(FakeShared):
+        def release(self, serial: str, owner: str) -> None:
+            ev.append('shared_release')
+            raise OSError('release fail')
+
+    locks = m.PhoneLocks(shared=BadRelease(ev), harness=FakeHarnessLock(ev), serial='S', owner='o')
+    with pytest.raises(OSError), locks.hold():
         pass
-    assert 'approve' not in ev and 'read_code' not in ev
-    assert 'harness_acquire' not in ev and 'shared_release' not in ev
-    assert 'p1' in b.closed  # 결제창을 닫았다
+    assert ev == ['harness_acquire', 'shared_acquire', 'shared_release', 'harness_release']
 
 
-def test_harness_lock_busy_no_approval_and_shared_released(tmp_path: Path):
+def test_harness_lock_busy_no_approval(tmp_path: Path):
+    # 하네스 잠금(파일 잠금·열쇠)을 못 잡음 → Abort, 공용 잠금은 건드리지 않는다
     ev: list = []
     b = FakeBridge(ev)
     locks = m.PhoneLocks(shared=FakeShared(ev), harness=FakeHarnessLock(ev, ok=False), serial='S', owner='o')
     r = _runner(tmp_path, b, phone_locks=locks)
-    try:
+    with pytest.raises(m.Abort):
         r.pay_lottecard([], _since())
-        raise AssertionError('Abort 가 나야 한다')
-    except m.Abort:
-        pass
-    assert 'approve' not in ev
-    assert ev == ['shared_acquire', 'harness_acquire', 'shared_release']
+    assert ev == ['harness_acquire']
+    assert 'p1' in b.closed  # 결제창을 닫았다
+
+
+def test_shared_lock_busy_no_approval_and_harness_released(tmp_path: Path):
+    # 파일 잠금만 잡힌 뒤 공용 잠금을 못 잡음 → Abort, 파일 잠금은 푼다
+    ev: list = []
+    b = FakeBridge(ev)
+    locks = m.PhoneLocks(shared=FakeShared(ev, ok=False), harness=FakeHarnessLock(ev), serial='S', owner='o')
+    r = _runner(tmp_path, b, phone_locks=locks)
+    with pytest.raises(m.Abort):
+        r.pay_lottecard([], _since())
+    assert 'approve' not in ev and 'read_code' not in ev
+    assert ev == ['harness_acquire', 'shared_acquire', 'harness_release']
     assert 'p1' in b.closed
 
 
@@ -736,3 +787,27 @@ def test_phone_locks_priority_passed():
         pass
     assert got['priority'] == 'gift'
     assert m.PhoneLocks(shared=Shared(ev), harness=FakeHarnessLock(ev), serial='S', owner='o').priority == 'pay'
+
+
+def test_busy_retry_is_180_tries():
+    # 브릿지 busy(409)는 1초 간격 최대 180회 — 다른 세션이 30초 넘게 쥐어 결제 직전 '중단'이 잦았다(2026-12-01)
+    assert m.BUSY_TRIES == 180
+
+
+def test_finish_by_history_puts_reason_in_summary(tmp_path: Path):
+    # 폰 승인이 비밀번호 전에 실패해 주문내역으로 끝나도 사유가 요약(채우기가 읽는 마지막 JSON)에 남는다
+    r = _runner(tmp_path, FakeBridge([]))
+    assert r.finish_by_history([], _since(), '폰 승인 실패 후 사람 입력 시간 만료') == m.R_NOT_PAID
+    assert r.summary['reason'] == '폰 승인 실패 후 사람 입력 시간 만료'
+    assert r.summary['history_check'] == m.R_NOT_PAID
+
+
+def test_main_preflight_block_marks_last_step(tmp_path: Path, capsys):
+    import json
+
+    st = tmp_path / 'state.json'
+    today = m.now_kst().isoformat(timespec='seconds')
+    m.save_run(st, _run('pay', today, m.R_SUCCESS, no='202612010000000001'))
+    assert m.main(['--stage', 'pay', '--state', str(st), '--no-slack']) == 2
+    s = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert s['result'] == m.R_ABORT and s['last_step'] == 'preflight'

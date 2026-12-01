@@ -3,7 +3,7 @@
 사장님 지시(2026-12-01). 실행: `bash tmp/mvb/py.sh -m samba_agent.ops.money_voucher_redeem --stage <read|form|redeem>`
 
 - (a) 임성희폰 카카오톡 '무신사스토어' 채팅방 → 알림톡 본문 끝 '■ 상품권 번호 : XXXX-XXXX-XXXX-XXXX' 를 uiautomator 로 읽는다.
-  폰 잠금은 money_voucher_buy.PhoneLocks(공용 → 하네스 phone.lock, 급 'gift')를 잡고 읽는다.
+  폰 잠금은 money_voucher_buy.PhoneLocks(하네스 phone.lock → 관제탑 열쇠, 급 'gift')를 잡고 읽는다.
   번호는 stdout·상태 파일·슬랙에 남기지 않는다(끝 4자리만). 이미 쓴 번호(끝 4자리)는 건너뛰고 가장 아래(최신) 번호를 쓴다.
 - (b) PC 삼바브라우저 전용 창·레인(money-topup)에서 대상 계정 프로필로 무신사 마이페이지 → [무신사머니] →
   [등록/내역] → [상품권/포인트 교환권 등록하기](https://money.musinsapayments.com/voucher) → 번호 입력 → [등록하기].
@@ -12,6 +12,15 @@
 - (c) 등록 전·후 마이페이지 잔액이 정확히 70,000원 늘었는지로만 성공을 판정한다(화면 문구로 판정하지 않는다).
 
 단계: read(번호 끝 4자리만 출력) / form(등록 화면까지 열고 닫음, 입력 안 함) / redeem(--account 필수).
+
+링크로 보내기(사장님 지시 2026-12-01 — 알림톡이 9분 늦게 와 멈춘 뒤 기본 방식):
+- 주문 상세의 [링크 공유하기]는 주문 상세 API(get_order_view)의 voucherLink(AppsFlyer onelink)를 줄여 클립보드에 넣을
+  뿐이라(PC 앱에서는 클립보드에도 안 들어감, 실기 2026-12-01) 구매 계정 edelvise06 프로필로 주문 상세를 연 탭에서
+  fetch_url 로 그 API 를 받아 af_web_dp(= https://www.musinsa.com/member/gate-payment/voucher/<토큰>)를 쓴다.
+- 그 링크를 대상 계정 프로필로 열면 money.musinsapayments.com/voucher/external?transactionKey=… 등록 화면으로 넘어가고
+  번호가 채워진 입력칸 + [등록하기] 가 나온다 → [등록하기] → 등록 전·후 잔액 +70,000 으로 판정.
+- 링크(토큰)·transactionKey·번호 전체는 stdout·상태 파일·슬랙에 남기지 않는다(호스트·경로 앞부분, 끝 4자리만).
+단계: link(--order, 링크 얻기만) / redeem-link(--order·--account 필수).
 """
 
 from __future__ import annotations
@@ -28,6 +37,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -46,7 +56,21 @@ AMOUNT_KRW = buy.AMOUNT_KRW
 CHANNEL = '무신사스토어'
 REDEEM_URL = 'https://money.musinsapayments.com/voucher'
 MYPAGE_URL = 'https://www.musinsa.com/mypage'
-TOOLS = ('run_js', 'list_tabs', 'close_tab')
+ORDER_DETAIL_URL = 'https://www.musinsa.com/order/order-detail/{no}'
+ORDER_VIEW_URL = 'https://www.musinsa.com/order-service/my/order/get_order_view/{no}'
+BUYER = buy.PROFILE  # 상품권은 항상 edelvise06 가 산다 — 주문 상세·링크는 이 프로필로 읽는다
+TOOLS = ('run_js', 'list_tabs', 'close_tab', 'fetch_url')
+
+# 선물 링크 — 무신사 게이트 주소(토큰 포함). 이 꼴이 아니면 쓰지 않는다
+GATE_PREFIX = 'https://www.musinsa.com/member/gate-payment/voucher/'
+GATE_RE = re.compile(r'^https://www\.musinsa\.com/member/gate-payment/voucher/[A-Za-z0-9_-]{8,}$')
+ORDER_NO_RE = re.compile(r'^20\d{16}$')
+LINK_TRIES = 4  # 결제 직후 링크가 아직 없을 수 있어 몇 번 다시 읽는다
+LINK_GAP_S = 10.0
+# 문구에 섞일 수 있는 링크 토큰·transactionKey — 가린다
+_GATE_TOKEN_RE = re.compile(r'(gate-payment/voucher/)[^\s"\'?#&]+')
+_TX_KEY_RE = re.compile(r'(transactionKey=)[^\s"\'&#]+')
+_ONELINK_RE = re.compile(r'https?://musinsa\.onelink\.me/\S+')
 
 # 알림톡 본문의 상품권 번호 — '■ 상품권 번호 :  XXXX-XXXX-XXXX-XXXX'
 VOUCHER_RE = re.compile(r'상품권\s*번호\s*:?\s*([0-9A-Za-z]{4}(?:\s*-\s*[0-9A-Za-z]{4}){3})')
@@ -65,6 +89,7 @@ BALANCE_GAP_S = 5.0
 
 # 결과
 R_READ = '읽음'
+R_LINK = '링크 얻음'
 R_FORM = '등록 화면 확인'
 R_REDEEMED = '등록됨'
 R_FAIL = '실패'
@@ -94,13 +119,106 @@ def mask_voucher(number: str) -> str:
 
 def scrub(text: str, numbers: Iterable[str] = ()) -> str:
     """문구에서 번호(넘긴 번호·번호 꼴)를 끝 4자리만 남기고 가린 뒤 개인정보도 가린다."""
-    out = text
+    out = _ONELINK_RE.sub('https://musinsa.onelink.me/…', text)
+    out = _GATE_TOKEN_RE.sub(r'\1…', out)
+    out = _TX_KEY_RE.sub(r'\1…', out)
     for n in numbers:
         if not n:
             continue
         out = out.replace(n, mask_voucher(n)).replace(normalize(n), mask_voucher(n))
     out = _ANY_NUMBER_RE.sub(lambda m: mask_voucher(m.group(0)), out)
     return mask_text(out)
+
+
+@dataclass(frozen=True)
+class VoucherLink:
+    """주문의 선물 링크. repr·str 에는 호스트·경로 앞부분만 나온다(토큰 없음)."""
+
+    url: str = field(repr=False)
+    order_no: str = ''
+    state_text: str = ''
+    share_enabled: bool = False
+
+    @property
+    def masked(self) -> str:
+        return mask_link(self.url)
+
+    def __str__(self) -> str:
+        return self.masked
+
+    def __repr__(self) -> str:
+        return f'VoucherLink({self.masked}, order={self.order_no}, state={self.state_text!r})'
+
+
+def mask_link(url: str) -> str:
+    """'https://www.musinsa.com/member/gate-payment/voucher/…' — 토큰·쿼리는 뺀다."""
+    s = urlsplit(url)
+    if not s.scheme or not s.netloc:
+        return '<링크 아님>'
+    path = s.path
+    if path.startswith('/member/gate-payment/voucher/'):
+        path = '/member/gate-payment/voucher/'
+    else:
+        path = path[:20]
+    return f'{s.scheme}://{s.netloc}{path}…'
+
+
+def gate_url_from(raw: str) -> str | None:
+    """voucherLink(onelink 또는 게이트 주소)에서 게이트 주소. 꼴이 다르면 None."""
+    raw = (raw or '').strip()
+    if GATE_RE.match(raw):
+        return raw
+    try:
+        q = parse_qs(urlsplit(raw).query)
+    except ValueError:
+        return None
+    for key in ('af_web_dp', 'af_ios_url'):
+        for v in q.get(key, []):
+            if GATE_RE.match(v.strip()):
+                return v.strip()
+    return None
+
+
+def parse_order_view(data: dict[str, Any], order_no: str) -> VoucherLink:
+    """주문 상세 API(get_order_view) JSON → 선물 링크. 링크가 없거나 꼴이 다르면 RedeemError(링크 없이)."""
+    ol = data.get('orderList') if isinstance(data, dict) else None
+    if not isinstance(ol, dict):
+        raise RedeemError('주문 상세 응답에 orderList 없음(로그인·주문번호 확인)')
+    if str(ol.get('orderNo') or '') != order_no:
+        raise RedeemError('주문 상세 응답의 주문번호가 다름')
+    opts = [o for o in ol.get('orderOptionList') or [] if isinstance(o, dict) and o.get('isDigitalVoucher')]
+    if not opts:
+        raise RedeemError('상품권 주문이 아님(isDigitalVoucher 없음)')
+    o = opts[0]
+    state = str(o.get('orderStateText') or '')
+    btn = o.get('buttonStatus') if isinstance(o.get('buttonStatus'), dict) else {}
+    share = bool(btn.get('digitalVoucherShareEnabled'))
+    raw = str(o.get('voucherLink') or '')
+    if not raw:
+        raise RedeemError(f'선물 링크 없음(상태 {state or "?"}, 공유 방식 확인)')
+    url = gate_url_from(raw)
+    if url is None:
+        raise RedeemError(f'선물 링크 꼴이 다름({mask_link(raw)})')
+    return VoucherLink(url, order_no, state, share)
+
+
+def decode_fetch(raw: str) -> dict[str, Any]:
+    """fetch_url 응답({ok,b64,...} 또는 'HTTP 401' 같은 한 줄) → JSON dict. 실패는 RedeemError(본문 없이)."""
+    import base64
+
+    try:
+        v = json.loads(raw)
+    except ValueError:
+        raise RedeemError(f'주문 상세 API 받기 실패: {scrub(raw)[:60]}') from None
+    if not isinstance(v, dict) or not v.get('b64'):
+        raise RedeemError('주문 상세 API 응답이 비었음')
+    try:
+        data = json.loads(base64.b64decode(str(v['b64'])).decode('utf-8'))
+    except (ValueError, UnicodeDecodeError):
+        raise RedeemError('주문 상세 API 응답이 JSON 이 아님(로그인 확인)') from None
+    if not isinstance(data, dict):
+        raise RedeemError('주문 상세 API 응답 꼴이 다름')
+    return data
 
 
 @dataclass(frozen=True)
@@ -225,6 +343,15 @@ def used_from_state(state: dict[str, Any]) -> set[str]:
         str(r.get('last4')).upper()
         for r in state.get('redeemed', [])
         if r.get('submitted') and r.get('last4')
+    }
+
+
+def orders_from_state(state: dict[str, Any]) -> set[str]:
+    """링크로 한 번이라도 등록을 눌러 본 주문번호 — 같은 주문 링크로 다시 등록하지 않는다."""
+    return {
+        str(r.get('order_no'))
+        for r in state.get('redeemed', [])
+        if r.get('submitted') and r.get('order_no')
     }
 
 
@@ -442,6 +569,55 @@ return JSON.stringify({ok:true, clicked:true, confirm, url:String(await page.url
 """
 
 
+# 구매 계정으로 주문 상세를 연다(fetch_url 이 이 탭 안에서 같은 출처로 주문 상세 API 를 받게)
+_DETAIL_OPEN_JS = r"""
+const id = (String(await tabs.open({url:__URL__, profile:__PROFILE__})).match(/tab (\S+)/)||[])[1]
+if (!id) return JSON.stringify({ok:false, why:'탭 열기 실패'})
+await tabs.switch(id)
+try { await page.waitFor(/주문 상세|주문번호/, 12000) } catch(e) {}
+await sleep(800)
+const tr = String((await page.get({interactive:1})).tree||'')
+if (!/로그아웃/.test(tr)) return JSON.stringify({ok:false, tab:id, why:'로그인 안 됨(로그아웃 링크 없음)'})
+return JSON.stringify({ok:true, tab:id})
+"""
+
+# 선물 링크를 대상 계정 프로필로 연다 → 등록 화면(번호가 채워진 칸 + [등록하기]) → [등록하기] → (확인 창이면 [확인]).
+# 링크·transactionKey·번호는 돌려주지 않는다(끝 4자리만)
+_LINK_SUBMIT_JS = r"""
+const LINK = __LINK__, PROFILE = __PROFILE__
+const hide = s => String(s||'').replace(/(gate-payment\/voucher\/)[^\s"'?#&]+/g, '$1…').replace(/(transactionKey=)[^\s"'&#]+/g, '$1…').replace(/[0-9A-Za-z]{4}(-?[0-9A-Za-z]{4}){3}/g, '<번호>')
+const bare = u => String(u||'').replace(/[?#].*$/, '')
+const T = async () => String((await page.get({interactive:1})).tree||'')
+const TX = async () => (String((await page.get({})).tree||'').split('PAGE TEXT:')[1]||'').replace(/\s+/g, ' ')
+const id = (String(await tabs.open({url:LINK, profile:PROFILE})).match(/tab (\S+)/)||[])[1]
+if (!id) return JSON.stringify({ok:false, clicked:false, why:'탭 열기 실패'})
+await tabs.switch(id)
+try { await page.waitFor('등록하기', 15000) } catch(e) {}
+await sleep(1000)
+let url = String(await page.url())
+let tr = await T()
+if (!/money\.musinsapayments\.com\/voucher\/external/.test(url)) return JSON.stringify({ok:false, clicked:false, tab:id, why:'링크가 등록 화면으로 안 넘어감', url:bare(url), msg:hide(await TX()).slice(0, 200)})
+let box = null, btn = null
+for (let k = 0; k < 8 && !(box && btn); k++) {
+  box = tr.match(/^\[(\d+)\] textbox[^\n]*? value="([^"]*)"/m)
+  btn = tr.match(/^\[(\d+)\] button "등록하기"/m)
+  if (!(box && btn)) { await sleep(1000); tr = await T() }
+}
+const num = box ? box[2].replace(/[^0-9A-Za-z]/g, '') : ''
+if (!box || num.length < 12) return JSON.stringify({ok:false, clicked:false, tab:id, why:'번호가 채워진 입력칸 없음', len:num.length, url:bare(url), msg:hide(await TX()).slice(0, 200)})
+if (!btn) return JSON.stringify({ok:false, clicked:false, tab:id, why:'등록하기 버튼 없음', url:bare(url)})
+const last4 = num.slice(-4).toUpperCase()
+const hadOk = /^\[\d+\] button "확인"/m.test(tr)
+await page.click(parseInt(btn[1]))
+await sleep(3000)
+tr = await T()
+let confirm = false
+const c = tr.match(/^\[(\d+)\] button "확인"/m)
+if (c && !hadOk) { await page.click(parseInt(c[1])); confirm = true; await sleep(2500) }
+return JSON.stringify({ok:true, clicked:true, confirm, tab:id, last4, url:bare(await page.url()), msg:hide(await TX()).slice(0, 200)})
+"""
+
+
 def balance_js(profile: str) -> str:
     from samba_agent.ops.money_alerts import MUSINSA_BALANCE_JS
 
@@ -473,6 +649,37 @@ class Registrar:
 
     def submit(self, tab: str, number: str) -> dict[str, Any]:
         return self.js(buy._js(_SUBMIT_JS, TAB=tab, NUM=normalize(number)))
+
+    # ─ 링크로 보내기 ─
+    def voucher_link(self, order_no: str) -> VoucherLink:
+        """구매 계정 프로필로 주문 상세를 열고 그 탭에서 주문 상세 API 를 받아 선물 링크를 꺼낸다. 탭은 닫는다."""
+        if not ORDER_NO_RE.match(order_no):
+            raise RedeemError(f'주문번호 꼴이 다름: {order_no}')
+        r = self.js(buy._js(_DETAIL_OPEN_JS, URL=ORDER_DETAIL_URL.format(no=order_no), PROFILE=BUYER))
+        tab = str(r.get('tab') or '')
+        try:
+            if not r.get('ok'):
+                raise RedeemError(f'주문 상세: {r.get("why") or "알 수 없음"}')
+            raw = self.bridge.call('fetch_url', url=ORDER_VIEW_URL.format(no=order_no)).result
+            data = decode_fetch(raw)
+            return parse_order_view(data, order_no)
+        finally:
+            if tab:
+                with contextlib.suppress(BridgeError):
+                    self.bridge.call('close_tab', id=tab)
+
+    def submit_link(self, link: VoucherLink, account: str) -> dict[str, Any]:
+        return self.js(buy._js(_LINK_SUBMIT_JS, LINK=link.url, PROFILE=account))
+
+    def voucher_orders(self) -> list[str] | None:
+        """구매 계정의 상품권 주문내역 번호들(못 읽으면 None) — 결과 모름 재판정용."""
+        try:
+            r = self.js(buy._js(buy._VOUCHER_LIST_JS, URL=buy.VOUCHER_LIST_URL, PROFILE=BUYER))
+        except BridgeError:
+            return None
+        if not r.get('ok'):
+            return None
+        return [str(n) for n in r.get('nos') or []]
 
     def close_all(self) -> int:
         n = 0
@@ -600,6 +807,104 @@ def redeem_once(
     return res
 
 
+def get_link(
+    reg: Registrar,
+    order_no: str,
+    *,
+    tries: int = LINK_TRIES,
+    gap_s: float = LINK_GAP_S,
+    sleep: Callable[[float], None] = time.sleep,
+) -> VoucherLink:
+    """선물 링크 — 결제 직후엔 아직 없을 수 있어 몇 번 다시 읽는다. 끝내 없으면 마지막 RedeemError."""
+    last: Exception | None = None
+    for i in range(max(1, tries)):
+        if i:
+            sleep(gap_s)
+        try:
+            return reg.voucher_link(order_no)
+        except (RedeemError, BridgeError) as e:
+            last = e
+            log.warning('선물 링크 읽기 %d회 실패: %s', i + 1, scrub(str(e))[:120])
+    if isinstance(last, BridgeError):
+        raise RedeemError(f'선물 링크: 브릿지 {last.reason}') from last
+    raise RedeemError(str(last) if last else '선물 링크 못 읽음')
+
+
+def redeem_link_once(
+    reg: Registrar,
+    account: str,
+    order_no: str,
+    *,
+    state_path: Path = STATE_PATH,
+    notify: buy.Notifier | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    link_tries: int = LINK_TRIES,
+) -> RedeemResult:
+    """선물 링크 얻기 → 등록 전 잔액 → 링크를 대상 계정으로 열어 [등록하기] → 등록 후 잔액. +70,000 일 때만 성공."""
+    if account not in ACCOUNTS:
+        return RedeemResult(False, R_FAIL, f'모르는 계정 {account}')
+    if order_no in orders_from_state(load_state(state_path)):
+        return RedeemResult(False, R_FAIL, f'주문 {order_no} 는 이미 등록을 눌러 봄 — 다시 하지 않음')
+    try:
+        link = get_link(reg, order_no, tries=link_tries, sleep=sleep)
+    except RedeemError as e:
+        return RedeemResult(False, R_FAIL, f'링크 얻기: {e}')
+    if not link.share_enabled:
+        return RedeemResult(
+            False, R_FAIL, f'링크 공유가 꺼진 주문(상태 {link.state_text or "?"}) — 이미 등록됐을 수 있음'
+        )
+    before = reg.balance(account)
+    if before is None:
+        return RedeemResult(False, R_FAIL, '등록 전 잔액을 못 읽음 — 등록하지 않음')
+    try:
+        sub = reg.submit_link(link, account)
+    except BridgeError as e:
+        # 등록을 눌렀는지 모른다 — 잔액으로만 본다(같은 주문 링크는 다시 넣지 않게 시도로 남긴다)
+        sub = {'ok': False, 'clicked': None, 'why': f'브릿지: {e.reason}'}
+    finally:
+        reg.close_all()
+    last4_seen = str(sub.get('last4') or '').upper() or None
+    if last4_seen is not None and not re.fullmatch(r'[0-9A-Z]{4}', last4_seen):
+        last4_seen = None
+    if sub.get('clicked') is False:
+        return RedeemResult(
+            False,
+            R_FAIL,
+            f'링크 등록 화면: {sub.get("why") or "알 수 없음"}(등록 안 누름)'
+            + (f' · 화면: {scrub(str(sub.get("msg")))[:100]}' if sub.get('msg') else ''),
+            last4=last4_seen,
+            before=before,
+        )
+    after = read_balance_after(reg, account, before, sleep)
+    ok, why = judge_balance(before, after)
+    msg = scrub(str(sub.get('msg') or ''))[:120]
+    res = RedeemResult(
+        ok,
+        R_REDEEMED if ok else R_MISMATCH,
+        why + (f' · 화면: {msg}' if msg and not ok else ''),
+        last4=last4_seen,
+        before=before,
+        after=after,
+        submitted=True,
+    )
+    entry: dict[str, Any] = {
+        'at': buy.now_kst().isoformat(timespec='seconds'),
+        'via': 'link',
+        'account': account,
+        'order_no': order_no,
+        'submitted': True,
+        'result': res.result,
+        'before': before,
+        'after': after,
+    }
+    if last4_seen:
+        entry['last4'] = last4_seen
+    record(state_path, entry)
+    if notify is not None:
+        notify.post(f'주문 {order_no} 링크 상품권 → {account} {res.result}: {why}')
+    return res
+
+
 # ───────────────────────── 실행 ─────────────────────────
 
 
@@ -643,13 +948,16 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description='무신사머니 상품권 번호 읽기·등록(카카오톡 알림톡 → 무신사머니)'
     )
-    ap.add_argument('--stage', required=True, choices=('read', 'form', 'redeem'))
+    ap.add_argument(
+        '--stage', required=True, choices=('read', 'form', 'redeem', 'link', 'redeem-link')
+    )
     ap.add_argument(
         '--account',
         choices=ACCOUNTS,
         default=None,
-        help='등록할 계정(redeem 필수, form 기본 edelvise06)',
+        help='등록할 계정(redeem·redeem-link 필수, form 기본 edelvise06)',
     )
+    ap.add_argument('--order', default=None, help='링크로 보낸 상품권 주문번호(link·redeem-link 필수)')
     ap.add_argument('--used', default='', help='이미 쓴 번호 끝 4자리(쉼표로)')
     ap.add_argument(
         '--wait-s', type=float, default=None, help='새 번호를 기다릴 초(redeem 기본 180, read 0)'
@@ -670,8 +978,39 @@ def main(argv: list[str] | None = None) -> int:
         locks = None if a.no_phone_lock else make_phone_locks('무신사머니 상품권 번호 읽기')
         return PhoneSide(locks=locks)
 
+    if a.stage in ('link', 'redeem-link'):
+        summary['order'] = a.order
+        if not a.order or not ORDER_NO_RE.match(a.order):
+            summary.update(result=R_FAIL, reason='--order 필요(20으로 시작하는 18자리)')
+            print(json.dumps(summary, ensure_ascii=False))
+            return 2
+        if a.stage == 'redeem-link' and not a.account:
+            summary.update(result=R_FAIL, reason='--account 필요')
+            print(json.dumps(summary, ensure_ascii=False))
+            return 2
+
     try:
-        if a.stage == 'read':
+        if a.stage == 'link':
+            with window_session(bool(a.slack)) as (reg, _n):
+                link = get_link(reg, a.order, tries=1)
+                summary.update(
+                    result=R_LINK,
+                    link=link.masked,
+                    state_text=link.state_text,
+                    share_enabled=link.share_enabled,
+                )
+                code = 0
+        elif a.stage == 'redeem-link':
+            slack = a.slack if a.slack is not None else True
+            with window_session(slack) as (reg, notify):
+                res = redeem_link_once(
+                    reg, a.account, a.order, state_path=state_path, notify=notify
+                )
+                summary.update(res.as_dict())
+                code = 0 if res.ok else (4 if res.submitted else 2)
+                if not res.ok:
+                    notify.post(f'링크 등록 실패(주문 {a.order}) — {res.reason}')
+        elif a.stage == 'read':
             vs = phone_side().read_all()
             all_used = used | used_from_state(load_state(state_path))
             pick = pick_voucher(vs, all_used)

@@ -55,7 +55,9 @@ SLACK_CHANNEL = 'samba-wave'
 # 상품권 주문내역(주문 내역 → 상품권 탭) — 주문번호 앞 14자리가 결제 시각(KST)
 VOUCHER_LIST_URL = 'https://www.musinsa.com/order/order-list?fulfillmentTypeCode=V'
 
-BUSY_TRIES = 30  # 409 busy 는 1초 간격 최대 30회
+# 409 busy 는 1초 간격 최대 180회 — 다른 세션·하네스가 30초 넘게 쥐는 일이 잦아 30회로는 결제 직전 '중단'(2026-12-01 3번).
+# busy(409)는 브릿지가 도구를 실행하지 않은 거절이라 다시 보내도 안전하다. 승인 단계의 다른 브릿지 오류는 그대로 '결과 모름'
+BUSY_TRIES = 180
 POPUP_WAIT_S = 20.0
 DEFAULT_MAX_RETRIES = 5
 COMPLETE_WAIT_S = 40.0  # 폰 승인 'ok' 뒤 주문 완료 화면을 기다리는 시간
@@ -762,10 +764,16 @@ def _load_shared_lock(path: Path = SHARED_LOCK_PATH) -> Any:
 
 @dataclass
 class PhoneLocks:
-    """승인 동안 쥘 폰 잠금 두 개 — ① 공용(phone-locks, 세션 사이) → ② 하네스 phone.lock(PHONE_BUSY).
+    """승인 동안 쥘 폰 잠금 — 하네스와 같은 순서: ① 하네스 phone.lock(PHONE_BUSY) → ② 폰 관제탑 열쇠.
 
-    shared: acquire(serial, owner, minutes=, wait=, note=) -> bool / release(serial, owner)
-    harness: acquire(timeout=) -> bool / release()
+    PHONE_BUSY.acquire 는 파일 잠금을 잡은 뒤 그 안에서 관제탑 열쇠(관제탑이 꺼져 있으면 공용 파일 잠금)까지
+    owner 'harness-phone:pid:tid' 로 받는다. 그래서 공용 잠금을 따로 먼저 잡으면 하네스(파일 잠금 → 열쇠)와
+    순서가 엇갈려 서로 막히고, 같은 폰 열쇠를 다른 owner 로 두 번 요청해 자기 자신과도 막힌다(2026-12-01 실측 10분 정지).
+    → PHONE_BUSY 하나만 잡는다. PHONE_BUSY 가 열쇠를 못 받은 경우(관제탑 모듈 없음·열쇠 요청 오류로 파일 잠금만)에만
+      파일 잠금을 쥔 채로 공용 잠금(shared)을 뒤이어 잡는다 — 어느 경우든 '파일 잠금 → 열쇠' 순서.
+
+    shared: acquire(serial, owner, minutes=, wait=, note=, priority=) -> bool / release(serial, owner)
+    harness: acquire(timeout=) -> bool / release() / priority(level, purpose) 문맥 / _lease_owner(받은 열쇠 주인)
     """
 
     shared: Any
@@ -775,37 +783,56 @@ class PhoneLocks:
     note: str = '무신사머니 상품권 결제'
     # 폰 관제탑 급: 결제 승인은 pay, 상품권 번호 읽기(money_voucher_redeem)는 gift
     priority: str = 'pay'
+    # 지금 쥔 관제탑 열쇠의 주인(hold 안에서만 값이 있다)
+    _lease: str | None = field(default=None, init=False, repr=False)
 
     def _skip_word(self) -> str:
         return '결제하지 않음' if self.priority == 'pay' else '폰 작업하지 않음'
 
-    @contextlib.contextmanager
-    def hold(self) -> Iterator[None]:
-        """두 잠금을 차례로 잡고, 끝나면 역순으로 푼다. 못 잡으면 Abort(승인 시작 전)."""
-        # 결제 승인은 폰 관제탑에서 가장 급한 일(pay) — 조회·선물 작업에 양보를 요청하고 먼저 받는다(2026-11-30)
+    def lease_owner(self) -> str:
+        """앱의 결제 승인에 넘길 열쇠 주인 — 하네스 잠금이 받은 열쇠면 그 주인, 아니면 우리 owner."""
+        return self._lease or self.owner
+
+    def _acquire_shared(self) -> bool:
         try:
-            got = self.shared.acquire(
+            return bool(self.shared.acquire(
                 self.serial, self.owner, minutes=LOCK_MINUTES, wait=LOCK_WAIT_S, note=self.note,
                 priority=self.priority,
-            )
+            ))
         except TypeError:  # 관제탑 이전 판 공용 잠금(priority 인자 없음)
-            got = self.shared.acquire(
+            return bool(self.shared.acquire(
                 self.serial, self.owner, minutes=LOCK_MINUTES, wait=LOCK_WAIT_S, note=self.note
-            )
-        if not got:
-            raise Abort(f'폰 {self.serial} 공용 잠금을 10분 안에 못 잡음 — {self._skip_word()}')
+            ))
+
+    @contextlib.contextmanager
+    def hold(self) -> Iterator[None]:
+        """하네스 잠금(→ 열쇠)을 잡고, 끝나면 역순으로 푼다. 못 잡으면 Abort(승인 시작 전). 예외에도 반드시 푼다."""
+        # 결제 승인은 폰 관제탑에서 가장 급한 일(pay) — 조회·선물 작업에 양보를 요청하고 먼저 받는다(2026-11-30)
+        level = getattr(self.harness, 'priority', None)
+        with level(self.priority, self.note) if callable(level) else contextlib.nullcontext():
+            got_harness = self.harness.acquire(timeout=LOCK_WAIT_S)
+        if not got_harness:
+            raise Abort(f'폰 {self.serial} 잠금(phone.lock·관제탑 열쇠)을 10분 안에 못 잡음 — {self._skip_word()}')
+        shared_held = False
         try:
-            level = getattr(self.harness, 'priority', None)
-            with level(self.priority, self.note) if callable(level) else contextlib.nullcontext():
-                got_harness = self.harness.acquire(timeout=LOCK_WAIT_S)
-            if not got_harness:
-                raise Abort(f'하네스 폰 잠금(phone.lock)을 10분 안에 못 잡음 — {self._skip_word()}')
+            lease = getattr(self.harness, '_lease_owner', None)
+            if isinstance(lease, str) and lease:
+                # 하네스 잠금이 관제탑 열쇠(또는 공용 파일 잠금)까지 받았다 — 공용 잠금을 따로 잡지 않는다
+                self._lease = lease
+            else:
+                # 열쇠 없이 파일 잠금만 잡혔다 — 파일 잠금을 쥔 채 공용 잠금을 뒤이어 잡는다(순서 유지)
+                if not self._acquire_shared():
+                    raise Abort(f'폰 {self.serial} 공용 잠금을 10분 안에 못 잡음 — {self._skip_word()}')
+                shared_held = True
+                self._lease = self.owner
+            yield
+        finally:
+            self._lease = None
             try:
-                yield
+                if shared_held:
+                    self.shared.release(self.serial, self.owner)
             finally:
                 self.harness.release()
-        finally:
-            self.shared.release(self.serial, self.owner)
 
 
 def force_stop_lcac(serial_want: str | None = None, adb: str | None = None) -> str:
@@ -1025,7 +1052,8 @@ class Runner:
 
     def finish_by_history(self, baseline: list[str] | None, since: datetime, why: str) -> str:
         verdict, no = judge_paid(self.read_voucher_orders(), baseline, since)
-        self.summary.update(order_no=no, history_check=verdict)
+        # 사유도 요약에 남긴다(채우기가 실패 사유를 슬랙·최종 JSON 에 옮긴다)
+        self.summary.update(order_no=no, history_check=verdict, reason=why)
         self.save(result=verdict, order_no=no, reason=why, step='done')
         self.notify.post(f'결과 확인({why}) — 상품권 주문내역 판정: {verdict}{f" 주문 {no}" if no else ""}')
         return verdict
@@ -1080,7 +1108,8 @@ class Runner:
         if self.phone_locks is not None:
             # 폰 관제탑 열쇠를 이미 쥐고 있다 — 앱의 결제 승인이 같은 열쇠로 하게 주인 이름을 넘긴다
             # (안 넘기면 앱이 같은 급(pay)인 우리 열쇠를 기다리다 60초 뒤 거절한다)
-            args['leaseOwner'] = self.phone_locks.owner
+            # 열쇠는 하네스 잠금(PHONE_BUSY)이 'harness-phone:pid:tid' 로 받으므로 실제 주인 이름을 넘긴다
+            args['leaseOwner'] = self.phone_locks.lease_owner()
         from samba_agent.ops.ssg_gift_accept import DEFAULT_PHONE, pay_phone
 
         if pay_phone() != DEFAULT_PHONE:
@@ -1275,7 +1304,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.stage == 'pay':
         block = preflight(load_state(state_path), run['started_kst'][:10], force=a.force)
         if block:
-            summary.update(result=R_ABORT, reason=block)
+            summary.update(result=R_ABORT, reason=block, last_step='preflight')
             print(json.dumps(summary, ensure_ascii=False))
             return 2
 
@@ -1350,21 +1379,24 @@ def main(argv: list[str] | None = None) -> int:
         if summary['result'] not in (R_SUCCESS, R_PAID, R_UNKNOWN, R_NOT_PAID, R_DRY_RUN):
             r.save(result=summary['result'], step='done')
     except Abort as e:
-        summary.update(result=R_ABORT, reason=str(e))
+        # 어느 단계에서 멈췄는지(save 가 step 을 'done' 으로 덮기 전에) — 채우기가 '승인 전 중단'을 가려낸다
+        summary.update(result=R_ABORT, reason=str(e), last_step=r.run.get('step'))
         r.save(result=R_ABORT, reason=str(e), step='done')
         notify.post(f'실패 — {e}')
         code = 2
     except BridgeError as e:
         # 승인 단계에 들어간 뒤면 결과 모름(재시도 금지), 그 전이면 결제 전 중단
         res = R_UNKNOWN if r.run.get('step') in APPROVAL_STEPS else R_ABORT
-        summary.update(result=res, reason=f'브릿지: {e}')
+        summary.update(result=res, reason=f'브릿지: {e}', last_step=r.run.get('step'))
         r.save(result=res, reason=f'브릿지: {e}', step='done')
         notify.post(f'실패 — 브릿지 오류({res}): {e}')
         code = 2 if res == R_ABORT else 4
     except Exception as e:  # noqa: BLE001 — 마지막 JSON 은 반드시 찍는다
         step = r.run.get('step')
         res = R_UNKNOWN if step in APPROVAL_STEPS else R_ABORT
-        summary.update(result=res, reason=f'{type(e).__name__}: {mask_text(str(e))[:120]}')
+        summary.update(
+            result=res, reason=f'{type(e).__name__}: {mask_text(str(e))[:120]}', last_step=step
+        )
         r.save(result=res, reason=summary['reason'], step='done')
         notify.post(f'실패 — {summary["reason"]}')
         code = 5
