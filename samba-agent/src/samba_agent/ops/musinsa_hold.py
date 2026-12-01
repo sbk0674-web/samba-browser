@@ -26,6 +26,7 @@ HOLD_FILE = Path(os.environ.get('SAMBA_MUSINSA_HOLD_FILE') or _AGENT_ROOT / 'MUS
 # 무신사머니를 같이 쓰는 소싱처 — 29CM 주문서도 무신사머니로 결제한다
 HOLD_SOURCES = frozenset({'MUSINSA', '29CM', '무신사'})
 HOLD_ERROR = 'musinsa_hold'
+_REAL_HOLD_FILE = HOLD_FILE
 MAX_AGE_S = 6 * 60 * 60
 
 
@@ -53,6 +54,9 @@ def _pid_alive(pid: int) -> bool:
 def active(path: Path | None = None, *, now: float | None = None, alive=_pid_alive) -> str | None:
     """보류 중이면 이유 글, 아니면 None. 주인이 죽었거나 너무 오래된 파일은 지운다."""
     p = path or HOLD_FILE
+    # 시험(pytest) 중에는 진짜 보류 파일을 보지 않는다 — 실제 채우기가 도는 중이면 하네스 시험이 전부 멈춘다(2026-12-01)
+    if os.environ.get('PYTEST_CURRENT_TEST') and p == _REAL_HOLD_FILE:
+        return None
     try:
         data = json.loads(p.read_text(encoding='utf-8'))
     except FileNotFoundError:

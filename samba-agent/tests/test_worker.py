@@ -1120,17 +1120,30 @@ def test_수단_라디오_대응_실패_재시도는_29cm_비교를_끈다(setup
     assert 'no_cross' not in other.options
 
 
-def test_무신사_보류_중에는_사지_않고_비켜_둔다(setup, tmp_path, monkeypatch):
+def test_집은_뒤에_보류가_걸리면_무신사_주문은_비켜_둔다(setup, tmp_path, monkeypatch):
+    # 작업을 집은 순간과 채우기 시작이 겹치면(집기 전엔 보류 없음 → 주문 조회 뒤 보류) 무신사 주문은 사지 않는다
     from samba_agent.ops import musinsa_hold
 
     q, log, sent, make = setup
-    hold_file = tmp_path / 'hold.json'
-    monkeypatch.setattr(musinsa_hold, 'HOLD_FILE', hold_file)
+    states = iter([None, '무신사머니 상품권 채우기'])
+    monkeypatch.setattr(musinsa_hold, 'active', lambda path=None: next(states, '무신사머니 상품권 채우기'))
     q.enqueue('A1', 'U1', {}, 'ts1')
-    with musinsa_hold.hold('무신사머니 상품권 채우기', hold_file):
-        job = make(gate=False).tick()
+    job = make(gate=False).tick()
     assert job.state == 'needs_ai'
     assert job.error == musinsa_hold.HOLD_ERROR
     assert log == []  # 구매 단계에 들어가지 않았다
-    assert job.attempts <= 1
     assert any('보류' in s for s in sent)
+
+
+def test_상품권_채우기_중에는_하네스가_통째로_쉰다(setup, tmp_path, monkeypatch):
+    from samba_agent.ops import musinsa_hold
+
+    q, _log, _sent, make = setup
+    hold_file = tmp_path / 'hold2.json'
+    monkeypatch.setattr(musinsa_hold, 'HOLD_FILE', hold_file)
+    q.enqueue('B1', 'U1', {}, 'ts1')
+    w = make(gate=False)
+    with musinsa_hold.hold('무신사머니 상품권 채우기', hold_file):
+        assert w.tick() is None
+        assert q.get('B1').state == 'queued'  # 집지도 않았다
+    assert w.tick().state == 'done'  # 끝나면 이어 간다

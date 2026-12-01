@@ -45,6 +45,8 @@ class PhoneLock:
     # 2026-11-30 폰 관제탑: 파일 잠금을 잡은 뒤 관제탑 열쇠도 받는다(SAMBA 브라우저·다른 PC·andrew·사람과 순서를 맞춘다).
     # 급한 일(결제 승인·사람 손)이 오면 Phone._run 이 check_yield 로 알아채 PhoneYield 를 던지고 손을 뗀다.
     YIELD_CHECK_S = 3.0
+    # 관제탑에 한 번 물을 때 기다리는 최대 초 — 못 받으면 파일 잠금을 놓고 다시 묻는다
+    LEASE_TRY_S = 5.0
 
     def __init__(self, path: str, poll_s: float = 0.5) -> None:
         self._path = path
@@ -107,15 +109,18 @@ class PhoneLock:
             return False
         if self._depth == 0:
             end = None if timeout is None else time.monotonic() + timeout
-            while not self._try_file_lock():
+            # 관제탑 열쇠를 기다리는 동안 파일 잠금을 쥐고 있지 않는다 — 열쇠를 통째로 쥔 다른 프로세스(상품권 채우기)가
+            # 자기 단계마다 이 파일 잠금을 잡아야 하는데, 쥐고 기다리면 서로를 기다리다 막힌다(2026-12-01)
+            while True:
+                if self._try_file_lock():
+                    left = None if end is None else max(0.0, end - time.monotonic())
+                    if self._take_lease(min(self.LEASE_TRY_S, left) if left is not None else self.LEASE_TRY_S):
+                        break
+                    self._drop_file_lock()
                 if end is not None and time.monotonic() >= end:
                     self._rlock.release()
                     return False
                 time.sleep(self._poll)
-            if not self._take_lease(None if end is None else max(0.0, end - time.monotonic())):
-                self._drop_file_lock()
-                self._rlock.release()
-                return False
         self._depth += 1
         return True
 
@@ -127,7 +132,7 @@ class PhoneLock:
         try:
             ok = arbiter.acquire(
                 self.serial, owner, priority=level, purpose=purpose or '하네스 폰 작업',
-                wait_s=1800.0 if wait_s is None else wait_s,
+                wait_s=self.LEASE_TRY_S if wait_s is None else wait_s,
             )
         except Exception:
             log.warning('폰 관제탑 열쇠 요청 실패 — 파일 잠금만으로 진행', exc_info=True)

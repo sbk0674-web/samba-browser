@@ -88,3 +88,16 @@ def test_no_yield_check_without_lock(fake, monkeypatch):
 
 def test_phone_yield_is_gift_accept_error():
     assert issubclass(sga.PhoneYield, sga.GiftAcceptError)
+
+
+def test_waiting_for_lease_does_not_keep_file_lock(fake, tmp_path, monkeypatch):
+    # 관제탑이 열쇠를 안 주는 동안 파일 잠금을 쥐고 있으면, 열쇠를 쥔 채우기 프로세스가 자기 파일 잠금을 못 잡는다
+    f, lock = fake
+    f.grant = False
+    monkeypatch.setattr(sga.PhoneLock, 'LEASE_TRY_S', 0.0)
+    assert lock.acquire(timeout=0.2) is False
+    other = sga.PhoneLock(str(tmp_path / 'phone.lock'))
+    f.grant = True
+    assert other.acquire(timeout=0) is True
+    other.release()
+    assert sum(1 for c in f.calls if c[0] == 'acquire') >= 2  # 여러 번 다시 물었다

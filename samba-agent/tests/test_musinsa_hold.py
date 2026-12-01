@@ -65,3 +65,46 @@ def test_wait_harness_idle(tmp_path):
     con.commit()
     assert mh.wait_harness_idle(0, db=db, sleep=lambda s: None) == 'A1'
     con.close()
+
+
+def test_phone_campaign_holds_pay_lease_and_releases(monkeypatch):
+    from samba_agent.ops import money_topup_fill as fill
+
+    calls = []
+
+    class Lock:
+        def acquire(self, serial, owner, minutes, wait, note, priority):
+            calls.append(('acquire', owner.split(':')[0], priority))
+            return True
+
+        def heartbeat(self, serial, owner, minutes):
+            calls.append(('beat',))
+
+        def release(self, serial, owner):
+            calls.append(('release', owner.split(':')[0]))
+
+    class Note:
+        def __init__(self):
+            self.lines = []
+
+        def post(self, t):
+            self.lines.append(t)
+
+    note = Note()
+    with fill.phone_campaign(note, lock_mod=Lock(), wake=lambda: 'woke'):
+        assert calls[0] == ('acquire', 'money-topup-fill', 'pay')
+    assert calls[-1] == ('release', 'money-topup-fill')
+    assert any('woke' in t for t in note.lines)
+
+
+def test_phone_campaign_refuses_to_start_without_lease():
+    import pytest
+
+    from samba_agent.ops import money_topup_fill as fill
+
+    class Lock:
+        def acquire(self, *a, **k):
+            return False
+
+    with pytest.raises(RuntimeError), fill.phone_campaign(None, lock_mod=Lock(), wake=lambda: ''):
+        pass

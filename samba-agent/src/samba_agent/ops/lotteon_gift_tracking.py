@@ -512,6 +512,13 @@ def start_lotteon_gift_tracking_loop(
             time.sleep(wait)
             wait = INTERVAL_S
             try:
+                from samba_agent.ops import musinsa_hold
+
+                if musinsa_hold.active():
+                    # 상품권 채우기 중 — 끝에 카톡을 꺼서 상품권 알림톡을 막으면 안 된다(2026-12-01 09:10 채우기 멈춤)
+                    wait = RETRY_S
+                    log.info('[롯데ON 선물 송장] 상품권 채우기 중이라 건너뜀 — %d분 뒤 다시', RETRY_S // 60)
+                    continue
                 if not idle():
                     wait = RETRY_S
                     log.info(

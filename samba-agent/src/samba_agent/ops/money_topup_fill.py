@@ -229,6 +229,59 @@ class Filler:
         }
 
 
+CAMPAIGN_WAIT_S = 600
+CAMPAIGN_MINUTES = 30
+CAMPAIGN_HEARTBEAT_S = 60
+
+
+@contextlib.contextmanager
+def phone_campaign(notify: Any, *, lock_mod: Any = None, wake: Any = None):
+    """채우기 전체 동안 폰 관제탑 열쇠(결제 급)를 쥐고 1분마다 연장한다. 시작할 때 카톡을 깨운다.
+
+    같은 프로세스의 결제·번호 읽기 잠금(money-voucher:pid, money-voucher-redeem:pid, harness-phone:pid)은
+    관제탑이 같은 주인으로 보아 그대로 지나간다. 열쇠를 10분 안에 못 받으면 시작하지 않는다.
+    """
+    import threading
+
+    from samba_agent.ops.ssg_gift_accept import DEFAULT_PHONE
+
+    mod = lock_mod if lock_mod is not None else buy._load_shared_lock()
+    owner = f'money-topup-fill:{os.getpid()}:0'
+    if not mod.acquire(DEFAULT_PHONE, owner, minutes=CAMPAIGN_MINUTES, wait=CAMPAIGN_WAIT_S,
+                       note='무신사머니 상품권 채우기(전체)', priority='pay'):
+        raise RuntimeError('임성희폰 관제탑 열쇠를 10분 안에 못 받아 채우기를 시작하지 않음')
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(CAMPAIGN_HEARTBEAT_S):
+            try:
+                mod.heartbeat(DEFAULT_PHONE, owner, CAMPAIGN_MINUTES)
+            except Exception:  # 연장 실패는 다음 회차에 다시
+                log.warning('채우기 폰 열쇠 연장 실패(다음 회차에 다시)', exc_info=True)
+
+    t = threading.Thread(target=beat, name='topup-phone-heartbeat', daemon=True)
+    t.start()
+    try:
+        # 송장 읽기 등이 카톡을 강제 종료해 두면 상품권 번호 알림톡이 안 온다(09:10 멈춤) — 시작할 때 깨운다
+        try:
+            if wake is None:
+                from samba_agent.ops import kakao_wake
+
+                wake = kakao_wake.make_kakao_wake()
+            line = wake()
+            if line:
+                notify.post(f'카톡 깨우기: {line}')
+        except Exception as e:  # noqa: BLE001 — 깨우기 실패는 채우기를 막지 않는다(번호 읽기가 카톡을 다시 연다)
+            notify.post(f'참고: 카톡 깨우기 실패 {type(e).__name__}')
+        yield
+    finally:
+        stop.set()
+        try:
+            mod.release(DEFAULT_PHONE, owner)
+        except Exception:  # 놓기 실패는 관제탑이 시간 만료로 정리한다
+            log.warning('채우기 폰 열쇠 놓기 실패', exc_info=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description='무신사머니 두 계정을 200만원까지 7만원권으로 채운다')
     ap.add_argument('--max-count', type=int, default=DEFAULT_MAX_COUNT, help='이번 실행 최대 장수')
@@ -320,7 +373,10 @@ def main(argv: list[str] | None = None) -> int:
                     busy = musinsa_hold.wait_harness_idle()
                     if busy:
                         notify.post(f'참고: 하네스가 {busy} 를 사는 중이라 끝나기를 기다리지 못하고 시작합니다')
-                    out = filler.run()
+                    # 채우기가 끝날 때까지 임성희폰 열쇠를 통째로 쥔다(결제 급) — 장 사이에 송장 읽기·선물 수락이
+                    # 끼어들어 카톡을 끄거나 화면을 바꾸지 못하게(사장님 2026-12-01 "2시간짜리 일인데 왜 끼어들어")
+                    with phone_campaign(notify):
+                        out = filler.run()
             except Exception as e:  # 예상 못 한 오류도 슬랙에 남기고 멈춘다
                 notify.post(
                     f'⛔ 채우기 중단 — 오류 {type(e).__name__} · 결제 {filler.paid}장 · 주문 {filler.orders}'
