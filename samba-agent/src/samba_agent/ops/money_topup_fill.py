@@ -243,19 +243,21 @@ def phone_campaign(notify: Any, *, lock_mod: Any = None, wake: Any = None):
     """
     import threading
 
-    from samba_agent.ops.ssg_gift_accept import DEFAULT_PHONE
+    from samba_agent.ops.ssg_gift_accept import pay_phone
 
+    # 폰은 --phone(환경변수 SAMBA_PAY_PHONE)으로 고른 폰 — 관제탑 열쇠도 그 폰 것만 쥔다(다른 폰 작업은 안 멈춘다)
+    serial = pay_phone()
     mod = lock_mod if lock_mod is not None else buy._load_shared_lock()
     owner = f'money-topup-fill:{os.getpid()}:0'
-    if not mod.acquire(DEFAULT_PHONE, owner, minutes=CAMPAIGN_MINUTES, wait=CAMPAIGN_WAIT_S,
+    if not mod.acquire(serial, owner, minutes=CAMPAIGN_MINUTES, wait=CAMPAIGN_WAIT_S,
                        note='무신사머니 상품권 채우기(전체)', priority='pay'):
-        raise RuntimeError('임성희폰 관제탑 열쇠를 10분 안에 못 받아 채우기를 시작하지 않음')
+        raise RuntimeError(f'폰 {serial} 관제탑 열쇠를 10분 안에 못 받아 채우기를 시작하지 않음')
     stop = threading.Event()
 
     def beat() -> None:
         while not stop.wait(CAMPAIGN_HEARTBEAT_S):
             try:
-                mod.heartbeat(DEFAULT_PHONE, owner, CAMPAIGN_MINUTES)
+                mod.heartbeat(serial, owner, CAMPAIGN_MINUTES)
             except Exception:  # 연장 실패는 다음 회차에 다시
                 log.warning('채우기 폰 열쇠 연장 실패(다음 회차에 다시)', exc_info=True)
 
@@ -277,7 +279,7 @@ def phone_campaign(notify: Any, *, lock_mod: Any = None, wake: Any = None):
     finally:
         stop.set()
         try:
-            mod.release(DEFAULT_PHONE, owner)
+            mod.release(serial, owner)
         except Exception:  # 놓기 실패는 관제탑이 시간 만료로 정리한다
             log.warning('채우기 폰 열쇠 놓기 실패', exc_info=True)
 
@@ -303,6 +305,12 @@ def main(argv: list[str] | None = None) -> int:
         '--no-phone-lock', action='store_true', help='번호 읽기 때 폰 잠금을 잡지 않는다(테스트용)'
     )
     ap.add_argument(
+        '--phone',
+        default=None,
+        help='결제 승인·번호 읽기에 쓸 폰 시리얼(없으면 환경변수 SAMBA_PAY_PHONE, 그것도 없으면 임성희폰). '
+        '다른 폰이면 그 폰만 잠그고 임성희폰 하네스 작업은 계속 돈다',
+    )
+    ap.add_argument(
         '--slack',
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -310,6 +318,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    if a.phone and a.phone.strip():
+        # 이 프로세스의 모든 폰 작업(결제 승인·번호 읽기·카톡 깨우기·폰 잠금)이 이 값을 본다 — ssg_gift_accept.pay_phone
+        os.environ['SAMBA_PAY_PHONE'] = a.phone.strip()
     accounts = [x.strip() for x in a.accounts.split(',') if x.strip()]
     bad = [x for x in accounts if x not in redeem.ACCOUNTS]
     if bad or not accounts:
@@ -368,12 +379,13 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 # 채우기 동안 하네스의 무신사·29CM 주문을 보류한다(사장님 2026-12-01). 이미 사는 중인 주문은 끝날 때까지 기다린다
                 from samba_agent.ops import musinsa_hold
+                from samba_agent.ops.ssg_gift_accept import pay_phone
 
-                with musinsa_hold.hold('무신사머니 상품권 채우기'):
+                with musinsa_hold.hold('무신사머니 상품권 채우기', phone=pay_phone()):
                     busy = musinsa_hold.wait_harness_idle()
                     if busy:
                         notify.post(f'참고: 하네스가 {busy} 를 사는 중이라 끝나기를 기다리지 못하고 시작합니다')
-                    # 채우기가 끝날 때까지 임성희폰 열쇠를 통째로 쥔다(결제 급) — 장 사이에 송장 읽기·선물 수락이
+                    # 채우기가 끝날 때까지 고른 폰의 열쇠를 통째로 쥔다(결제 급) — 장 사이에 송장 읽기·선물 수락이
                     # 끼어들어 카톡을 끄거나 화면을 바꾸지 못하게(사장님 2026-12-01 "2시간짜리 일인데 왜 끼어들어")
                     with phone_campaign(notify):
                         out = filler.run()

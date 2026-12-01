@@ -323,12 +323,12 @@ class KakaoReader:
 
 
 def make_phone_locks(note: str) -> buy.PhoneLocks:
-    from samba_agent.ops.ssg_gift_accept import DEFAULT_PHONE, PHONE_BUSY
+    from samba_agent.ops.ssg_gift_accept import PHONE_BUSY, pay_phone
 
     return buy.PhoneLocks(
         shared=buy._load_shared_lock(),
         harness=PHONE_BUSY,
-        serial=DEFAULT_PHONE,
+        serial=pay_phone(),
         owner=f'money-voucher-redeem:{os.getpid()}:0',
         note=note,
         priority='gift',

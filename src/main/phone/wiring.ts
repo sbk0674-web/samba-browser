@@ -542,8 +542,20 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
     }
     // 결제 앱은 담당 폰에만 있다. 담당 폰이 끊겨 있으면 다른 폰으로 넘어가지 않는다 —
     // 남의 폰에서 결제 앱을 열고 한참 찾다가 stuck 으로 끝났다(실기)
+    // 하네스가 폰을 골라 주면(무신사머니 상품권 채우기 --phone) 그 폰에서만 승인한다 — 없으면 다른 폰으로 넘어가지 않는다
+    const wantedSerial = req.phoneSerial?.trim() || ''
+    const wantedPhone = wantedSerial
+      ? online().find((p) => p.serial === wantedSerial || p.serial.includes(wantedSerial))
+      : undefined
+    if (wantedSerial && !wantedPhone) {
+      ctx.onStep(
+        tr('phone.payRejected', { reason: tr('phone.gateAssignedOffline', { name: wantedSerial }) }),
+        false
+      )
+      return { ok: false, reason: 'no-phone', detail: `phone ${wantedSerial} not connected` }
+    }
     const assigned = deps.phones.assignForJob(account.id)
-    if (assigned && !online().some((p) => p.serial === assigned.serial)) {
+    if (!wantedPhone && assigned && !online().some((p) => p.serial === assigned.serial)) {
       const name = assigned.label || assigned.model || assigned.serial
       ctx.onStep(
         tr('phone.payRejected', { reason: tr('phone.gateAssignedOffline', { name }) }),
@@ -553,7 +565,7 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
     }
     // 담당 폰이 없는 계정은 연결된 폰 중 **그 결제 앱이 깔린 폰**만 고른다 — 첫 폰으로 가면 결제 앱이 없는 폰
     // (다른 일에 쓰는 폰)에 결제 탭이 찍힐 수 있다(2026-09-29: 플립은 得物 전용, 결제 앱은 A426N 에만 있다)
-    const candidates = serialsFor(account.id)
+    const candidates = wantedPhone ? [wantedPhone.serial] : serialsFor(account.id)
     const withApp: string[] = []
     for (const s of candidates) {
       const res = await deps.adb

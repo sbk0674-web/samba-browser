@@ -477,6 +477,11 @@ export interface PayToolRequest {
    * 주면 그 열쇠를 같이 쓴다 — 안 주면 결제 승인이 스스로 열쇠를 받는다(바깥 열쇠를 기다리다 막히지 않게)
    */
   leaseOwner?: string
+  /**
+   * 결제 승인할 폰 시리얼(무신사머니 상품권 채우기 --phone 등 하네스 스크립트만).
+   * 주면 계정 담당 폰 대신 이 폰에서만 승인한다 — 다른 폰으로 채울 때 임성희폰 작업을 안 멈추게(2026-12-01)
+   */
+  phoneSerial?: string
 }
 
 export interface PayToolContext {
@@ -545,6 +550,13 @@ export function createPayTool(ctx: PayToolContext): PhoneTool {
         .describe(
           'Phone arbiter lease owner that the external caller already holds for this phone. Harness scripts only - models must not pass it.'
         ),
+      phoneSerial: z
+        .string()
+        .max(80)
+        .optional()
+        .describe(
+          'Serial of the phone to approve on instead of the account phone. Harness scripts only - models must not pass it.'
+        ),
       payAccount: z
         .string()
         .optional()
@@ -576,7 +588,8 @@ export function createPayTool(ctx: PayToolContext): PhoneTool {
           ...(args.dryRunDigits === undefined ? {} : { dryRunDigits: args.dryRunDigits }),
           ...(args.payAccount === undefined ? {} : { payAccount: args.payAccount }),
           ...(args.code === undefined ? {} : { code: args.code }),
-          ...(args.leaseOwner === undefined ? {} : { leaseOwner: args.leaseOwner })
+          ...(args.leaseOwner === undefined ? {} : { leaseOwner: args.leaseOwner }),
+          ...(args.phoneSerial === undefined ? {} : { phoneSerial: args.phoneSerial })
         })
         // 사유는 상태 이름뿐이다 — 화면 값은 담지 않는다(진행 로그는 실행기가 남긴다).
         // detail 은 실행기가 고른 덧붙임(계정 아이디 목록 등)이라 그대로 전한다

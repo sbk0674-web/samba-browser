@@ -520,6 +520,44 @@ describe('통합 ② 결제 도구 → 확인 카드 → 앱 승인 → 키패�
     expect(h.adb.calls.some((c) => c.includes('supertoss://'))).toBe(false)
   })
 
+  it('phoneSerial 로 고른 폰이 안 붙어 있으면 다른 폰으로 넘어가지 않고 no-phone', async () => {
+    const h = harness(db)
+    scriptPayScreens(h.adb)
+    const r = await createPhoneAgentBridge(h.deps).approvePayment(h.ctx, {
+      provider: 'toss',
+      amountKrw: 9000,
+      merchant: '삼바상회',
+      methodLabel: '토스페이',
+      phoneSerial: 'R9OTHERPHONE'
+    })
+    expect(r).toEqual({ ok: false, reason: 'no-phone', detail: 'phone R9OTHERPHONE not connected' })
+    expect(h.adb.calls.some((c) => c.includes('supertoss://'))).toBe(false)
+  })
+
+  it('phoneSerial 로 고른 폰이 붙어 있으면 계정 담당 폰이 끊겨 있어도 그 폰에서 승인한다', async () => {
+    const h = harness(db)
+    scriptPayScreens(h.adb)
+    h.paySuccess.value = true
+    // 담당 폰은 끊긴 다른 폰 — phoneSerial 이 없으면 no-phone 으로 끝나는 상황
+    h.deps.phones.assignForJob = () => ({ ...phoneDto(), id: 2, serial: 'OFFLINE1', label: '담당 폰' })
+    const req = {
+      provider: 'toss' as const,
+      amountKrw: 9000,
+      merchant: '삼바상회',
+      methodLabel: '토스페이'
+    }
+    expect(await createPhoneAgentBridge(h.deps).approvePayment(h.ctx, req)).toEqual({
+      ok: false,
+      reason: 'no-phone'
+    })
+    const r = await createPhoneAgentBridge(h.deps).approvePayment(h.ctx, {
+      ...req,
+      phoneSerial: SERIAL
+    })
+    expect(r).toEqual({ ok: true })
+    expect(h.adb.calls.some((c) => c.includes('supertoss://') && c.includes(SERIAL))).toBe(true)
+  })
+
   it('금고가 잠겨 있으면 확인 카드 전에 멈춘다', async () => {
     const h = harness(db, { vault: { state: () => 'locked' } })
     scriptPayScreens(h.adb)

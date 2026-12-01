@@ -33,6 +33,19 @@ _AGENT_ROOT = os.path.dirname(
 )
 
 
+def pay_phone() -> str:
+    """이 프로세스가 쓰는 폰 시리얼 — 환경변수 SAMBA_PAY_PHONE(상품권 채우기 --phone 등), 없으면 임성희폰."""
+    return (os.environ.get('SAMBA_PAY_PHONE') or '').strip() or DEFAULT_PHONE
+
+
+def lock_path_for(base: str, serial: str) -> str:
+    """폰별 잠금 파일 경로. 기본 폰은 base 그대로(이전 판과 같은 파일), 다른 폰은 같은 폴더의 phone-<시리얼>.lock."""
+    if not serial or serial == DEFAULT_PHONE:
+        return base
+    safe = ''.join(c if c.isalnum() or c in '-_.' else '_' for c in serial)
+    return os.path.join(os.path.dirname(base), f'phone-{safe}.lock')
+
+
 class PhoneLock:
     """폰 하나를 한 번에 한 작업만 쓰게 하는 자물쇠 — 스레드 사이는 RLock, 프로세스 사이는 파일 잠금.
 
@@ -61,7 +74,14 @@ class PhoneLock:
 
     @property
     def serial(self) -> str:
-        return os.environ.get('SAMBA_PAY_PHONE') or DEFAULT_PHONE
+        return pay_phone()
+
+    def _lock_path(self) -> str:
+        """폰마다 다른 잠금 파일 — 기본 폰은 예전 이름(phone.lock) 그대로, 다른 폰은 phone-<시리얼>.lock.
+
+        잠금 파일이 하나뿐이면 다른 폰으로 상품권을 채워도 임성희폰 작업(선물 수락·송장 읽기)이 같이 멈춘다(사장님 2026-12-01 '폰별로').
+        """
+        return lock_path_for(self._path, self.serial)
 
     @contextmanager
     def priority(self, level: str, purpose: str = '') -> Iterator[None]:
@@ -87,7 +107,7 @@ class PhoneLock:
             raise PhoneYield('폰 관제탑: 더 급한 일(결제 승인·사람)이 폰을 기다린다 — 지금 작업을 멈추고 양보')
 
     def _try_file_lock(self) -> bool:
-        fh = open(self._path, 'a+b')  # noqa: SIM115 — 잠금을 쥐고 있는 동안 열어 둔다
+        fh = open(self._lock_path(), 'a+b')  # noqa: SIM115 — 잠금을 쥐고 있는 동안 열어 둔다
         try:
             if os.name == 'nt':
                 import msvcrt

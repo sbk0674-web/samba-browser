@@ -793,7 +793,7 @@ class PhoneLocks:
                 self.serial, self.owner, minutes=LOCK_MINUTES, wait=LOCK_WAIT_S, note=self.note
             )
         if not got:
-            raise Abort(f'임성희폰 공용 잠금을 10분 안에 못 잡음 — {self._skip_word()}')
+            raise Abort(f'폰 {self.serial} 공용 잠금을 10분 안에 못 잡음 — {self._skip_word()}')
         try:
             level = getattr(self.harness, 'priority', None)
             with level(self.priority, self.note) if callable(level) else contextlib.nullcontext():
@@ -1081,6 +1081,11 @@ class Runner:
             # 폰 관제탑 열쇠를 이미 쥐고 있다 — 앱의 결제 승인이 같은 열쇠로 하게 주인 이름을 넘긴다
             # (안 넘기면 앱이 같은 급(pay)인 우리 열쇠를 기다리다 60초 뒤 거절한다)
             args['leaseOwner'] = self.phone_locks.owner
+        from samba_agent.ops.ssg_gift_accept import DEFAULT_PHONE, pay_phone
+
+        if pay_phone() != DEFAULT_PHONE:
+            # 채우기를 다른 폰(--phone)으로 할 때 — 앱이 계정 담당 폰(임성희폰) 대신 이 폰에서 승인하게(2026-12-01 폰별)
+            args['phoneSerial'] = pay_phone()
         if self.stop_lcac is not None:
             # 디지로카가 '자동 로그아웃' 화면에 걸려 있으면 로카페이가 안 뜬다 — 껐다가 승인 도구가 새로 띄우게 한다
             try:
@@ -1303,12 +1308,12 @@ def main(argv: list[str] | None = None) -> int:
         save_run(state_path, run)
         if a.stage == 'pay' and not a.no_phone_lock:
             # 폰 잠금은 pay 단계만(checkout·popup 은 폰을 안 쓴다). 잡는 것은 승인 직전(pay_lottecard)
-            from samba_agent.ops.ssg_gift_accept import DEFAULT_PHONE, PHONE_BUSY
+            from samba_agent.ops.ssg_gift_accept import PHONE_BUSY, pay_phone
 
             r.phone_locks = PhoneLocks(
                 shared=_load_shared_lock(),
                 harness=PHONE_BUSY,
-                serial=DEFAULT_PHONE,
+                serial=pay_phone(),
                 owner=f'money-voucher:{os.getpid()}:0',
                 note='무신사머니 상품권 결제' + (' 시험' if a.dry_run_digits is not None else ''),
             )

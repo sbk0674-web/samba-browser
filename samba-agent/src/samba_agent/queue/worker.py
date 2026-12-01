@@ -142,7 +142,8 @@ class Worker:
         # (사장님 2026-12-01 "하네스 전체가 아니라 폰 컨트롤 부분만"). 무신사·29CM 주문만 아래에서 따로 비켜 둔다
         from samba_agent.ops import musinsa_hold
 
-        phone_held = musinsa_hold.active()
+        # 다른 폰으로 채우는 중이면 이 폰(선물 수락 폰)의 일은 그대로 돈다 — 폰별(2026-12-01)
+        phone_held = musinsa_hold.phone_busy()
         # SSG 선물 업무폰 수락은 구매 큐가 비었을 때만 돌아 하루 종일 밀렸다(사용자 2026-11-04 컴플레인) —
         # 구매를 집기 전에 기한이 된 수락 1건을 먼저 처리한다
         drain = getattr(self.d.after_done, 'drain', None)

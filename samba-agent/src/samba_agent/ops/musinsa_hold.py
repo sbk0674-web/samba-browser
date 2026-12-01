@@ -7,6 +7,11 @@
 채우기 프로세스가 hold() 동안 samba-agent/MUSINSA_HOLD.json 을 쥔다. 하네스는 active() 로 보고, 무신사 주문은
 needs_ai·musinsa_hold 로 비켜 두었다가 보류가 풀리면 접수기(intake)가 다시 큐에 넣는다(시도 횟수 안 늘림).
 쥔 프로세스가 죽었거나 6시간이 지난 파일은 남은 찌꺼기로 보고 지운다 — 하네스가 영영 멈추지 않게.
+
+폰별(사장님 2026-12-01 '폰별로 바꿔'): 파일에 채우기가 쓰는 폰 시리얼(phone)을 함께 적는다.
+- 무신사·29CM 주문 보류(blocks)는 폰과 상관없다 — 같은 무신사 계정·머니 문제라 어느 폰으로 채우든 멈춘다.
+- 폰을 쓰는 하네스 일(선물 수락 정리·롯데ON 선물 송장)은 phone_busy(내 폰) 로 본다 — 채우기 폰이 내 폰일 때만 쉰다.
+  phone 이 없는 옛 파일은 기본 폰(임성희폰)으로 본다.
 """
 
 from __future__ import annotations
@@ -76,6 +81,40 @@ def active(path: Path | None = None, *, now: float | None = None, alive=_pid_ali
     return str(data.get('reason') or '무신사 보류')
 
 
+def _read(p: Path) -> dict | None:
+    try:
+        data = json.loads(p.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def held_phone(path: Path | None = None) -> str | None:
+    """보류 중이면 채우기가 쓰는 폰 시리얼(옛 파일은 기본 폰), 아니면 None."""
+    p = path or HOLD_FILE
+    if active(p) is None:
+        return None
+    data = _read(p) or {}
+    from samba_agent.ops.ssg_gift_accept import DEFAULT_PHONE
+
+    return str(data.get('phone') or '').strip() or DEFAULT_PHONE
+
+
+def phone_busy(serial: str | None = None, path: Path | None = None) -> str | None:
+    """채우기가 이 폰(없으면 이 프로세스의 폰)을 쓰는 중이면 이유 글. 다른 폰으로 채우는 중이면 None."""
+    held = held_phone(path)
+    if held is None:
+        return None
+    if serial is None:
+        from samba_agent.ops.ssg_gift_accept import pay_phone
+
+        serial = pay_phone()
+    # 무선 디버깅 이름(adb-<시리얼>-xxx)도 같은 폰으로 본다
+    if held == serial or held in serial or serial in held:
+        return active(path)
+    return None
+
+
 def blocks(source: str, path: Path | None = None) -> str | None:
     """이 소싱처 주문을 지금 사면 안 되면 이유 글."""
     if (source or '').upper() not in HOLD_SOURCES:
@@ -84,11 +123,18 @@ def blocks(source: str, path: Path | None = None) -> str | None:
 
 
 @contextmanager
-def hold(reason: str, path: Path | None = None) -> Iterator[None]:
-    """이 블록 동안 하네스의 무신사·29CM 주문을 보류시킨다."""
+def hold(reason: str, path: Path | None = None, *, phone: str | None = None) -> Iterator[None]:
+    """이 블록 동안 하네스의 무신사·29CM 주문을 보류시킨다. phone = 채우기가 쓰는 폰(그 폰 작업만 쉰다)."""
     p = path or HOLD_FILE
+    if not phone:
+        from samba_agent.ops.ssg_gift_accept import pay_phone
+
+        phone = pay_phone()
     p.write_text(
-        json.dumps({'pid': os.getpid(), 'since': time.time(), 'reason': reason}, ensure_ascii=False),
+        json.dumps(
+            {'pid': os.getpid(), 'since': time.time(), 'reason': reason, 'phone': phone},
+            ensure_ascii=False,
+        ),
         encoding='utf-8',
     )
     log.info('무신사 주문 보류 시작: %s', reason)

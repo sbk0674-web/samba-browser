@@ -12,4 +12,8 @@
 - 같은 프로세스(`이름:pid:스레드` 꼴 주인 이름의 pid 가 같음)는 같은 주인으로 본다 — 바깥 공용 잠금 안에서 하네스 잠금을 또 잡아도 막히지 않는다.
 - 붙은 곳: 하네스 `ops/ssg_gift_accept.PhoneLock`(PHONE_BUSY), `ops/money_voucher_buy`(pay, 앱에 `leaseOwner` 전달),
   SAMBA 브라우저 `src/main/phone/arbiter.ts`(결제 승인 pay · AI 폰 도구 batch), andrew `phone.py`·`phone_board.py`.
+- 열쇠는 폰(시리얼)마다 따로다. 하네스 파일 잠금도 폰별 — 기본 폰은 `samba-agent/phone.lock`, 다른 폰은 `phone-<시리얼>.lock`(2026-12-01 폰별).
+  무신사머니 상품권 채우기를 다른 폰으로 하려면 `money_topup_fill --phone <시리얼>`(또는 환경변수 `SAMBA_PAY_PHONE`) —
+  그 폰 열쇠만 쥐고, 앱 결제 승인도 그 폰에서(`phoneSerial`). 임성희폰 하네스 일(선물 수락·롯데ON 선물 송장)은 계속 돈다.
+  그 폰의 사람 손 감지까지 하려면 관제탑 환경변수 `PHONE_ARBITER_WATCH=R5CR30LFATY,<시리얼>` 를 주고 관제탑을 다시 띄운다(기본은 임성희폰만).
 - 다른 PC 앱은 `PHONE_ARBITER_URL=http://<이 PC>:47830`·`PHONE_ARBITER_TOKEN` 환경변수와 방화벽 47830 허용이 있어야 관제탑을 쓴다(아직 안 함).
