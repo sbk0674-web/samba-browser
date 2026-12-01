@@ -7,7 +7,8 @@
 - `phone_lock.py` — 클라이언트. **실제로 쓰는 판은 `C:\Users\canno\workspace\phone-locks\phone_lock.py`** 이고 여기는 기록용 사본이다(고치면 둘 다).
   관제탑이 꺼져 있으면 예전 파일 잠금(`phone-locks\<serial>.lock`)으로 돈다.
 - 급한 순서: `pay`(결제 승인) > `human`(사람 — 폰 화면 진짜 터치를 `getevent` 로 감지하면 마지막 터치 뒤 1분) > `gift`(SSG 선물 수락) > `batch`(조회·AI).
-  더 급한 요청이 오면 쥔 쪽에 양보 표시 → 20초 안에 안 놓으면 빼앗는다. 사람 쉼 중에도 결제 승인은 받는다.
+  급한 순서는 열쇠가 비었을 때 누가 먼저 받나만 정한다. 한 번 받은 작업은 그 턴이 끝날 때까지 아무도 끼어들거나 빼앗지 못한다(2026-12-01).
+  예외는 사람 손뿐 — 만지면 자동화가 손을 떼고 마지막 터치 뒤 1분 쉰다(결제 승인은 사람 쉼 중에도 받는다).
 - 같은 프로세스(`이름:pid:스레드` 꼴 주인 이름의 pid 가 같음)는 같은 주인으로 본다 — 바깥 공용 잠금 안에서 하네스 잠금을 또 잡아도 막히지 않는다.
 - 붙은 곳: 하네스 `ops/ssg_gift_accept.PhoneLock`(PHONE_BUSY), `ops/money_voucher_buy`(pay, 앱에 `leaseOwner` 전달),
   SAMBA 브라우저 `src/main/phone/arbiter.ts`(결제 승인 pay · AI 폰 도구 batch), andrew `phone.py`·`phone_board.py`.
