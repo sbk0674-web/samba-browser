@@ -384,3 +384,25 @@ def test_phone_not_connected_never_gives_up_and_accepts_when_phone_returns(tmp_p
     clock[0] += 600
     assert after.drain() is True  # 폰이 다시 붙으면 바로 수락을 시도한다
     assert tried == [1]
+
+
+def test_drain_holds_one_turn_lease_and_skips_when_phone_busy(tmp_path, monkeypatch):
+    # 사장님 2026-12-01: 한 턴 동안 열쇠를 통째로 쥐고, 다른 작업이 폰을 쓰는 중이면 이번 회차는 건너뛴다
+    from samba_agent.ops import phone_arbiter_client as client
+
+    calls = []
+    monkeypatch.setattr(client, 'acquire', lambda serial, owner, **k: calls.append(('acq', owner.split(':')[0], k['priority'])) or busy[0] is False)
+    monkeypatch.setattr(client, 'release', lambda serial, owner: calls.append(('rel', owner.split(':')[0])))
+    busy = [True]
+    _q, job, worker, after, clock, _gift_calls, source = harness(tmp_path)
+    worker._apply(job, outcome())
+    clock[0] += 3600
+    source['gift_accepted'] = True
+    calls.clear()
+    assert after.drain() is False  # 폰을 다른 작업이 쓰는 중
+    assert calls == [('acq', 'ssg-gift-drain', 'gift')]
+    busy[0] = False
+    calls.clear()
+    assert after.drain() is True
+    assert calls[0] == ('acq', 'ssg-gift-drain', 'gift')
+    assert calls[-1] == ('rel', 'ssg-gift-drain')

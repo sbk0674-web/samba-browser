@@ -5,11 +5,13 @@
 #
 # 우선순위(숫자가 작을수록 급하다)
 #   1 pay   결제 승인(카카오페이·디지로카·알리페이) — 언제 올지 모르고 몇 분 안에 끝내야 한다. 사람 쉬는 중에도 받는다.
-#   2 human 사람 — 폰을 손으로 만지면 자동으로 걸린다(10분). 슬랙 "폰 쓸게" 도 이것.
+#   2 human 사람 — 폰을 손으로 만지면 자동으로 걸린다(마지막 터치 뒤 1분). 슬랙 "폰 쓸게" 도 이것.
 #   3 gift  SSG 선물 수락처럼 늦으면 발송이 막히는 일
 #   4 batch 송장·문자 조회처럼 몰아서 해도 되는 일
-# 더 급한 요청이 오면 지금 주인에게 '양보(yield)' 표시를 한다. 주인은 heartbeat 로 그 표시를 보고 지금 단계만 끝내고 놓는다.
-# GRACE_S 안에 안 놓으면 열쇠를 빼앗는다(revoked) — 다음 heartbeat 에서 주인이 알게 된다.
+# 급한 순서는 '열쇠가 비었을 때 누구에게 먼저 주나'만 정한다. 한 번 열쇠를 받은 작업은 그 한 턴이 끝날 때까지
+# 다른 작업이 끼어들거나 빼앗지 못한다(사장님 2026-12-01 "한 턴 작업 끝날 때까지 다른 작업이 방해 안 되도록").
+# 예외는 사람 손뿐 — 사람이 폰을 만지면 결제 승인이 아닌 주인에게 양보(yield) 표시를 해 손을 떼게 한다.
+# 열쇠를 쥔 채 죽은 작업은 시간 만료(연장이 끊기면)로 풀린다.
 #
 # API (모두 JSON, 헤더 X-Phone-Token 필요)
 #   GET  /status
@@ -41,7 +43,7 @@ PORT = 47830
 PRIORITY = {'pay': 1, 'human': 2, 'gift': 3, 'batch': 4}
 NAMES = {v: k for k, v in PRIORITY.items()}
 GRACE_S = 20.0  # 양보 표시 뒤 이만큼 안 놓으면 빼앗는다
-HUMAN_MINUTES = 10.0  # 손으로 만지면 자동화가 쉬는 시간
+HUMAN_MINUTES = 1.0  # 손으로 만지면 자동화가 쉬는 시간(사장님 2026-12-01 10분→1분)
 MAX_MINUTES = 30.0
 MAX_WAIT_S = 55.0  # 한 번의 acquire 가 기다리는 최대(클라이언트가 다시 부른다)
 
@@ -139,19 +141,8 @@ class Board:
         if lease and lease['owner'] != owner and same_holder(lease['owner'], owner):
             return lease  # 같은 프로세스의 안쪽 잠금 — 그대로 나눠 쓴다(놓기는 바깥 주인이)
         if lease and lease['owner'] != owner:
-            if lease['priority'] <= prio:
-                return None  # 같거나 더 급한 주인 — 기다린다
-            # 더 급한 요청 — 양보 표시, GRACE 지나면 빼앗는다
-            if not lease.get('yield_at'):
-                lease['yield_at'] = now
-                lease['yield_for'] = f'{owner}({NAMES.get(prio, prio)})'
-                self._note(serial, 'yield-requested', holder=lease['owner'], by=owner, priority=prio)
-                return None
-            if now - lease['yield_at'] < GRACE_S:
-                return None
-            self.revoked.setdefault(serial, {})[lease['owner']] = now
-            self._note(serial, 'revoked', owner=lease['owner'], by=owner)
-            del self.leases[serial]
+            # 누가 쥐고 있으면 급해도 끼어들지 않고 그 한 턴이 끝나기를 기다린다(사장님 2026-12-01)
+            return None
         # 더 급한 다른 대기자가 있으면 먼저 준다
         if self._best_waiter(serial) < prio:
             return None

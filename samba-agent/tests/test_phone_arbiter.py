@@ -50,18 +50,18 @@ def test_equal_priority_waits_no_yield(board):
     assert board.heartbeat(S, 'batch-1', 10)['yield'] is False
 
 
-def test_pay_requests_yield_then_revokes_after_grace(board):
+def test_running_turn_is_never_interrupted_even_by_pay(board):
+    # 사장님 2026-12-01: 한 턴 작업은 끝날 때까지 다른 작업이 끼어들지 못한다 — 결제 승인도 기다린다
     assert grab(board, 'batch-1', 'batch')
-    assert not grab(board, 'pay-1', 'pay')  # 첫 요청은 양보 표시만
+    assert not grab(board, 'pay-1', 'pay')
     hb = board.heartbeat(S, 'batch-1', 10)
-    assert hb['ok'] and hb['yield']
-    board.clock.t += arb.GRACE_S + 1  # 안 놓고 버티면
-    assert grab(board, 'pay-1', 'pay')  # 빼앗아 결제 승인에 준다
-    hb = board.heartbeat(S, 'batch-1', 10)
-    assert hb['ok'] is False and hb['revoked'] is True
+    assert hb['ok'] and hb['yield'] is False
+    board.clock.t += arb.GRACE_S + 60
+    assert not grab(board, 'pay-1', 'pay')  # 시간이 지나도 빼앗지 않는다
+    assert board.heartbeat(S, 'batch-1', 10)['ok'] is True
 
 
-def test_holder_releases_on_yield_and_pay_gets_it(board):
+def test_pay_goes_first_when_the_turn_ends(board):
     assert grab(board, 'gift-1', 'gift')
     assert not grab(board, 'pay-1', 'pay')
     board.release(S, 'gift-1')

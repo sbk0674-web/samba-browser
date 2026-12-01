@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import logging
 import os
 import re
 import threading
@@ -18,6 +19,28 @@ from samba_agent.queue.db import GIFT_FOLLOWUP_KEY, Job, JobQueue
 
 class GiftFollowupStopped(ValueError):
     """취소·반품·만료 주문에는 수락 동작을 하지 않는다."""
+
+
+@contextmanager
+def _turn_lease(minutes: int = 30):
+    """선물 수락 한 턴 동안 쥐는 바깥 열쇠. 다른 작업이 쥐고 있으면 기다리지 않고 False(다음 회차에)."""
+    from samba_agent.ops import phone_arbiter_client as arbiter
+    from samba_agent.ops.ssg_gift_accept import DEFAULT_PHONE
+
+    serial = os.environ.get('SAMBA_PAY_PHONE') or DEFAULT_PHONE
+    owner = f'ssg-gift-drain:{os.getpid()}:{threading.get_ident()}'
+    try:
+        got = arbiter.acquire(serial, owner, priority='gift', purpose='SSG 선물 수락 한 턴', wait_s=0)
+    except Exception:  # noqa: BLE001 — 관제탑 문제로 선물 수락이 서지 않게(안쪽 잠금이 순서를 지킨다)
+        got, owner = True, ''
+    try:
+        yield got
+    finally:
+        if got and owner:
+            try:
+                arbiter.release(serial, owner)
+            except Exception:
+                logging.getLogger(__name__).warning('선물 수락 열쇠 놓기 실패', exc_info=True)
 
 
 def _shared_phone_lock(serial: str, owner: str):
@@ -424,12 +447,29 @@ class GiftFollowup:
         self._save(job, task)
         return f'SSG 선물 수락 실패 — 별도 확인 {task["state"]}: {reason} · 재결제 금지'
 
+    # 한 턴에 처리하는 최대 건수 — 기한이 된 선물 수락을 한꺼번에 처리하되 폰을 너무 오래 잡지 않게
+    DRAIN_MAX = 10
+
     def drain(self) -> bool:
         due = self.queue.pending_gift_followups(self.now())
         if not due:
             return False
-        job = due[0]
-        line = self._process(job, dict(job.options[GIFT_FOLLOWUP_KEY]))
-        if self.add_memo:
-            self.add_memo(job.key, f'[선물 재검증] {line}')
+        # 한 턴(기한이 된 건 전부, 최대 DRAIN_MAX 건) 동안 폰 관제탑 열쇠를 통째로 쥔다 — 건마다 놓으면
+        # 그 사이에 다른 폰 작업이 끼어든다(사장님 2026-12-01 "건건이 하니까 겹치잖아").
+        # 건마다 잡는 안쪽 잠금(ssg-gift-followup:pid, harness-phone:pid)은 같은 프로세스라 그대로 지나간다
+        with _turn_lease() as got:
+            if not got:
+                return False  # 다른 작업이 폰을 쓰는 중 — 다음 회차에
+            done = 0
+            while due and done < self.DRAIN_MAX:
+                job = due[0]
+                line = self._process(job, dict(job.options[GIFT_FOLLOWUP_KEY]))
+                if self.add_memo:
+                    self.add_memo(job.key, f'[선물 재검증] {line}')
+                done += 1
+                nxt = self.queue.pending_gift_followups(self.now())
+                # 같은 건이 다시 맨 앞이면(다음 시도 시각이 안 바뀜) 끝없이 돌지 않게 멈춘다
+                if nxt and nxt[0].id == job.id:
+                    break
+                due = nxt
         return True
