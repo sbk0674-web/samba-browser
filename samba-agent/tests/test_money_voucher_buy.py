@@ -334,7 +334,8 @@ def test_card_passed_to_phone_approve(tmp_path: Path):
     r = _runner(tmp_path, b, dry_run_digits=2)
     r.pay_lottecard([], _since())
     assert b.approve_args is not None
-    assert b.approve_args['card'] == m.DEFAULT_CARD == 'SKYPASS롯데 플래티넘 체크카드 7053'
+    # 끝 4자리 없이 이름만 — 폰마다 끝자리가 다르다(2026-12-01)
+    assert b.approve_args['card'] == m.DEFAULT_CARD == 'SKYPASS롯데 플래티넘 체크카드'
     assert b.approve_args['provider'] == 'lottecard' and b.approve_args['code'] == '1234567'
     assert b.approve_args['dryRunDigits'] == 2
     # 옵션으로 다른 카드
@@ -800,6 +801,217 @@ def test_finish_by_history_puts_reason_in_summary(tmp_path: Path):
     assert r.finish_by_history([], _since(), '폰 승인 실패 후 사람 입력 시간 만료') == m.R_NOT_PAID
     assert r.summary['reason'] == '폰 승인 실패 후 사람 입력 시간 만료'
     assert r.summary['history_check'] == m.R_NOT_PAID
+
+
+# ─── 헥토 창 뒤 같은 주문서 탭으로 다시 누르기 ───
+
+HECTO = {'id': 'p1', 'url': 'https://npg.settlebank.co.kr/pay', 'title': '헥토파이낸셜', 'text': '결제 수단 선택'}
+LOTTE = {'id': 'p2', 'url': 'https://sps.lottecard.co.kr/app/paypage', 'title': '롯데카드', 'text': ''}
+
+
+def _snap(**over: object) -> dict:
+    s = {'ok': True, 'tab': 't1', 'url': URL, 'tree': FORM_TREE, 'text': FORM_TEXT, 'notice': '', 'popups': []}
+    s.update(over)
+    return s
+
+
+class CheckoutBridge:
+    """결제하기·팝업 읽기·주문서 재확인 스크립트에 차례로 답하는 가짜 브릿지(실제 브라우저·결제 없음)."""
+
+    def __init__(
+        self, popup_rounds: list[list[dict]], rechecks: list[dict] | None = None, warn: list[str] | None = None
+    ) -> None:
+        self.popup_rounds = list(popup_rounds)
+        self.rechecks = list(rechecks or [])
+        self.warn = warn or []
+        self.pay_clicks = 0
+        self.recheck_calls = 0
+        self.closed: list[str] = []
+        self.current: list[dict] = []
+
+    def call(self, name: str, **kw: object) -> _Res:
+        import json
+
+        if name == 'list_tabs':
+            tabs = [{'id': p['id'], 'kind': 'popup'} for p in self.current] + [{'id': 't1', 'kind': 'tab'}]
+            return _Res(json.dumps(tabs))
+        if name == 'close_tab':
+            self.closed.append(str(kw.get('id')))
+            self.current = [p for p in self.current if p['id'] != kw.get('id')]
+            return _Res('ok')
+        code = str(kw.get('code') or '')
+        if '결제하기 버튼 없음' in code:
+            assert '"t1"' in code  # 같은 주문서 탭에서 누른다
+            self.pay_clicks += 1
+            self.current = self.popup_rounds.pop(0)
+            return _Res(json.dumps({'ok': True, 'amount': m.AMOUNT_KRW}))
+        if '주문서 탭 없음' in code:
+            self.recheck_calls += 1
+            return _Res(json.dumps(self.rechecks.pop(0) if self.rechecks else _snap()))
+        if 'popups:out' in code:
+            return _Res(json.dumps({'popups': self.current, 'url': URL, 'warn': self.warn}))
+        raise AssertionError(f'예상 밖 스크립트: {code[:60]}')
+
+
+def _loop_runner(tmp_path: Path, b: CheckoutBridge, max_retries: int = 5) -> tuple[m.Runner, list]:
+    r = m.Runner(
+        b,  # type: ignore[arg-type]
+        'popup',
+        'link',
+        max_retries,
+        m.Notifier(False, None),
+        tmp_path / 'state.json',
+        m._new_run('popup'),
+        sleep=lambda s: None,
+    )
+    opened: list = []
+
+    def fake_open() -> m.OrderForm:
+        opened.append(1)
+        r.tab = 't1'
+        return m.parse_order_form(URL, FORM_TREE, FORM_TEXT)
+
+    r.open_checkout = fake_open  # type: ignore[method-assign]
+    return r, opened
+
+
+def test_hecto_retry_keeps_same_checkout_tab(tmp_path: Path, monkeypatch):
+    slept: list = []
+    monkeypatch.setattr(m.time, 'sleep', slept.append)
+    b = CheckoutBridge([[HECTO], [LOTTE]])
+    r, opened = _loop_runner(tmp_path, b)
+    assert r.attempt_loop() == 'lottecard'
+    # 재시도 한 번 = 2초 대기 한 번(팝업 폴링의 1초 대기는 따로 섞인다)
+    assert slept.count(2) == 1
+    assert len(opened) == 1  # 주문서는 한 번만 연다
+    assert b.pay_clicks == 2 and b.recheck_calls == 1
+    assert b.closed == ['p1']  # 헥토 창만 닫고 주문서 탭(t1)은 남긴다
+    assert r.run['attempts'] == 2 and r.run['hecto'] == 1
+
+
+class SlowCloseBridge(CheckoutBridge):
+    """close_tab 을 불러도 결제창이 바로 안 사라지고 list_tabs 몇 번 뒤에 사라진다(2026-12-01 실기)."""
+
+    def __init__(self, *a: object, lag: int = 2, **k: object) -> None:
+        super().__init__(*a, **k)  # type: ignore[arg-type]
+        self.lag = lag
+        self.pending: list[str] = []
+
+    def call(self, name: str, **kw: object) -> _Res:
+        if name == 'close_tab':
+            self.closed.append(str(kw.get('id')))
+            self.pending.append(str(kw.get('id')))
+            return _Res('ok')
+        if name == 'list_tabs' and self.pending:
+            if self.lag <= 0:
+                self.current = [p for p in self.current if p['id'] not in self.pending]
+                self.pending = []
+            else:
+                self.lag -= 1
+        return super().call(name, **kw)
+
+
+def test_hecto_retry_waits_until_popups_really_closed(tmp_path: Path, monkeypatch):
+    # 닫은 결제창이 늦게 사라져도 사라질 때까지 기다렸다가 같은 주문서로 다시 누른다(2초만 보고 포기하지 않음)
+    monkeypatch.setattr(m.time, 'sleep', lambda s: None)
+    b = SlowCloseBridge([[HECTO], [LOTTE]], lag=3)
+    r, opened = _loop_runner(tmp_path, b)
+    assert r.attempt_loop() == 'lottecard'
+    assert b.pay_clicks == 2 and b.recheck_calls == 1 and len(opened) == 1
+
+
+def test_hecto_popups_never_close_still_stops(tmp_path: Path, monkeypatch):
+    # 끝내 안 사라지면 기다림이 끝난 뒤 재확인이 '결제창이 아직 열려 있음'으로 중단 — 다시 누르지 않는다
+    clock = [0.0]
+    monkeypatch.setattr(m.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(m.time, 'monotonic', lambda: clock[0])
+    still = [{'id': HECTO['id'], 'url': HECTO.get('url', '')}]
+    b = SlowCloseBridge([[HECTO], [LOTTE]], rechecks=[_snap(popups=still)], lag=10_000)
+    r, _ = _loop_runner(tmp_path, b)
+    with pytest.raises(m.Abort, match='아직 열려 있음'):
+        r.attempt_loop()
+    assert b.pay_clicks == 1
+    # 기다림은 POPUP_CLOSE_WAIT_S 근처에서 끝난다(끝없이 기다리지 않음)
+    assert m.POPUP_CLOSE_WAIT_S <= clock[0] <= m.POPUP_CLOSE_WAIT_S + 5
+
+
+def test_hecto_retry_bound_kept(tmp_path: Path, monkeypatch):
+    slept: list = []
+    monkeypatch.setattr(m.time, 'sleep', slept.append)
+    b = CheckoutBridge([[dict(HECTO, id=f'h{i}')] for i in range(3)])
+    r, opened = _loop_runner(tmp_path, b, max_retries=3)
+    assert r.attempt_loop() == 'hecto_only'
+    assert slept.count(2) == 2
+    assert b.pay_clicks == 3 and b.recheck_calls == 2 and len(opened) == 1
+    assert 't1' not in b.closed
+
+
+@pytest.mark.parametrize(
+    'text,warn',
+    [
+        ('카드사 승인 거절되었습니다', []),
+        ('1일 결제 한도를 초과하였습니다', []),
+        ('결제 수단 선택', ['구매 한도 초과로 결제할 수 없습니다']),
+    ],
+)
+def test_hecto_refusal_or_limit_never_retried(tmp_path: Path, text: str, warn: list):
+    b = CheckoutBridge([[dict(HECTO, text=text)], [LOTTE]], warn=warn)
+    r, _ = _loop_runner(tmp_path, b)
+    with pytest.raises(m.Abort, match='거절·한도'):
+        r.attempt_loop()
+    assert b.pay_clicks == 1 and b.recheck_calls == 0
+    assert b.closed == ['p1']
+
+
+@pytest.mark.parametrize(
+    'snap,why',
+    [
+        (_snap(tree=FORM_TREE.replace('70,000원 결제하기', '69,000원 결제하기')), 'pay_button_amount'),
+        (_snap(text=FORM_TEXT.replace('7만원 상품권 70,000원', '7만원 상품권 80,000원')), 'amount'),
+        (_snap(url='https://www.musinsa.com/order/order-form?id=2'), '주소가 바뀜'),
+        (_snap(tab='t9'), '다른 탭'),
+        (_snap(popups=[{'id': 'p9', 'url': 'about:blank'}]), '결제창 1개'),
+        (_snap(notice='카드 한도초과 안내'), '안내'),
+        ({'ok': False, 'why': '주문서 탭 없음'}, '다시 읽기 실패'),
+    ],
+)
+def test_recheck_mismatch_stops_without_retry(tmp_path: Path, snap: dict, why: str):
+    b = CheckoutBridge([[HECTO], [LOTTE]], rechecks=[snap])
+    r, opened = _loop_runner(tmp_path, b)
+    with pytest.raises(m.Abort, match='재확인 실패') as ei:
+        r.attempt_loop()
+    assert why in str(ei.value)
+    assert b.pay_clicks == 1 and len(opened) == 1  # 두 번째 결제하기는 누르지 않는다
+
+
+def test_recheck_bridge_error_is_uncertain(tmp_path: Path):
+    b = CheckoutBridge([[HECTO], [LOTTE]])
+    r, _ = _loop_runner(tmp_path, b)
+    real = b.call
+
+    def flaky(name: str, **kw: object) -> _Res:
+        if '주문서 탭 없음' in str(kw.get('code') or ''):
+            from samba_agent.bridge.client import FailReason
+
+            raise m.BridgeError(FailReason.UNKNOWN, '끊김')
+        return real(name, **kw)
+
+    b.call = flaky  # type: ignore[method-assign]
+    with pytest.raises(m.Abort, match='상태 모름'):
+        r.attempt_loop()
+    assert b.pay_clicks == 1
+
+
+def test_same_checkout_problems_clean():
+    form = m.parse_order_form(URL, FORM_TREE, FORM_TEXT)
+    assert m.same_checkout_problems(form, 't1', _snap()) == []
+    assert m.same_checkout_problems(form, None, _snap()) == ['주문서 탭을 모름']
+
+
+def test_refusal_notices():
+    assert m.refusal_notices(['결제 수단 선택', '']) == []
+    assert m.refusal_notices(['Card DECLINED']) != []
+    assert m.popup_refusals([{'title': '헥토', 'text': '이용 제한된 카드'}], []) != []
 
 
 def test_main_preflight_block_marks_last_step(tmp_path: Path, capsys):

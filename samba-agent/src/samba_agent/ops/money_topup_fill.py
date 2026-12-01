@@ -17,6 +17,16 @@
   (첫 장은 --force-first 를 사람이 준 경우만).
 - 시작·장마다·끝에 #samba-wave 로 한 줄씩 알린다. 상품권 번호는 끝 4자리만, 링크는 호스트·경로 앞부분만.
 
+--live-balance(선택, 기본 꺼짐): 시작 때 장수를 미리 나누지 않고, 매 결제 직전(등록 확인 뒤 포함)마다 두 계정 잔액을
+다시 읽어 '7만원을 더해도 200만원 이하'인 계정을 계정 순서대로 고른다. 채우는 동안 다른 결제로 잔액이 줄면 그 계정을
+다시 채운다. 이때 --max-count 는 반드시 양수로 직접 줘야 하고, '결제된 장수' 상한이다(= 카드 결제 총액 상한 ÷ 7만원).
+  2026-12-01 사장님 "목표까지 채우도록": 헥토 창·폰 승인 실패처럼 결제 안 된 시도는 상한에 세지 않는다.
+  대신 무한 반복을 막는 안전 상한으로 전체 시도는 max_count × LIVE_ATTEMPT_FACTOR 번까지만 한다(미결제 연속 3번 멈춤도 그대로).
+- 끝: 어느 계정도 7만원이 안 들어가면 '완료'(goal_complete), 결제 장수 상한(또는 시도 안전 상한)에 먼저 닿으면
+  '예산소진'(budget_exhausted, 종료코드 3).
+- 막힘(fail closed): 잔액 못 읽음·이상값, 결제 여부 모름, 등록 실패·확인 불충분(전후 차이 ≠ 7만원), 같은 주문번호·
+  같은 상품권 번호가 다시 옴, 카드 거절·한도 같은 끝난 거절 — 모두 그 자리에서 멈춘다(우회 없음).
+
 하네스 주문처리를 멈추는 일은 하지 않는다(보고만): samba-agent/PAUSE 파일은 ensure-order-harness.ps1 의 재기동만 막고,
 슬랙 '수집 중지'는 새 주문 수집만 멈춘다. 결제 승인은 폰 잠금(공용 → phone.lock)으로 하네스 폰 작업과 순서를 맞춘다.
 """
@@ -52,6 +62,8 @@ PAID_RESULTS = (buy.R_SUCCESS, buy.R_PAID)
 NOT_PAID_REST_S = 30.0  # 미결제 확인 뒤 다음 장까지 쉬는 초
 UNKNOWN_RECHECK_S = 120.0  # 확인불가 뒤 주문내역을 다시 읽기까지 기다리는 초
 MAX_FAIL_STREAK = 3  # 미결제가 연속 이만큼이면 멈춘다
+# --live-balance: 결제 안 된 시도까지 포함한 전체 시도 안전 상한 = max_count(결제 장수 상한) × 이 값
+LIVE_ATTEMPT_FACTOR = 3
 PROGRESS_PATH = buy.ROOT / 'output' / 'money_topup_fill_progress.jsonl'
 
 # pay 결과 분류
@@ -59,6 +71,16 @@ P_PAID = 'paid'  # 결제됨(주문번호 있음)
 P_NOT_PAID = 'not_paid'  # 결제 안 됨이 확인됨 — 다음 장으로
 P_UNKNOWN = 'unknown'  # 결제 여부 모름 — 주문내역 재판정
 P_BLOCKED = 'blocked'  # 결제를 시작도 못 하게 막힘(같은 날 기록 등) — 다시 해도 같으니 멈춘다
+
+# --live-balance 끝난 사유
+LIVE_GOAL = 'goal_complete'  # 어느 계정도 7만원이 더 안 들어간다
+LIVE_BUDGET = 'budget_exhausted'  # 결제 장수 상한(--max-count) 또는 시도 안전 상한에 닿았다 — 목표는 아직
+LIVE_FAILED = 'failed'  # 안전장치로 멈춤
+RESULT_BUDGET = '예산소진'
+EXIT_BUDGET = 3
+
+# 다시 해도 같은 '끝난 거절' — 미결제여도 다음 장으로 넘어가지 않고 멈춘다(--live-balance)
+TERMINAL_DECLINE_WORDS = ('한도', '거절', '거부', '거래정지', '거래 정지', '정지된 카드', 'declin', 'limit')
 
 
 # ───────────────────────── 순수 함수 ─────────────────────────
@@ -82,6 +104,34 @@ def plan_counts(
         out[acc] = n
         left -= n
     return out
+
+
+def valid_balance(v: object) -> bool:
+    """잔액으로 믿을 수 있는 값인가 — 0 이상의 정수만(bool·실수·문자열·None 은 아니다)."""
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def eligible_accounts(
+    balances: dict[str, int | None],
+    accounts: list[str],
+    target: int = TARGET_KRW,
+    amount: int = AMOUNT_KRW,
+) -> list[str]:
+    """7만원을 더해도 목표 이하인 계정(계정 순서대로). 잔액이 이상하면 넣지 않는다."""
+    out: list[str] = []
+    for acc in accounts:
+        v = balances.get(acc)
+        if valid_balance(v) and int(v) + amount <= target:  # type: ignore[arg-type]
+            out.append(acc)
+    return out
+
+
+def is_terminal_decline(summary: dict[str, Any]) -> bool:
+    """미결제 사유가 카드 거절·한도처럼 다시 해도 같은 것인가."""
+    text = ' '.join(
+        str(summary.get(k) or '') for k in ('reason', 'phone_detail')
+    ).lower()
+    return any(w.lower() in text for w in TERMINAL_DECLINE_WORDS)
 
 
 def parse_pay_summary(stdout: str) -> dict[str, Any]:
@@ -211,11 +261,17 @@ def append_progress(path: Path | None, entry: dict[str, Any]) -> None:
 # ───────────────────────── 실행 ─────────────────────────
 
 
-def run_pay(force: bool, send_via: str) -> dict[str, Any]:
-    """money_voucher_buy pay 1장(같은 프로세스). 요약 JSON 을 돌려준다."""
+def run_pay(force: bool, send_via: str, slack: bool | None = None) -> dict[str, Any]:
+    """money_voucher_buy pay 1장(같은 프로세스). 요약 JSON 을 돌려준다.
+
+    slack=False 면 안쪽 buy.main 에도 --no-slack 을 넘긴다(채우기가 슬랙을 끄면 장별 결제 알림도 끈다).
+    None·True 는 예전처럼 플래그 없이(buy 의 pay 기본=켜짐) 돈다.
+    """
     argv = ['--stage', 'pay', '--send-via', send_via]
     if force:
         argv.append('--force')
+    if slack is False:
+        argv.append('--no-slack')
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         rc = buy.main(argv)
@@ -255,6 +311,11 @@ class Filler:
     failures: list[dict[str, Any]] = field(default_factory=list)
     paid: int = 0
     stopped: str | None = None
+    # --live-balance: 매 결제 직전 잔액을 다시 읽어 계정을 고른다. max_count = 결제된 장수 상한(결제 안 된 시도는 안 셈)
+    live_balance: bool = False
+    attempts: int = 0
+    outcome: str | None = None
+    budget_reason: str = ''
 
     def stop(self, why: str) -> None:
         self.stopped = why
@@ -319,6 +380,8 @@ class Filler:
         return d
 
     def run(self) -> dict[str, Any]:
+        if self.live_balance:
+            return self._run_live()
         for acc in self.accounts:
             self.start_bal[acc] = self.reg.balance(acc)
         missing = [a for a in self.accounts if self.start_bal[a] is None]
@@ -415,9 +478,196 @@ class Filler:
                 )
         return self.summary(counts)
 
+    # ───────── --live-balance ─────────
+
+    def _read_balances(self) -> tuple[dict[str, int | None], list[str]]:
+        """두 계정 잔액을 새로 읽는다 → (잔액, 못 읽었거나 이상한 계정). 읽기 오류도 '못 읽음'으로."""
+        bals: dict[str, int | None] = {}
+        bad: list[str] = []
+        for acc in self.accounts:
+            try:
+                v = self.reg.balance(acc)
+            except Exception as e:  # noqa: BLE001 — 잔액을 모르면 멈춘다(fail closed)
+                log.warning('잔액 읽기 오류(%s): %s', acc, type(e).__name__)
+                v = None
+            if valid_balance(v):
+                bals[acc] = int(v)  # type: ignore[arg-type]
+            else:
+                bals[acc] = None
+                bad.append(acc)
+        return bals, bad
+
+    def _run_live(self) -> dict[str, Any]:
+        """매 결제 직전(등록 확인 뒤 포함) 잔액을 다시 읽어 채울 계정을 고른다. 상한은 결제된 장수 max_count(시도 안전 상한 × LIVE_ATTEMPT_FACTOR)."""
+        if self.max_count < 1:
+            self.stop('--live-balance 는 --max-count 양수(결제 장수 상한)가 필요')
+            return self._live_summary()
+        baseline_done = self.send_via == 'link'
+        confirmed_prev = False  # 직전 결제 장의 결제·등록·잔액을 확인했는가(→ 다음 pay --force)
+        streak = 0  # 연속 미결제 수
+        first = True
+        while True:
+            bals, bad = self._read_balances()
+            self.end_bal = dict(bals)
+            if first:
+                first = False
+                self.start_bal = dict(bals)
+                self.notify.post(
+                    '채우기 시작(잔액 실시간) — '
+                    + ', '.join(f'{a} {self._won(bals[a])}' for a in self.accounts)
+                    + f' (결제 최대 {self.max_count}장, '
+                    f'{buy.SEND_VIA.get(self.send_via, self.send_via)})'
+                )
+            if bad:
+                self.stop(f'잔액을 못 읽음·이상값: {", ".join(bad)}')
+                break
+            eligible = eligible_accounts(bals, self.accounts)
+            if not eligible:
+                self.outcome = LIVE_GOAL
+                break
+            # 상한은 '결제된 장수'(카드 총액 = 장수 × 7만원). 결제 안 된 시도는 세지 않는다(2026-12-01 사장님)
+            if self.paid >= self.max_count:
+                self.outcome = LIVE_BUDGET
+                self.budget_reason = (
+                    f'결제 장수 상한 {self.max_count}장({self.max_count * AMOUNT_KRW:,}원) 소진(목표 미달)'
+                )
+                self.notify.post(f'{self.budget_reason} — 목표 미달 계정: {", ".join(eligible)}')
+                break
+            if self.attempts >= self.max_count * LIVE_ATTEMPT_FACTOR:
+                self.outcome = LIVE_BUDGET
+                self.budget_reason = (
+                    f'결제 시도 안전 상한 {self.max_count * LIVE_ATTEMPT_FACTOR}번 소진(미결제 포함, 목표 미달)'
+                )
+                self.notify.post(f'{self.budget_reason} — 목표 미달 계정: {", ".join(eligible)}')
+                break
+            if not baseline_done:
+                # 방에 이미 있는 번호는 이번 결제 것이 아니다 — 기준으로 빼 둔다(끝 4자리만)
+                try:
+                    self.used |= {v.last4 for v in self.phone.read_all()}
+                except redeem.RedeemError as e:
+                    self.stop(f'시작 전 알림톡 번호 기준 읽기 실패: {e}')
+                    break
+                baseline_done = True
+            acc = eligible[0]
+            bal = int(bals[acc])  # type: ignore[arg-type]
+            self.attempts += 1
+            n = self.attempts
+            self.notify.post(f'{n}번째 결제 시작 → {acc} (잔액 {bal:,}원, 결제 {self.paid}/{self.max_count}장)')
+            ps = self.pay(confirmed_prev or self.force_first)
+            kind = classify_pay(ps)
+            order_no = str(ps['order_no']) if kind == P_PAID else None
+            if kind == P_UNKNOWN:
+                kind, order_no = self._settle_unknown(ps, n, acc)
+                if kind == P_UNKNOWN:
+                    d = self._fail(ps, acc, n, '확인불가')
+                    self.stop(f'{n}번째({acc}) 결제 여부 모름(재판정도 확인불가) — {failure_line(d)}')
+                    break
+            if kind == P_BLOCKED:
+                d = self._fail(ps, acc, n, '막힘')
+                self.stop(f'{n}번째({acc}) 결제 시작 전 막힘 — {failure_line(d)}')
+                break
+            if kind == P_NOT_PAID:
+                if is_terminal_decline(ps):
+                    d = self._fail(ps, acc, n, '거절·한도')
+                    self.stop(f'{n}번째({acc}) 카드 거절·한도 — {failure_line(d)}')
+                    break
+                streak += 1
+                d = self._fail(ps, acc, n, '미결제')
+                if streak >= self.max_fail_streak:
+                    self.stop(f'미결제 연속 {streak}번 — 마지막: {failure_line(d)}')
+                    break
+                self.notify.post(
+                    f'{n}번째({acc}) 미결제 확인 — {failure_line(d)} · '
+                    f'{int(self.not_paid_rest_s)}초 뒤 다음 시도(연속 {streak}/{self.max_fail_streak})'
+                )
+                self.sleep(self.not_paid_rest_s)
+                continue
+            # 결제됨
+            assert order_no is not None
+            if order_no in self.orders:
+                # 같은 주문번호가 또 왔다 — 이미 등록한 영수증일 수 있으니 등록하지 않고 멈춘다
+                self.progress(acc, order_no, '중복 주문번호', bal)
+                self.stop(f'{n}번째({acc}) 주문 {order_no} 이 이미 처리한 주문번호와 같음 — 중복 영수증')
+                break
+            streak = 0
+            self.orders.append(order_no)
+            self.paid += 1
+            confirmed_prev = False  # 이 장 등록·잔액까지 확인돼야 다음 장 --force
+            res = self._redeem(acc, order_no)
+            if self.send_via != 'link' and res.last4 and res.last4 in self.used:
+                self.progress(acc, order_no, '중복 상품권', res.after, reason=f'****-{res.last4}')
+                self.stop(f'{n}번째 주문 {order_no} — 상품권 ****-{res.last4} 이 이미 본 번호와 같음')
+                break
+            if res.last4:
+                self.used.add(res.last4)
+            if not res.ok:
+                self.progress(acc, order_no, f'등록 {res.result}', res.after, reason=res.reason[:200])
+                self.stop(f'{n}번째 주문 {order_no} 결제됨, {acc} 등록 {res.result}: {res.reason}')
+                break
+            if not (
+                valid_balance(res.before)
+                and valid_balance(res.after)
+                and int(res.after) - int(res.before) == AMOUNT_KRW  # type: ignore[arg-type]
+            ):
+                self.progress(acc, order_no, '등록 확인 불충분', res.after)
+                self.stop(
+                    f'{n}번째 주문 {order_no} — {acc} 등록 전후 잔액 '
+                    f'{self._won(res.before)} → {self._won(res.after)} 로 7만원 증가 확인 안 됨'
+                )
+                break
+            self.end_bal[acc] = int(res.after)  # type: ignore[arg-type]
+            confirmed_prev = True
+            self.progress(acc, order_no, '완료', res.after)
+            tail = f'상품권 ****-{res.last4}' if res.last4 else '링크 상품권'
+            self.notify.post(
+                f'{n}번째 완료(결제 {self.paid}/{self.max_count}장) ✅ 주문 {order_no} · {tail} → {acc} · '
+                f'잔액 {int(res.after):,}원'  # type: ignore[arg-type]
+            )
+            # 다음 바퀴 첫머리에서 두 계정 잔액을 다시 읽는다
+        return self._live_summary()
+
+    def _live_summary(self) -> dict[str, Any]:
+        if self.stopped:
+            result, kind = '중단', LIVE_FAILED
+        elif self.outcome == LIVE_BUDGET:
+            result, kind = RESULT_BUDGET, LIVE_BUDGET
+        else:
+            result, kind = '완료', LIVE_GOAL
+        reason = self.stopped or (
+            (self.budget_reason or f'결제 장수 상한 {self.max_count}장 소진(목표 미달)')
+            if kind == LIVE_BUDGET
+            else ''
+        )
+        head = {'중단': '중단', RESULT_BUDGET: '상한 소진', '완료': '끝(목표 도달)'}[result]
+        self.notify.post(
+            head
+            + ' — '
+            + ', '.join(
+                f'{a} {self._won(self.start_bal.get(a))} → {self._won(self.end_bal.get(a))}'
+                for a in self.accounts
+            )
+            + f' · 시도 {self.attempts}번 · 결제 {self.paid}/{self.max_count}장'
+            + (f' · 주문 {", ".join(self.orders)}' if self.orders else '')
+            + (f' · 실패 {len(self.failures)}장' if self.failures else '')
+        )
+        return {
+            'result': result,
+            'stop_kind': kind,
+            'reason': reason,
+            'send_via': self.send_via,
+            'live_balance': True,
+            'max_count': self.max_count,
+            'attempts': self.attempts,
+            'start_balance': self.start_bal,
+            'end_balance': self.end_bal,
+            'paid': self.paid,
+            'orders': self.orders,
+            'failures': self.failures,
+        }
+
     @staticmethod
     def _won(v: int | None) -> str:
-        return f'{v:,}원' if v is not None else '?'
+        return f'{v:,}원' if valid_balance(v) else '?'
 
     def summary(self, counts: dict[str, int]) -> dict[str, Any]:
         line = (
@@ -506,7 +756,17 @@ def phone_campaign(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description='무신사머니 두 계정을 200만원까지 7만원권으로 채운다')
-    ap.add_argument('--max-count', type=int, default=DEFAULT_MAX_COUNT, help='이번 실행 최대 장수')
+    ap.add_argument(
+        '--max-count',
+        type=int,
+        default=None,
+        help=f'이번 실행 최대 장수(기본 {DEFAULT_MAX_COUNT}). --live-balance 면 필수·양수, 결제된 장수 상한(결제 안 된 시도는 안 셈)',
+    )
+    ap.add_argument(
+        '--live-balance',
+        action='store_true',
+        help='매 결제 직전(등록 확인 뒤 포함) 두 계정 잔액을 다시 읽어 7만원이 들어가는 계정을 고른다',
+    )
     ap.add_argument('--accounts', default=','.join(DEFAULT_ACCOUNTS), help='쉼표로(순서대로)')
     ap.add_argument('--plan', action='store_true', help='잔액만 읽어 계획 출력(결제 안 함)')
     ap.add_argument(
@@ -543,6 +803,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    if a.live_balance:
+        # 결제 장수 상한(카드 총액 상한)이 반드시 사람이 준 값이어야 한다(기본값으로 돌지 않는다)
+        if a.max_count is None or a.max_count < 1:
+            print(
+                json.dumps(
+                    {
+                        'result': '중단',
+                        'reason': '--live-balance 는 --max-count 양수(결제 장수 상한)를 직접 줘야 함',
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+        max_count = a.max_count
+    else:
+        max_count = DEFAULT_MAX_COUNT if a.max_count is None else max(0, a.max_count)
     if a.phone and a.phone.strip():
         # 이 프로세스의 모든 폰 작업(결제 승인·번호 읽기·카톡 깨우기·폰 잠금)이 이 값을 본다 — ssg_gift_accept.pay_phone
         os.environ['SAMBA_PAY_PHONE'] = a.phone.strip()
@@ -569,7 +845,7 @@ def main(argv: list[str] | None = None) -> int:
         with redeem.window_session(slack) as (reg, notify):
             if a.plan:
                 bals = {acc: reg.balance(acc) for acc in accounts}
-                counts = plan_counts(bals, accounts, a.max_count)
+                counts = plan_counts(bals, accounts, max_count)
                 block = buy.preflight(
                     buy.load_state(buy.STATE_PATH), buy.now_kst().date().isoformat(), force=False
                 )
@@ -602,8 +878,9 @@ def main(argv: list[str] | None = None) -> int:
                 phone=phone,
                 notify=notify,
                 accounts=accounts,
-                max_count=max(0, a.max_count),
-                pay=lambda force: run_pay(force, a.send_via),
+                max_count=max_count,
+                live_balance=a.live_balance,
+                pay=lambda force: run_pay(force, a.send_via, slack=slack),
                 send_via=a.send_via,
                 rejudge=lambda ps: rejudge_by_history(ps, reg.voucher_orders),
                 force_first=a.force_first,
@@ -636,7 +913,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 5
     print(json.dumps(out, ensure_ascii=False))
-    return 0 if out['result'] == '완료' else 4
+    if out['result'] == '완료':
+        return 0
+    return EXIT_BUDGET if out['result'] == RESULT_BUDGET else 4
 
 
 if __name__ == '__main__':

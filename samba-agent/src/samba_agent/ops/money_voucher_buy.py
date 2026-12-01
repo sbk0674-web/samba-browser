@@ -3,13 +3,16 @@
 사장님 지시(2026-11-30). 실행: `bash tmp/mvb/py.sh -m samba_agent.ops.money_voucher_buy --stage <checkout|popup|pay>`
 
 - 전용 창(X-Samba-Window: money-topup)·전용 레인(X-Samba-Lane: money-topup)에서만 일한다 — 주문처리 창에 탭을 만들지 않는다.
-- 결제하기 뒤 헥토파이낸셜(settlebank) 결제창이 뜨면 카드 승인 전이라 결제 안 된 것 → 창을 닫고 주문서부터 다시(최대 5회).
+- 결제하기 뒤 헥토파이낸셜(settlebank) 결제창이 뜨면 카드 승인 전이라 결제 안 된 것 → 창을 닫고 같은 주문서 탭을
+  다시 확인(같은 탭·주소·금액·결제창 없음)한 뒤 결제하기를 다시(최대 5회). 거절·한도 안내·불확실한 상태면 다시 누르지 않는다.
 - 롯데카드 창(sps.lottecard.co.kr)만 뜨면 로카페이 숫자코드 → phone_approve_payment(lottecard) → [결제 완료].
 - 승인 단계에 들어간 뒤 결과를 모르면 절대 다시 결제하지 않는다 — 상품권 주문내역을 읽어 결제됨/안됨/확인불가로 남긴다.
 - 결제 비밀번호는 다루지 않는다(폰 앱의 키마스터가 넣는다). 숫자코드는 stdout·상태 파일에 남기지 않는다.
-- 로카페이 카드는 --card(기본 SKYPASS롯데 플래티넘 체크카드 7053 — 사장님: 무신사머니는 스카이패스 카드)로 고른다.
+- 로카페이 카드는 --card(기본 SKYPASS롯데 플래티넘 체크카드 — 사장님: 무신사머니는 스카이패스 카드)로 고른다.
+  끝 4자리는 폰마다 달라 이름만 쓴다(앱이 이름으로 고른다, 2026-12-01).
+- 폰은 환경변수 SAMBA_PAY_PHONE(상품권 채우기 --phone 이 넣는다), 없으면 임성희폰 — 잠금·디지로카 끄기·승인 모두 그 폰.
   결제 비밀번호는 --vault-provider(기본 other = 키마스터 롯데카드 계정의 결제 수단 '기타' = SKYPASS 카드) 항목 것을 쓴다.
-- pay 단계는 승인 직전에 임성희폰 잠금(공용 phone-locks → 하네스 phone.lock)을 잡는다. 못 잡으면 결제하지 않고 중단.
+- pay 단계는 승인 직전에 결제 폰 잠금(공용 phone-locks → 하네스 phone.lock)을 잡는다. 못 잡으면 결제하지 않고 중단.
 - --dry-run-digits N: 결제 비밀번호를 N자리만 누르고 취소한다(결제 안 함) — 결과 '시험(결제 안 함)', 중복 방지 기록에 성공으로 남기지 않는다.
 - 받는 분 이름·번호는 옵션 또는 환경변수 SAMBA_VOUCHER_RECIPIENT_NAME / SAMBA_VOUCHER_RECIPIENT_PHONE(옵션 우선).
 """
@@ -61,6 +64,7 @@ BUSY_TRIES = 180
 POPUP_WAIT_S = 20.0
 DEFAULT_MAX_RETRIES = 5
 COMPLETE_WAIT_S = 40.0  # 폰 승인 'ok' 뒤 주문 완료 화면을 기다리는 시간
+POPUP_CLOSE_WAIT_S = 15.0  # 헥토 창을 닫은 뒤 결제창이 실제로 사라질 때까지 기다리는 최대 초(2026-12-01)
 STATE_KEEP = 50
 
 TOOLS = ('run_js', 'list_tabs', 'close_tab', 'switch_tab', 'phone_approve_payment')
@@ -83,9 +87,10 @@ R_NOT_PAID = '안됨'
 R_UNKNOWN = '확인불가'
 R_DRY_RUN = '시험(결제 안 함)'
 
-# 로카페이에서 고를 카드(사장님 2026-11-30: 무신사머니는 스카이패스 카드). 앱이 공백 무시 부분 일치로 맞춘다
-DEFAULT_CARD = 'SKYPASS롯데 플래티넘 체크카드 7053'
-# 키마스터 롯데카드 계정의 결제 수단 항목 — 'other'(기타) = SKYPASS 7053, 'lottecard' = LOCA 1832(사장님 2026-11-30)
+# 로카페이에서 고를 카드(사장님 2026-11-30: 무신사머니는 스카이패스 카드). 앱이 공백 무시 부분 일치로 맞춘다.
+# 끝 4자리는 폰마다 달라(임성희폰 7053·서병기폰 0865, 2026-12-01) 이름만 적는다 — 앱이 이름으로 고른다
+DEFAULT_CARD = 'SKYPASS롯데 플래티넘 체크카드'
+# 키마스터 롯데카드 계정의 결제 수단 항목 — 'other'(기타) = SKYPASS 카드, 'lottecard' = LOCA Professional(사장님 2026-11-30)
 VAULT_PROVIDERS = ('other', 'lottecard')
 DEFAULT_VAULT_PROVIDER = 'other'
 # 받는 분 이름·휴대폰 환경변수(옵션이 우선) — 값은 로그·슬랙에 남기지 않는다
@@ -266,6 +271,81 @@ def decide_after_popup(kind: str, attempt: int, max_retries: int) -> str:
     if kind == 'hecto':
         return 'retry' if attempt < max_retries else 'give_up'
     return 'abort'
+
+
+# 결제창·주문서 안내창에 이 말이 보이면 거절·한도·제한 안내 — 같은 주문서로 다시 누르지 않는다(결과 모름도 포함)
+REFUSAL_PATTERNS = (
+    '거절',
+    '거부',
+    'declined',
+    '승인 불가',
+    '승인불가',
+    '한도 초과',
+    '한도를 초과',
+    '한도초과',
+    '구매 한도',
+    '구매한도',
+    '결제 한도',
+    '구매 제한',
+    '결제 제한',
+    '이용 제한',
+    '결제할 수 없',
+    '구매할 수 없',
+    '결제가 불가',
+    '구매가 불가',
+)
+
+
+def refusal_notices(texts: Iterable[str]) -> list[str]:
+    """거절·한도·제한 안내 조각(앞뒤 20자). 없으면 빈 목록. 값은 호출하는 쪽이 가린다."""
+    out: list[str] = []
+    for t in texts:
+        flat = re.sub(r'\s+', ' ', str(t or ''))
+        low = flat.lower()
+        for w in REFUSAL_PATTERNS:
+            i = low.find(w.lower())
+            if i >= 0:
+                out.append(flat[max(0, i - 20) : i + len(w) + 20].strip())
+                break
+    return out
+
+
+def popup_refusals(popups: Iterable[dict[str, Any]], warn: Iterable[str]) -> list[str]:
+    """결제창(제목·본문)과 주문서 안내 문구 중 거절·한도 안내."""
+    texts = [f'{p.get("title") or ""} {p.get("text") or ""}' for p in popups]
+    return refusal_notices([*texts, *warn])
+
+
+# 같은 주문서로 다시 누르기 전에 바뀌면 안 되는 값
+_SAME_FIELDS = ('amount', 'qty', 'pay_button_amount', 'card', 'installment', 'send_via')
+
+
+def same_checkout_problems(validated: OrderForm, tab: str | None, snap: dict[str, Any]) -> list[str]:
+    """헥토 창을 닫은 뒤 같은 주문서 탭을 다시 읽은 결과(snap)가 처음 검증한 주문서와 같은가.
+
+    비었으면 같은 탭으로 결제하기를 다시 눌러도 된다. 하나라도 있으면 상태가 불확실 — 다시 누르지 않는다.
+    """
+    if not tab:
+        return ['주문서 탭을 모름']
+    if not snap.get('ok'):
+        return [f'주문서 다시 읽기 실패: {snap.get("why") or "알 수 없음"}']
+    bad: list[str] = []
+    if str(snap.get('tab') or '') != tab:
+        bad.append('다른 탭을 읽음')
+    pops = [p for p in snap.get('popups') or [] if isinstance(p, dict)]
+    if pops:
+        bad.append(f'결제창 {len(pops)}개가 아직 열려 있음')
+    now = parse_order_form(str(snap.get('url') or ''), str(snap.get('tree') or ''), str(snap.get('text') or ''))
+    if now.url != validated.url:
+        bad.append('주문서 주소가 바뀜')
+    bad += check_order_form(now)
+    bad += required_input_problems(now)
+    for name in _SAME_FIELDS:
+        old, new = getattr(validated, name), getattr(now, name)
+        if old != new:
+            bad.append(f'{name} 바뀜({old!r} → {new!r})')
+    bad += [f'안내: {n}' for n in refusal_notices([str(snap.get('notice') or '')])]
+    return bad
 
 
 def parse_left_seconds(left: str | None) -> int | None:
@@ -662,6 +742,27 @@ const warn = (tx.match(/[^.!?]{0,40}(입력|선택|동의|확인)해\s*주세요
 return JSON.stringify({popups:out, url:String(await page.url()), warn})
 '''
 
+# 헥토 창을 닫은 뒤 같은 주문서 탭을 다시 읽는다 — 탭이 그대로인지·남은 결제창·주문서 값·안내창 문구.
+# 아무것도 누르지 않는다(읽기만). 요소 목록은 _FORM_JS 와 같은 모양(개인정보 값은 비었는지만)
+_RECHECK_JS = r'''
+const TAB = __TAB__
+const L = await tabs.list()
+const pops = L.filter(t => t.kind === 'popup').map(t => ({id:String(t.id), url:String(t.url||''), title:String(t.title||'')}))
+if (!L.some(t => String(t.id) === TAB && t.kind !== 'popup')) return JSON.stringify({ok:false, why:'주문서 탭 없음', popups:pops})
+await tabs.switch(TAB)
+const tr = String((await page.get({interactive:1})).tree||'')
+const lines = tr.split('\n').filter(l => /^\[\d+\] (radio|textbox|button|checkbox|clickable "롯데카드")/.test(l))
+  .map(l => l.replace(/(name=\w+) value="([^"]*)"/, (m, a, v) => a + (v ? ' filled' : ' empty')))
+  .map(l => /textbox "축하/.test(l) ? '' : l)
+const text = (String((await page.get({})).tree||'').split('PAGE TEXT:')[1]||'').replace(/\s+/g, ' ')
+const i = text.indexOf('주문 상품')
+let dlg = ''
+try { dlg = (String((await page.get({selector:'[role="dialog"],[role="alertdialog"],[aria-modal="true"]'})).tree||'').split('PAGE TEXT:')[1]||'').replace(/\s+/g, ' ').slice(0, 400) } catch(e) {}
+const warn = (text.match(/[^.!?]{0,40}(입력|선택|동의|확인)해\s*주세요[^.!?]{0,20}/g) || []).slice(0, 3)
+return JSON.stringify({ok:true, tab:TAB, url:String(await page.url()), tree:lines.join('\n'),
+  text: i >= 0 ? text.slice(i, i + 400) : '', notice: [dlg, ...warn].join(' / '), popups:pops})
+'''
+
 # 주문 완료 확인 — 주문서 탭 주소·본문에서 주문번호와 금액
 _DONE_CHECK_JS = r'''
 try { await tabs.switch(__TAB__) } catch(e) { return JSON.stringify({gone:true}) }
@@ -836,7 +937,8 @@ class PhoneLocks:
 
 
 def force_stop_lcac(serial_want: str | None = None, adb: str | None = None) -> str:
-    """임성희폰 디지로카 앱을 끈다(다음 승인 때 새로 뜨게). 실패해도 결제 흐름은 멈추지 않는다 — 결과 한 줄을 돌려준다."""
+    """결제 폰(SAMBA_PAY_PHONE, 없으면 임성희폰)의 디지로카 앱을 끈다(다음 승인 때 새로 뜨게).
+    실패해도 결제 흐름은 멈추지 않는다 — 결과 한 줄을 돌려준다."""
     import subprocess
 
     from samba_agent.ops.ssg_gift_accept import (
@@ -850,7 +952,7 @@ def force_stop_lcac(serial_want: str | None = None, adb: str | None = None) -> s
     want = serial_want or os.environ.get('SAMBA_PAY_PHONE') or DEFAULT_PHONE
     serial = find_phone_serial(adb_path, want)
     if serial is None:
-        log.warning('디지로카 끄기 생략 — 임성희폰을 adb 에서 못 찾음')
+        log.warning('디지로카 끄기 생략 — 결제 폰 %s 을 adb 에서 못 찾음', want)
         return '폰 못 찾음'
     try:
         done = subprocess.run(
@@ -908,6 +1010,28 @@ class Runner:
                     self.bridge.call('close_tab', id=str(t['id']))
                     n += 1
         return n
+
+    def wait_popups_closed(self, timeout_s: float = POPUP_CLOSE_WAIT_S) -> bool:
+        """헥토 창을 닫은 뒤 결제창이 실제로 다 사라질 때까지 기다린다(1초마다 확인, 남았으면 다시 닫기).
+
+        2026-12-01 실기: 롯데카드+헥토 창 2개를 닫아도 2초 안에 안 사라져 같은 주문서 재확인이 매번
+        '결제창 2개가 아직 열려 있음'으로 중단됐다(실행이 끝날 때 close_all 로는 닫혔다 — 닫힘이 느릴 뿐).
+        다 사라지면 True. 시간 안에 안 사라지면 False — 재확인이 그대로 중단한다(다시 누르지 않음).
+        """
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                left = [
+                    t for t in _json_list(self.bridge.call('list_tabs').result) if t.get('kind') == 'popup'
+                ]
+            except BridgeError:
+                left = [{}]  # 목록을 못 읽으면 남은 것으로 본다(재확인이 판정)
+            if not left:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(1.0)
+            self.close_popups()
 
     def close_all(self) -> int:
         """이 레인(=이 실행)의 탭·팝업을 모두 닫는다. 팝업 먼저."""
@@ -992,12 +1116,32 @@ class Runner:
             kind = 'unknown'
         return kind, popups, warn
 
+    def recheck_same_checkout(self, validated: OrderForm) -> None:
+        """헥토 창을 닫은 뒤 같은 주문서 탭이 그대로인지 확인한다. 하나라도 다르면 Abort(다시 누르지 않는다)."""
+        try:
+            snap = self.js(_js(_RECHECK_JS, TAB=self.tab))
+        except BridgeError as e:
+            raise Abort(f'주문서 다시 확인 실패(상태 모름): {type(e).__name__}') from e
+        bad = same_checkout_problems(validated, self.tab, snap)
+        if bad:
+            raise Abort('같은 주문서 재확인 실패 — 다시 누르지 않음: ' + mask_text('; '.join(bad))[:200])
+
     def attempt_loop(self) -> str:
-        """2~3번 반복. 'lottecard' 로 끝나면 롯데카드 창이 열린 채 돌아온다(pay 단계용)."""
+        """헥토 창이면 최대 max_retries 번까지 같은 주문서 탭에서 결제하기를 다시 누른다.
+
+        주문서는 처음 한 번만 열고 검증한다. 헥토 창(카드 승인 전)은 닫고, 같은 탭·같은 주문서·같은 금액이고
+        결제창이 하나도 안 남았을 때만 다시 누른다. 거절·한도 안내나 불확실한 상태면 다시 누르지 않고 중단.
+        'lottecard' 로 끝나면 롯데카드 창이 열린 채 돌아온다(pay 단계용).
+        """
         hecto = 0
+        validated: OrderForm | None = None
         for attempt in range(1, self.max_retries + 1):
-            self.save(attempts=attempt, step='checkout')
-            self.open_checkout()
+            if validated is None:
+                self.save(attempts=attempt, step='checkout')
+                validated = self.open_checkout()
+            else:
+                self.save(attempts=attempt, step='recheck')
+                self.recheck_same_checkout(validated)
             self.save(step='pay_click')
             kind, popups, warn = self.click_pay_and_classify()
             self.summary['popup_kind'] = kind
@@ -1010,14 +1154,20 @@ class Runner:
                 hecto += 1
                 self.save(hecto=hecto)
                 self.summary['hecto'] = hecto
-                self.notify.post(f'헥토 결제창 {hecto}회(시도 {attempt}/{self.max_retries}) — 창 닫고 다시')
+                refused = popup_refusals(popups, warn)
+                if refused:
+                    # 거절·한도 안내는 다시 눌러도 같다 — 창은 닫되(승인 전) 다시 누르지 않는다
+                    self.close_popups()
+                    raise Abort('결제창 거절·한도 안내 — 다시 누르지 않음: ' + mask_text(' / '.join(refused))[:160])
+                self.notify.post(f'헥토 결제창 {hecto}회(시도 {attempt}/{self.max_retries}) — 창 닫고 같은 주문서로 다시')
             if action == 'proceed':
                 return 'lottecard'
-            # 롯데카드 경로가 아니면 결제창을 모두 닫는다(카드 승인 전이라 결제 안 됨)
+            # 롯데카드 경로가 아니면 결제창을 모두 닫는다(카드 승인 전이라 결제 안 됨). 주문서 탭은 남긴다
             self.close_popups()
             if action == 'retry':
-                self.close_all()
                 time.sleep(2)
+                # 닫은 결제창이 실제로 사라질 때까지 기다린 뒤 같은 주문서를 재확인한다(2026-12-01)
+                self.wait_popups_closed()
                 continue
             if action == 'give_up':
                 return 'hecto_only'
@@ -1260,12 +1410,14 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=f'받는 분 휴대폰(연락처로 보내기만, 숫자만, 없으면 환경변수 {ENV_RECIPIENT_PHONE})',
     )
-    ap.add_argument('--card', default=DEFAULT_CARD, help='로카페이에서 고를 카드(이름·끝 4자리 일부)')
+    ap.add_argument(
+        '--card', default=DEFAULT_CARD, help='로카페이에서 고를 카드 이름(끝 4자리는 폰마다 달라 붙여도 이름으로 맞춘다)'
+    )
     ap.add_argument(
         '--vault-provider',
         choices=VAULT_PROVIDERS,
         default=DEFAULT_VAULT_PROVIDER,
-        help="결제 비밀번호를 읽을 키마스터 결제 수단 항목(other = '기타' = SKYPASS 카드, lottecard = LOCA 1832)",
+        help="결제 비밀번호를 읽을 키마스터 결제 수단 항목(other = '기타' = SKYPASS 카드, lottecard = LOCA Professional)",
     )
     ap.add_argument(
         '--dry-run-digits',

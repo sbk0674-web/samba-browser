@@ -474,3 +474,351 @@ def test_main_requires_recipient_env(monkeypatch, capsys):
 
 def test_main_rejects_unknown_account(capsys):
     assert f.main(['--accounts', 'edelvise06,nobody', '--plan']) == 2
+
+
+# ─── --live-balance(잔액 실시간) ───
+
+
+class LiveReg(Reg):
+    """잔액 읽기를 공용 기록(log)에 남긴다 — 결제 직전마다 두 계정을 다시 읽었는지 본다."""
+
+    def __init__(self, bals: dict, log: list) -> None:
+        super().__init__(bals)
+        self.log = log
+
+    def balance(self, acc: str):  # type: ignore[no-untyped-def]
+        self.log.append(('bal', acc))
+        return self.bals.get(acc)
+
+
+def _live(
+    tmp_path: Path,
+    bals: dict,
+    pays: list,
+    redeems: list,
+    max_count: int = 10,
+    after_redeem=None,  # type: ignore[no-untyped-def]
+    redeem_override=None,  # type: ignore[no-untyped-def]
+    **kw,
+) -> tuple:  # type: ignore[no-untyped-def]
+    """--live-balance Filler(링크 방식 기본). after_redeem(n, reg) 로 등록 뒤 다른 결제의 잔액 변화를 흉내 낸다."""
+    log: list = []
+    reg = LiveReg(bals, log)
+    sc = Script(reg, pays, redeems)
+    note = Note()
+
+    def pay(force: bool) -> dict:
+        log.append(('pay',))
+        return sc.pay(force)
+
+    def redeem_link(reg_, acc, order_no, **k):  # type: ignore[no-untyped-def]
+        if redeem_override is not None:
+            sc.link_orders.append((acc, order_no))
+            out = redeem_override(reg_, acc, order_no)
+        else:
+            out = sc.redeem_link(reg_, acc, order_no, **k)
+        if after_redeem is not None:
+            after_redeem(len(sc.link_orders), reg_)
+        return out
+
+    kw.setdefault('send_via', 'link')
+    kw.setdefault('progress_path', tmp_path / 'progress.jsonl')
+    kw.setdefault('sleep', sc.slept.append)
+    fl = f.Filler(
+        reg=reg,
+        phone=kw.pop('phone', None),
+        notify=note,
+        accounts=list(bals),
+        max_count=max_count,
+        pay=pay,
+        redeem_fn=sc.redeem,
+        redeem_link_fn=redeem_link,
+        state_path=tmp_path / 'st.json',
+        live_balance=True,
+        **kw,
+    )
+    return fl, sc, note, log
+
+
+def test_live_pure_helpers():
+    assert f.valid_balance(0) and f.valid_balance(1_930_000)
+    for bad in (None, -1, True, False, 1.5, '1000000'):
+        assert not f.valid_balance(bad)
+    acc = ['edelvise06', 'cannonfort']
+    assert f.eligible_accounts({'edelvise06': 1_930_000, 'cannonfort': 1_930_001}, acc) == ['edelvise06']
+    assert f.eligible_accounts({'edelvise06': 2_000_000, 'cannonfort': 0}, acc) == ['cannonfort']
+    assert f.eligible_accounts({'edelvise06': None, 'cannonfort': -5}, acc) == []
+    assert f.is_terminal_decline({'reason': '카드 한도 초과'})
+    assert f.is_terminal_decline({'phone_detail': 'Card DECLINED'})
+    assert not f.is_terminal_decline(NOT_PAID)  # 사람 입력 시간 만료는 다시 해 볼 수 있다
+
+
+def test_live_cross_account_decrease_refills_and_rereads_before_each_pay(tmp_path: Path):
+    # 1장째 edelvise06 을 채운 뒤 cannonfort 가 다른 결제로 7만원 줄고, 2장째 뒤 edelvise06 이 10만원 준다
+    def spend(n: int, reg: Reg) -> None:
+        if n == 1:
+            reg.bals['cannonfort'] -= 70_000
+        if n == 2:
+            reg.bals['edelvise06'] -= 100_000
+
+    fl, sc, note, log = _live(
+        tmp_path,
+        {'edelvise06': 1_930_000, 'cannonfort': 2_000_000},
+        [_paid(1), _paid(2), _paid(3)],
+        ['ok', 'ok', 'ok'],
+        max_count=5,
+        after_redeem=spend,
+    )
+    out = fl.run()
+    assert out['result'] == '완료' and out['stop_kind'] == f.LIVE_GOAL
+    assert out['attempts'] == 3 and out['paid'] == 3
+    assert [a for a, _ in sc.link_orders] == ['edelvise06', 'cannonfort', 'edelvise06']
+    assert out['end_balance'] == {'edelvise06': 1_970_000, 'cannonfort': 2_000_000}
+    # 결제마다 바로 앞에서 두 계정 잔액을 새로 읽었다(등록 확인 뒤 포함)
+    for i, e in enumerate(log):
+        if e == ('pay',):
+            assert log[i - 2 : i] == [('bal', 'edelvise06'), ('bal', 'cannonfort')]
+    # 끝에도 다시 읽어 목표 도달을 확인했다
+    assert log[-2:] == [('bal', 'edelvise06'), ('bal', 'cannonfort')]
+    assert sc.forces == [False, True, True]
+    assert not any('⛔' in p for p in note.posts)
+
+
+def test_live_budget_exhausted_is_not_goal_complete(tmp_path: Path):
+    fl, sc, note, _ = _live(
+        tmp_path, {'edelvise06': 1_000_000}, [_paid(1), _paid(2), _paid(3)], ['ok'] * 3, max_count=2
+    )
+    out = fl.run()
+    assert out['result'] == f.RESULT_BUDGET and out['stop_kind'] == f.LIVE_BUDGET
+    assert out['result'] != '완료' and out['attempts'] == 2 and len(sc.forces) == 2
+    assert out['end_balance'] == {'edelvise06': 1_140_000}
+    assert '소진' in out['reason'] and not any('⛔' in p for p in note.posts)
+
+
+def test_live_budget_counts_paid_only_not_unpaid_attempts(tmp_path: Path):
+    # 2026-12-01 사장님 "목표까지 채우도록": 결제 안 된 시도(헥토·폰 승인 실패)는 상한에 세지 않는다
+    fl, sc, _, _ = _live(
+        tmp_path, {'edelvise06': 1_000_000}, [NOT_PAID, NOT_PAID, _paid(1), _paid(2)], ['ok'] * 2, max_count=1
+    )
+    out = fl.run()
+    assert out['stop_kind'] == f.LIVE_BUDGET and out['attempts'] == 3 and out['paid'] == 1
+    assert len(sc.forces) == 3  # 미결제 2번 뒤 결제 1장 — 결제 장수 상한 1장에서 멈춘다(2장째 안 삼)
+    assert '결제 장수 상한 1장(70,000원)' in out['reason']
+
+
+def test_live_attempt_safety_cap_stops_endless_unpaid(tmp_path: Path):
+    # 결제 안 된 시도만 계속되면 시도 안전 상한(max_count × LIVE_ATTEMPT_FACTOR)에서 멈춘다
+    cap = 2 * f.LIVE_ATTEMPT_FACTOR
+    pays = [NOT_PAID, NOT_PAID, _paid(1)] + [NOT_PAID] * (cap + 5)
+    fl, sc, _, _ = _live(tmp_path, {'edelvise06': 1_000_000}, pays, ['ok'], max_count=2, max_fail_streak=100)
+    out = fl.run()
+    assert out['stop_kind'] == f.LIVE_BUDGET and out['attempts'] == cap and out['paid'] == 1
+    assert len(sc.forces) == cap and '안전 상한' in out['reason']
+
+
+def test_live_goal_already_complete_pays_nothing(tmp_path: Path):
+    fl, sc, _, _ = _live(tmp_path, {'edelvise06': 2_000_000, 'cannonfort': 1_930_001}, [], [])
+    out = fl.run()
+    assert out['result'] == '완료' and out['stop_kind'] == f.LIVE_GOAL and sc.forces == []
+
+
+def test_live_requires_positive_budget(tmp_path: Path):
+    for mc in (0, -3):
+        fl, sc, _, _ = _live(tmp_path, {'edelvise06': 1_000_000}, [_paid(1)], ['ok'], max_count=mc)
+        out = fl.run()
+        assert out['result'] == '중단' and out['stop_kind'] == f.LIVE_FAILED and sc.forces == []
+
+
+def test_live_stops_on_invalid_balance_before_paying(tmp_path: Path):
+    for bad in (None, -1, True, 1.5, '1000000'):
+        fl, sc, _, _ = _live(tmp_path, {'edelvise06': 1_000_000, 'cannonfort': bad}, [_paid(1)], ['ok'])
+        out = fl.run()
+        assert out['result'] == '중단' and 'cannonfort' in out['reason'] and sc.forces == []
+
+
+def test_live_stops_when_balance_read_raises(tmp_path: Path):
+    fl, sc, _, _ = _live(tmp_path, {'edelvise06': 1_000_000}, [_paid(1)], ['ok'])
+
+    def boom(acc: str):  # type: ignore[no-untyped-def]
+        raise RuntimeError('창 없음')
+
+    fl.reg.balance = boom  # type: ignore[method-assign]
+    out = fl.run()
+    assert out['result'] == '중단' and sc.forces == []
+
+
+def test_live_stops_when_balance_missing_after_redemption(tmp_path: Path):
+    def lose(n: int, reg: Reg) -> None:
+        reg.bals['cannonfort'] = None
+
+    fl, sc, _, _ = _live(
+        tmp_path,
+        {'edelvise06': 1_860_000, 'cannonfort': 1_000_000},
+        [_paid(1), _paid(2)],
+        ['ok', 'ok'],
+        after_redeem=lose,
+    )
+    out = fl.run()
+    assert out['result'] == '중단' and out['paid'] == 1 and len(sc.forces) == 1
+
+
+def test_live_stops_on_uncertain_payment(tmp_path: Path):
+    fl, sc, _, _ = _live(tmp_path, {'edelvise06': 1_000_000}, [{'result': buy.R_UNKNOWN}, _paid(1)], ['ok'])
+    out = fl.run()
+    assert out['result'] == '중단' and '확인불가' in out['reason'] and len(sc.forces) == 1
+
+
+def test_live_stops_on_preflight_block(tmp_path: Path):
+    fl, sc, _, _ = _live(tmp_path, {'edelvise06': 1_000_000}, [_abort('preflight'), _paid(1)], ['ok'])
+    out = fl.run()
+    assert out['result'] == '중단' and '막힘' in out['reason'] and len(sc.forces) == 1
+
+
+def test_live_stops_on_uncertain_redemption(tmp_path: Path):
+    for kind in ('fail', 'mismatch'):
+        fl, sc, _, _ = _live(tmp_path, {'edelvise06': 1_000_000}, [_paid(1), _paid(2)], [kind])
+        out = fl.run()
+        assert out['result'] == '중단' and out['paid'] == 1 and len(sc.forces) == 1
+
+
+def test_live_stops_when_redeem_ok_but_increase_not_70000(tmp_path: Path):
+    def weird(reg, acc, order_no):  # type: ignore[no-untyped-def]
+        b = reg.bals[acc]
+        return r.RedeemResult(True, r.R_REDEEMED, 'ok', before=b, after=b + 10_000, submitted=True)
+
+    fl, sc, _, _ = _live(
+        tmp_path, {'edelvise06': 1_000_000}, [_paid(1), _paid(2)], [], redeem_override=weird
+    )
+    out = fl.run()
+    assert out['result'] == '중단' and '7만원' in out['reason'] and len(sc.forces) == 1
+
+
+def test_live_stops_on_duplicate_order_receipt(tmp_path: Path):
+    fl, sc, _, _ = _live(tmp_path, {'edelvise06': 1_000_000}, [_paid(1), _paid(1), _paid(2)], ['ok', 'ok'])
+    out = fl.run()
+    assert out['result'] == '중단' and '중복' in out['reason']
+    assert len(sc.link_orders) == 1 and out['orders'] == ['202612011000000001'] and len(sc.forces) == 2
+
+
+def test_live_stops_on_duplicate_voucher_in_contact_mode(tmp_path: Path):
+    def dup(reg, phone, acc, used, **kw):  # type: ignore[no-untyped-def]
+        b = reg.bals[acc]
+        reg.bals[acc] = b + 70_000
+        return r.RedeemResult(True, r.R_REDEEMED, 'ok', last4='9999', before=b, after=b + 70_000)
+
+    fl, sc, _, _ = _live(
+        tmp_path, {'edelvise06': 1_000_000}, [_paid(1), _paid(2)], [], send_via='contact', phone=Phone(['9999'])
+    )
+    fl.redeem_fn = dup
+    out = fl.run()
+    assert out['result'] == '중단' and '9999' in out['reason'] and len(sc.forces) == 1
+
+
+def test_live_stops_on_terminal_decline(tmp_path: Path):
+    decline = dict(NOT_PAID, reason='카드 승인 거절 — 한도 초과')
+    fl, sc, _, _ = _live(tmp_path, {'edelvise06': 1_000_000}, [decline, _paid(1)], ['ok'])
+    out = fl.run()
+    assert out['result'] == '중단' and out['failures'][0]['kind'] == '거절·한도'
+    assert len(sc.forces) == 1 and sc.slept == []
+
+
+def test_live_not_paid_retry_still_capped_by_streak(tmp_path: Path):
+    fl, sc, _, _ = _live(tmp_path, {'edelvise06': 1_000_000}, [NOT_PAID] * 3 + [_paid(1)], ['ok'])
+    out = fl.run()
+    assert out['result'] == '중단' and '연속 3번' in out['reason'] and len(sc.forces) == 3
+
+
+def test_main_live_requires_explicit_positive_max_count(monkeypatch, capsys):
+    monkeypatch.delenv(buy.ENV_RECIPIENT_NAME, raising=False)
+    for argv in (['--live-balance'], ['--live-balance', '--max-count', '0'], ['--live-balance', '--max-count', '-1']):
+        assert f.main(['--no-slack', *argv]) == 2
+        assert '--max-count' in capsys.readouterr().out
+    # 옛 방식은 --max-count 없이도 그대로(환경변수 검사까지 간다)
+    assert f.main(['--no-slack']) == 2
+    assert '환경변수 없음' in capsys.readouterr().out
+
+
+# ─── 슬랙 끔 전달(채우기 --no-slack → 안쪽 buy.main --no-slack) ───
+
+
+def _fake_buy_main(calls: list[list[str]]):
+    """buy.main 대역 — argv 만 기록하고 요약 JSON 한 줄을 찍는다(결제·네트워크 없음)."""
+
+    def fake(argv: list[str]) -> int:
+        calls.append(list(argv))
+        print('로그 한 줄')
+        print(json.dumps({'result': '결제완료', 'order_no': '202612011000000001'}, ensure_ascii=False))
+        return 0
+
+    return fake
+
+
+def test_run_pay_passes_no_slack_only_when_false(monkeypatch):
+    calls: list[list[str]] = []
+    monkeypatch.setattr(buy, 'main', _fake_buy_main(calls))
+    out = f.run_pay(False, 'link', slack=False)
+    assert out['result'] == '결제완료' and out['exit_code'] == 0
+    assert calls[-1] == ['--stage', 'pay', '--send-via', 'link', '--no-slack']
+    f.run_pay(True, 'contact', slack=False)
+    assert calls[-1] == ['--stage', 'pay', '--send-via', 'contact', '--force', '--no-slack']
+    # 예전 호출(인자 둘)·slack=True 는 argv 그대로 — buy 의 pay 기본(켜짐)을 따른다
+    f.run_pay(False, 'link')
+    assert calls[-1] == ['--stage', 'pay', '--send-via', 'link']
+    f.run_pay(True, 'link', slack=True)
+    assert calls[-1] == ['--stage', 'pay', '--send-via', 'link', '--force']
+
+
+def _launch_main(monkeypatch, argv: list[str]) -> list[list[str]]:
+    """main 을 끝까지 돌리되 창·폰·하네스 보류·결제는 전부 대역. 안쪽 buy.main 이 받은 argv 를 돌려준다."""
+    import contextlib as _cl
+
+    from samba_agent.ops import musinsa_hold
+    from samba_agent.ops import ssg_gift_accept
+
+    calls: list[list[str]] = []
+    seen_slack: list[bool] = []
+    monkeypatch.setenv(buy.ENV_RECIPIENT_NAME, '테스트')
+    monkeypatch.setattr(buy, 'main', _fake_buy_main(calls))
+
+    @_cl.contextmanager
+    def fake_session(slack: bool):
+        seen_slack.append(slack)
+        yield object(), Note()
+
+    class FakeFiller:
+        def __init__(self, **kw) -> None:
+            self.pay = kw['pay']
+            self.paid = 0
+            self.orders: list[str] = []
+
+        def run(self) -> dict:
+            self.pay(False)
+            self.pay(True)
+            return {'result': '완료'}
+
+    monkeypatch.setattr(r, 'window_session', fake_session)
+    monkeypatch.setattr(f, 'Filler', FakeFiller)
+    monkeypatch.setattr(f, 'phone_campaign', lambda *a, **k: _cl.nullcontext())
+    monkeypatch.setattr(musinsa_hold, 'hold', lambda *a, **k: _cl.nullcontext())
+    monkeypatch.setattr(musinsa_hold, 'wait_harness_idle', lambda *a, **k: None)
+    monkeypatch.setattr(ssg_gift_accept, 'pay_phone', lambda: 'TEST')
+    assert f.main(argv) == 0
+    calls.append(['session_slack', str(seen_slack[-1])])
+    return calls
+
+
+def test_main_no_slack_reaches_inner_buy_argv(monkeypatch, capsys):
+    calls = _launch_main(monkeypatch, ['--no-slack'])
+    assert calls[-1] == ['session_slack', 'False']
+    assert calls[0] == ['--stage', 'pay', '--send-via', 'link', '--no-slack']
+    assert calls[1] == ['--stage', 'pay', '--send-via', 'link', '--force', '--no-slack']
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])['result'] == '완료'
+
+
+def test_main_default_slack_keeps_inner_buy_argv(monkeypatch, capsys):
+    # 기본(--plan 아님)=슬랙 켜짐 → 안쪽 argv 는 예전 그대로
+    calls = _launch_main(monkeypatch, ['--send-via', 'link'])
+    assert calls[-1] == ['session_slack', 'True']
+    assert calls[0] == ['--stage', 'pay', '--send-via', 'link']
+    assert calls[1] == ['--stage', 'pay', '--send-via', 'link', '--force']
+    capsys.readouterr()
