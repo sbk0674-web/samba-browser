@@ -663,6 +663,8 @@ export async function findLoginFieldsWithFallback(
 // 도구마다 zod 스키마 타입이 달라 SdkMcpToolDefinition<Schema> 그대로는 배열 하나로 묶이지 않는다
 export interface SambaMcpTool {
   name: string
+  description?: string
+  inputSchema: z.ZodRawShape
   handler: (
     args: Record<string, unknown>,
     extra: unknown

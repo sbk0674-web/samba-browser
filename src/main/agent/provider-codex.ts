@@ -11,8 +11,8 @@
 //    mcp_tool_call · web_search · todo_list · error
 //
 // 도구 연동 범위: samba 도구는 Claude Agent SDK 의 **인프로세스** MCP 서버(createSdkMcpServer)라
-// 별도 프로세스인 codex 가 붙을 수 없다. 그래서 이 어댑터는 `-c mcp_servers.*` 로 **외부 stdio
-// MCP 서버가 주어졌을 때만** 도구를 연결하고, 없으면 텍스트 응답 경로로만 동작한다.
+// 별도 프로세스인 Codex에는 실행 중인 도구의 로컬 HTTP MCP 주소를 넘긴다.
+// 외부 stdio 서버도 지원하며, 서버가 없으면 텍스트 응답 경로로 동작한다.
 
 import { spawn } from 'node:child_process'
 import { resolveCliBin } from '../ai/cli-bin'
@@ -22,8 +22,8 @@ export interface CodexInput {
   prompt: string
   systemPrompt: string
   model: string
-  /** 도구를 붙일 외부 stdio MCP 서버(없으면 도구 없이 텍스트만) */
-  mcpServer?: { name: string; command: string; args: string[] }
+  /** 도구를 붙일 HTTP 또는 stdio MCP 서버(없으면 도구 없이 텍스트만) */
+  mcpServer?: { name: string; command: string; args: string[] } | { name: string; url: string }
   abort: AbortController
   cwd?: string
 }
@@ -65,11 +65,14 @@ export function buildCodexArgs(input: Pick<CodexInput, 'model' | 'mcpServer'>): 
   ]
   if (input.model.trim()) args.push('-m', input.model.trim())
   if (input.mcpServer) {
-    const { name, command, args: serverArgs } = input.mcpServer
+    const { name } = input.mcpServer
     // TOML 인라인 테이블로 서버 하나를 얹는다(-c mcp_servers.<name>={...})
-    const toml = `{command=${JSON.stringify(command)},args=[${serverArgs
-      .map((a) => JSON.stringify(a))
-      .join(',')}]}`
+    const toml =
+      'url' in input.mcpServer
+        ? `{url=${JSON.stringify(input.mcpServer.url)}}`
+        : `{command=${JSON.stringify(input.mcpServer.command)},args=[${input.mcpServer.args
+            .map((a) => JSON.stringify(a))
+            .join(',')}]}`
     args.push('-c', `mcp_servers.${name}=${toml}`)
   }
   return args

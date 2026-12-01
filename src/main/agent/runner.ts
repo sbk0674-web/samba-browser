@@ -36,6 +36,7 @@ import {
 } from './provider'
 import { resolveModel } from '../ai/models'
 import type { CodexInput } from './provider-codex'
+import { startCodexToolsServer } from './codex-tools-server'
 import { makeCounter } from './counter'
 import type { SiteScriptStore } from './site-scripts-store'
 import { buildScriptsBlock } from '../../shared/site-scripts'
@@ -253,7 +254,11 @@ export class AgentRunner {
    * 이번 실행에 붙일 사이트 기억 블록. 기억이 붙어 있지 않거나 아는 호스트가 없으면 빈 블록이다.
    * 기억 조회가 실패해도 실행 자체는 막지 않는다(기억 없이 평소대로 돈다)
    */
-  private siteMemoryBlock(prompt: string, playbooks: PlaybookDto[], tabs = this.tabs): SiteMemoryBlock {
+  private siteMemoryBlock(
+    prompt: string,
+    playbooks: PlaybookDto[],
+    tabs = this.tabs
+  ): SiteMemoryBlock {
     const empty: SiteMemoryBlock = { text: '', hosts: [], usedRecipe: false }
     if (!this.siteMemory) return empty
     try {
@@ -672,23 +677,29 @@ export class AgentRunner {
         emit({ type: 'status', state: 'failed', message: 'auth:notConnected', toolCalls: 0 })
         return
       }
-      // Codex 구독 경로: Codex CLI 를 백엔드로 텍스트 응답을 받는다(samba 도구는 붙지 않는다)
+      // 같은 실행·창·확인 절차의 도구를 Codex에도 연결한다.
       if (backend === 'codex') {
-        // Codex 경로는 이미지를 받지 않는다 — 조용히 빼지 않고 모델에게 그 사실을 알린다
-        settled = await this.runOnCodex(
-          {
-            prompt:
-              images && images.length > 0
-                ? `${prompt}
+        const codexTools = await startCodexToolsServer(extractSdkTools(server), abort.signal)
+        try {
+          // Codex 경로는 이미지를 받지 않는다 — 조용히 빼지 않고 모델에게 그 사실을 알린다
+          settled = await this.runOnCodex(
+            {
+              prompt:
+                images && images.length > 0
+                  ? `${prompt}
 ${CODEX_NO_IMAGE_NOTE}`
-                : prompt,
-            systemPrompt: systemPrompt(s.permissionMode),
-            model: runModel,
-            abort
-          },
-          deduper,
-          emit
-        )
+                  : prompt,
+              systemPrompt: systemPrompt(s.permissionMode),
+              model: runModel,
+              mcpServer: { name: 'samba', url: codexTools.url },
+              abort
+            },
+            deduper,
+            emit
+          )
+        } finally {
+          codexTools.close()
+        }
         return
       }
       // 같은 대화면 SDK 세션을 이어받는다(앞선 지시·탭·도구 결과를 기억). 세션이 없거나 한 세션으로
