@@ -604,9 +604,9 @@ export function registerIpc(
   // 실행 시작만 즉시 확인해 주고, 완료·실패는 status 이벤트로만 알린다.
   // (예전처럼 완료까지 기다리면 늦게 끝난 이전 작업의 응답이 새 작업 UI 를 덮어썼다)
   // scheduleToken 은 예약이 보낸 실행임을 잇는 표식이다. 모르는 토큰이면 평소대로 돈다
-  handleFromRenderer(
+  handleFromRendererWin(
     IPC.agentRun,
-    (prompt: string, chatId?: number, scheduleToken?: string, rawImages?: unknown) => {
+    (w, prompt: string, chatId?: number, scheduleToken?: string, rawImages?: unknown) => {
       // 붙여 넣은 이미지는 형식·크기·장수를 검증하고, 하나라도 어긋나면 실행하지 않는다
       const images = parseAgentImages(rawImages)
       if (images === null) throw new Error(tr('ipc.imagesInvalid'))
@@ -615,7 +615,7 @@ export function registerIpc(
       // 활동 기록도 같은 자리에서 지시를 받아 둔다(마스킹은 저장 직전에 한다)
       activity.notePrompt(prompt)
       const overrides = scheduler.claimOverrides(scheduleToken)
-      void agent.run(prompt, chatId, overrides, images).catch((e: unknown) => {
+      void agent.run(prompt, chatId, overrides, images, w.tabs).catch((e: unknown) => {
         console.error('작업 실행 실패', e)
         // 시작도 못 한 지시는 상태 이벤트가 하나도 안 나간다 — 알리지 않으면 화면이 영영 '생각 중'이다
         const message = e instanceof Error ? e.message : String(e)

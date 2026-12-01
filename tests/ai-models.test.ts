@@ -24,7 +24,7 @@ describe('DEFAULT_TASK_MODELS', () => {
 
   it('내 API 키 경로는 정식 모델 ID 를 쓴다', () => {
     expect(DEFAULT_TASK_MODELS.api_key).toEqual({
-      fast: 'claude-haiku-4-5-20251001',
+      fast: 'claude-haiku-5-5',
       standard: 'claude-sonnet-5-5',
       deep: 'claude-opus-5-5',
       visual: 'claude-sonnet-5-5'
@@ -80,7 +80,7 @@ describe('remapOnProviderChange', () => {
   })
 
   it('같은 제공자로의 전환은 아무것도 바꾸지 않는다', () => {
-    const current: TaskModels = { ...DEFAULT_TASK_MODELS.api_key, fast: 'claude-fable-5-1' }
+    const current: TaskModels = { ...DEFAULT_TASK_MODELS.api_key, fast: 'claude-fable-5-2' }
     const { models, changed } = remapOnProviderChange(current, 'api_key', 'api_key')
     expect(models).toEqual(current)
     expect(changed).toEqual([])
@@ -119,7 +119,7 @@ describe('설정 스키마', () => {
   it('기본 설정에 aiProvider · taskModels 가 있다', () => {
     expect(DEFAULT_SETTINGS.aiProvider).toBe('claude_subscription')
     expect(DEFAULT_SETTINGS.taskModels).toEqual({
-      fast: 'claude-haiku-4-5-20251001',
+      fast: 'claude-haiku-5-5',
       standard: 'claude-sonnet-5-5',
       deep: 'claude-opus-5-5',
       visual: 'claude-sonnet-5-5'
@@ -136,14 +136,14 @@ describe('설정 스키마', () => {
     const s = parseSettings({
       aiProvider: 'api_key',
       taskModels: {
-        fast: 'claude-haiku-4-5-20251001',
+        fast: 'claude-haiku-5-5',
         standard: 'claude-sonnet-5-5',
         deep: 'claude-opus-5-5',
-        visual: 'claude-fable-5-1'
+        visual: 'claude-fable-5-2'
       }
     })
     expect(s.aiProvider).toBe('api_key')
-    expect(s.taskModels.visual).toBe('claude-fable-5-1')
+    expect(s.taskModels.visual).toBe('claude-fable-5-2')
   })
 })
 
@@ -160,14 +160,14 @@ describe('옛 모델 ID 승격', () => {
   it('저장된 Opus 5·Sonnet 5 는 5.5 로 올려 읽고 나머지는 그대로 둔다', () => {
     const s = parseSettings({
       taskModels: {
-        fast: 'claude-haiku-4-5-20251001',
+        fast: 'claude-haiku-5-5',
         standard: 'claude-opus-5',
         deep: 'claude-opus-5',
         visual: 'claude-sonnet-5'
       }
     })
     expect(s.taskModels).toEqual({
-      fast: 'claude-haiku-4-5-20251001',
+      fast: 'claude-haiku-5-5',
       standard: 'claude-opus-5-5',
       deep: 'claude-opus-5-5',
       visual: 'claude-sonnet-5-5'

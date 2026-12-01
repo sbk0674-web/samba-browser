@@ -58,7 +58,7 @@ export const MAX_UI_ZOOM = 150
 export const PERMISSION_MODES = ['read_only', 'guard', 'full'] as const
 export type PermissionMode = (typeof PERMISSION_MODES)[number]
 
-// 에이전트 추론 강도(Aside 하단 "Fable 5.1 High ▾" 와 같은 개념).
+// 에이전트 추론 강도(Aside 하단 "Fable 5.2 High ▾" 와 같은 개념).
 // Claude Agent SDK 의 effort 옵션 값과 같은 문자열을 쓴다
 export const AGENT_EFFORTS = ['low', 'medium', 'high'] as const
 export type AgentEffort = (typeof AGENT_EFFORTS)[number]
@@ -142,7 +142,7 @@ export const DEFAULT_SETTINGS = {
   // 기존 사용자 승계(구독으로 이미 쓰고 있던 상태 → connected)를 한 번만 하기 위한 표식
   aiConnectionsMigrated: false,
   taskModels: {
-    fast: 'claude-haiku-4-5-20251001',
+    fast: 'claude-haiku-5-5',
     standard: 'claude-sonnet-5-5',
     deep: 'claude-opus-5-5',
     visual: 'claude-sonnet-5-5'

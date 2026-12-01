@@ -11,7 +11,7 @@ import {
 // Claude 구독(= Claude Code) 경로도 정식 ID 로 둔다(별칭 haiku/sonnet/opus 도 여전히 통한다).
 // 목록·라벨을 API 키 경로와 같게 보여 주기 위함
 const SUBSCRIPTION_MODELS: TaskModels = {
-  fast: 'claude-haiku-4-5-20251001',
+  fast: 'claude-haiku-5-5',
   standard: 'claude-sonnet-5-5',
   deep: 'claude-opus-5-5',
   visual: 'claude-sonnet-5-5'
@@ -19,7 +19,7 @@ const SUBSCRIPTION_MODELS: TaskModels = {
 
 // 내 API 키 경로는 별칭이 통하지 않으므로 정식 모델 ID 를 쓴다
 const API_KEY_MODELS: TaskModels = {
-  fast: 'claude-haiku-4-5-20251001',
+  fast: 'claude-haiku-5-5',
   standard: 'claude-sonnet-5-5',
   deep: 'claude-opus-5-5',
   visual: 'claude-sonnet-5-5'
@@ -27,10 +27,10 @@ const API_KEY_MODELS: TaskModels = {
 
 // Codex 구독(= Codex CLI) 경로는 OpenAI 모델 이름을 그대로 넘긴다(codex exec -m)
 const CODEX_MODELS: TaskModels = {
-  fast: 'gpt-5.6',
-  standard: 'gpt-5.6',
-  deep: 'gpt-5.6-pro',
-  visual: 'gpt-5.6'
+  fast: 'gpt-6.1-terra',
+  standard: 'gpt-6.2-sol',
+  deep: 'gpt-6.2-astra',
+  visual: 'gpt-6.1-terra'
 }
 
 export const DEFAULT_TASK_MODELS: Record<AiProviderId, TaskModels> = {
@@ -45,18 +45,18 @@ export const DEFAULT_TASK_MODELS: Record<AiProviderId, TaskModels> = {
 const MODEL_CHOICES: Record<AiProviderId, string[]> = {
   // Claude Code 구독은 별칭(haiku/sonnet/opus)과 정식 ID 둘 다 받는다 — 목록은 정식 ID 로 통일
   claude_subscription: [
-    'claude-fable-5-1',
+    'claude-fable-5-2',
     'claude-opus-5-5',
     'claude-sonnet-5-5',
-    'claude-haiku-4-5-20251001'
+    'claude-haiku-5-5'
   ],
-  api_key: ['claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-4-5-20251001'],
-  codex_subscription: ['gpt-5.6', 'gpt-5.6-pro', 'gpt-5.1-codex-max', 'gpt-5.3-codex'],
+  api_key: ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+  codex_subscription: ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6.1-sol', 'gpt-6-astra'],
   service_credit: [
-    'claude-haiku-4-5-20251001',
+    'claude-haiku-5-5',
     'claude-sonnet-5-5',
     'claude-opus-5-5',
-    'claude-fable-5-1'
+    'claude-fable-5-2'
   ]
 }
 

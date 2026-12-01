@@ -6,6 +6,7 @@ import { Check, ChevronDown } from 'lucide-react'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import { cn } from '@renderer/lib/utils'
 import { useChatStore } from '@renderer/stores/chatStore'
+import { useAiStore } from '@renderer/stores/aiStore'
 import { AGENT_EFFORTS, type AgentEffort } from '@shared/settings'
 
 // Aside 의 입력줄 아래 "Fable 5.1 High ▾" 와 같은 자리.
@@ -46,6 +47,7 @@ export function ModelEffortMenu(): React.JSX.Element {
   const modelChoices = useChatStore((s) => s.modelChoices)
   const effort = useChatStore((s) => s.effort)
   const load = useChatStore((s) => s.loadModelMenu)
+  const provider = useAiStore((s) => s.provider)
   const setModel = useChatStore((s) => s.setModel)
   const setEffort = useChatStore((s) => s.setEffort)
   const [modelOpen, setModelOpen] = useState(false)
@@ -53,7 +55,7 @@ export function ModelEffortMenu(): React.JSX.Element {
 
   useEffect(() => {
     void load()
-  }, [load])
+  }, [load, provider])
 
   // 사용자가 설정 화면에서 직접 적어 넣은 모델도 목록에 보이게 한다
   // 저장값이 별칭(sonnet)이면 정식 ID 항목과 같은 줄로 본다 — 같은 모델이 두 번 보이지 않게

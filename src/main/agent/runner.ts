@@ -253,14 +253,14 @@ export class AgentRunner {
    * 이번 실행에 붙일 사이트 기억 블록. 기억이 붙어 있지 않거나 아는 호스트가 없으면 빈 블록이다.
    * 기억 조회가 실패해도 실행 자체는 막지 않는다(기억 없이 평소대로 돈다)
    */
-  private siteMemoryBlock(prompt: string, playbooks: PlaybookDto[]): SiteMemoryBlock {
+  private siteMemoryBlock(prompt: string, playbooks: PlaybookDto[], tabs = this.tabs): SiteMemoryBlock {
     const empty: SiteMemoryBlock = { text: '', hosts: [], usedRecipe: false }
     if (!this.siteMemory) return empty
     try {
       return this.siteMemory.blockFor({
         prompt,
         playbookTexts: playbooks.map((p) => p.instructions),
-        currentUrl: this.currentUrl(),
+        currentUrl: this.currentUrl(tabs),
         // 플레이북 실행은 플레이북 이름으로 경로를 남기므로 같은 이름의 경로를 먼저 싣는다
         goals: playbooks.map((p) => p.name)
       })
@@ -271,9 +271,9 @@ export class AgentRunner {
   }
 
   /** 활성 탭의 주소. 탭이 없거나 이미 닫혔으면 빈 문자열 */
-  private currentUrl(): string {
+  private currentUrl(tabs = this.tabs): string {
     try {
-      return this.tabs.active()?.view.webContents.getURL() ?? ''
+      return tabs.active()?.view.webContents.getURL() ?? ''
     } catch {
       return ''
     }
@@ -498,7 +498,8 @@ export class AgentRunner {
     chatId?: number,
     overrides?: ScheduleRunOverrides,
     // AI 창에 붙여 넣은 이미지. 모델에만 실어 주고 대화 기록에는 남기지 않는다
-    images?: AgentImage[]
+    images?: AgentImage[],
+    runTabs: TabManager = this.tabs
   ): Promise<void> {
     // 자동 작업(하네스)이 브릿지 세션을 쥐고 있으면 곧바로 거절하지 않고 틈을 기다린다 — 하네스는 도구 호출마다
     // 세션을 열고 닫아 틈이 자주 난다(실측 2026-11-10: 60초 중 31초가 사용 중이라 지시 절반이 즉시 거절됐다)
@@ -536,7 +537,7 @@ export class AgentRunner {
     // 사용자의 새 지시는 지금 보이는 탭부터 조작한다 — 이전 자동화가 뒤 탭에 남긴 대상 표식을 지운다
     // (사람이 창을 쓰는 중이라 뒤에서만 돌던 자동화의 대상 탭이 새 지시로 이어지지 않게, visible-guard.ts)
     if (!autoContinuing && !prompt.startsWith(LEARN_PROMPT_PREFIX)) {
-      const tabs = this.tabs as Partial<TabManager>
+      const tabs = runTabs as Partial<TabManager>
       if (typeof tabs.clearAgentTarget === 'function') tabs.clearAgentTarget()
     }
     this.followUpRunning = autoContinuing || prompt.startsWith(LEARN_PROMPT_PREFIX)
@@ -568,7 +569,7 @@ export class AgentRunner {
     const learning = prompt.startsWith(LEARN_PROMPT_PREFIX)
     const playbooks = learning ? [] : this.matchedPlaybooks(prompt)
     // 이번 실행에 붙일 사이트 기억 블록(지시문·플레이북 본문·현재 탭 URL 에서 호스트를 뽑는다)
-    const memory = this.siteMemoryBlock(prompt, playbooks)
+    const memory = this.siteMemoryBlock(prompt, playbooks, runTabs)
     const scripts = s.siteMemoryEnabled ? this.siteScripts : null
     const scriptsBlock = scripts ? buildScriptsBlock(scripts.list()) : ''
     // 이 실행이 최신 세대일 때만 UI 로 이벤트를 보낸다
@@ -640,6 +641,7 @@ export class AgentRunner {
         : Promise.resolve({ ok: false, reason: 'declined' as const })
     const server = createSambaTools(
       this.buildToolContext({
+        tabs: runTabs,
         s,
         jobId,
         tick: counter.tick,
@@ -866,7 +868,7 @@ ${CODEX_NO_IMAGE_NOTE}`
       if (next !== null && gen === this.generation && !abort.signal.aborted) {
         setTimeout(() => {
           if (gen !== this.generation || this.abort) return
-          void this.run(next, chatId).catch(() => undefined)
+          void this.run(next, chatId, undefined, undefined, runTabs).catch(() => undefined)
         }, 0)
       }
     }
@@ -877,6 +879,7 @@ ${CODEX_NO_IMAGE_NOTE}`
    * 차이는 인자(권한 모드·확인 카드·상한)뿐이다
    */
   private buildToolContext(o: {
+    tabs?: TabManager
     s: Settings
     jobId: string
     tick: () => string | null
@@ -895,7 +898,7 @@ ${CODEX_NO_IMAGE_NOTE}`
     const phones = this.phones
     void phoneCtx
     return {
-      tabs: this.tabs,
+      tabs: o.tabs ?? this.tabs,
       vault: this.vault,
       jobId,
       dangerWords: s.dangerWords,
