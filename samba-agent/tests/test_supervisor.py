@@ -320,3 +320,46 @@ def test_마진_기준은_판매처에_따라_다르다(seller, margin, ok):
     assert (out.status == 'ok') is ok
     if not ok:
         assert out.fail_reason is FailReason.MARGIN
+
+
+@pytest.mark.parametrize(
+    ('seller', 'margin', 'won', 'ok'),
+    [
+        # 사용자 지시(2026-12-01): 포이즌 제외 최소 마진 2,500원
+        ('신세계몰(seller01)', 3.0, 2500, True),
+        ('신세계몰(seller01)', 5.0, 2499, False),
+        ('쿠팡', 1.0, 1200, False),
+        ('쿠팡', 10.0, 9000, True),
+        # 포이즌은 원 단위와 관계없이 −3% 이상
+        ('포이즌', -2.0, -800, True),
+        ('POIZON', -3.5, 5000, False),
+    ],
+)
+def test_포이즌_외_최소마진은_2500원(seller, margin, won, ok):
+    from samba_agent.supervisor.policy import check_buyer
+
+    result = AgentResult(
+        status='ok',
+        reason='r',
+        payload={'card': '현대', 'margin_pct': margin, 'margin_won': won, 'account': 'a'},
+    )
+    out = check_buyer(result, seller)
+    assert (out.status == 'ok') is ok
+    if not ok:
+        assert out.fail_reason is FailReason.MARGIN
+        if '포이즌' not in seller and 'POIZON' not in seller:
+            assert '2,500원' in out.reason
+
+
+def test_원단위_마진_계산():
+    from samba_agent.agents.buyer import margin_won_of
+
+    o = ORDER.model_copy(update={'revenue': 30000.0, 'sale_price': 33000.0})
+    assert margin_won_of(o, 27000.0) == 3000.0
+    # 정산금 모르면 판매가로
+    o2 = ORDER.model_copy(update={'revenue': 0.0, 'sale_price': 33000.0})
+    assert margin_won_of(o2, 31000.0) == 2000.0
+    # 원가·판매가 모르면 None(마진율 기준으로)
+    assert margin_won_of(o2, 0.0) is None
+    o3 = ORDER.model_copy(update={'revenue': 0.0, 'sale_price': 0.0})
+    assert margin_won_of(o3, 1000.0) is None

@@ -1945,6 +1945,19 @@ def sold_out_option_listed(options: list[str], wanted: str | None) -> bool:
     return bool(sold_out_option_matches(options, wanted))
 
 
+def margin_won_of(order: OrderRef, cost: float) -> float | None:
+    """원 단위 마진 = SAMBA 정산금 − 원가(배송비 포함). 정산금을 모르면 판매가로 근사. 둘 다 모르거나 원가 0 이면 None.
+
+    마진율(_margin)과 같은 기준이다 — 정산금이 있으면 판매처 수수료를 뺀 실제 남는 돈이다.
+    """
+    if cost <= 0:
+        return None
+    base = order.revenue if order.revenue > 0 else order.sale_price
+    if base <= 0:
+        return None
+    return float(round(base - cost))
+
+
 def margin_pct_rounded(raw: float) -> float:
     """마진율을 소수 첫째 자리로 줄인다. 단 0 이 아닌 값이 0.0 으로 줄면 부호가 사라진다 —
     (실기 2026-09-30: 정산금이 원가보다 109원 많은 +0.04% 가 0.0 이 되어 '0% 초과' 검사에 걸려 취소됐다) 그때는 더 자세히 둔다."""
@@ -5461,6 +5474,8 @@ try {
         # +1.3~1.6% 로 보여 결제됐다(실기 2026-09-26 174·181)
         fee = shipping_fee_for(a.order, self.order_type_of(a.order, snap))
         margin = self._margin(a.order, cost + fee, float(snap.get('margin_pct') or 0))
+        # 원 단위 마진 — 감독자가 포이즌 외 주문에 최소 2,500원을 요구한다(사용자 2026-12-01)
+        margin_won = margin_won_of(a.order, cost + fee)
         self.step(f'{self.spec.name}: 결제 직전까지 준비 완료')
         # 실제로 산 상품 번호 — 스냅샷 값 우선, 없으면 이 사이트 상품 주소(교차 비교면 order2 의 이 사이트 주소)
         pno = str(snap.get('product_no') or '') or product_no_of(a.order.product_url)
@@ -5489,6 +5504,7 @@ try {
                 **({'card_issuer': card_issuer} if card_issuer else {}),
                 'cost': cost,
                 'margin_pct': margin,
+                **({'margin_won': margin_won} if margin_won is not None else {}),
                 **({'paid': paid} if paid > 0 else {}),
                 **(
                     {'points_used': snap.get('points_used')}

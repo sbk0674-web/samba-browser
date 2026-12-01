@@ -41,6 +41,10 @@ def should_retry(spec: AgentSpec, result: AgentResult, attempts: int) -> bool:
 # 나머지 판매처는 0% 이하면 이행하지 않는다(마진 > 0%). 판매처 문자열에 아래 표식이 들어 있으면 포이즌이다
 POISON_SELLER_MARKERS = ('포이즌', 'poison', 'poizon')
 POISON_MARGIN_MIN = -3.0
+# 포이즌 외 판매처 최소 마진(원) — 사용자 지시 2026-12-01 "포이즌 제외한 주문건 최소마진 2500원".
+# 원 단위 마진(margin_won = 정산금(없으면 판매가) − 원가 − 배송비)을 알면 이 금액 이상이어야 산다.
+# 원 단위를 모르는 주문(판매가 0 등)은 예전 기준(마진 0% 초과)으로 본다
+MIN_MARGIN_WON = 2500.0
 
 
 def is_poison_seller(seller: str | None) -> bool:
@@ -49,13 +53,24 @@ def is_poison_seller(seller: str | None) -> bool:
     return any(m in s for m in POISON_SELLER_MARKERS)
 
 
-def margin_ok(margin: object, seller: str | None) -> bool:
-    """마진율(%)이 판매처 기준을 넘는가. 숫자가 아니면 거짓."""
-    if not isinstance(margin, (int, float)) or isinstance(margin, bool):
+def _num(v: object) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def margin_ok(margin: object, seller: str | None, margin_won: object = None) -> bool:
+    """마진이 판매처 기준을 넘는가. 마진율이 숫자가 아니면 거짓.
+
+    포이즌: 마진율 −3% 이상. 그 밖: 원 단위 마진을 알면 2,500원 이상, 모르면 마진율 0% 초과.
+    """
+    pct = _num(margin)
+    if pct is None:
         return False
     if is_poison_seller(seller):
-        return float(margin) >= POISON_MARGIN_MIN
-    return float(margin) > 0
+        return pct >= POISON_MARGIN_MIN
+    won = _num(margin_won)
+    if won is not None:
+        return won >= MIN_MARGIN_WON
+    return pct > 0
 
 
 def check_buyer(result: AgentResult, seller: str | None = None) -> AgentResult:
@@ -72,11 +87,18 @@ def check_buyer(result: AgentResult, seller: str | None = None) -> AgentResult:
             evidence=result.evidence,
         )
     margin = payload.get('margin_pct')
-    if not margin_ok(margin, seller):
-        floor = f'{POISON_MARGIN_MIN:g}% 이상' if is_poison_seller(seller) else '0% 초과'
+    won = _num(payload.get('margin_won'))
+    if not margin_ok(margin, seller, won):
+        if is_poison_seller(seller):
+            floor = f'{POISON_MARGIN_MIN:g}% 이상'
+        elif won is not None:
+            floor = f'{MIN_MARGIN_WON:,.0f}원 이상'
+        else:
+            floor = '0% 초과'
+        shown = f'{margin}%' + (f' · {won:,.0f}원' if won is not None else '')
         return AgentResult(
             status='fail',
-            reason=f'감독자 검사: 마진 미달({margin}, 기준 {floor})',
+            reason=f'감독자 검사: 마진 미달({shown}, 기준 {floor})',
             fail_reason=FailReason.MARGIN,
             payload=payload,
             evidence=result.evidence,
