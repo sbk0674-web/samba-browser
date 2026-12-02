@@ -153,7 +153,10 @@ def test_상품명_끝_숫자로_무신사_상품번호를_추정한다():
         infer_musinsa_product_id('매장정품 르무통 LEMOUTON 5009530519 메이트 오렌지 3347853')
         == '3347853'
     )
-    assert infer_musinsa_product_id('남자데님팬츠 05415547 와이드 쿨 데님 415547 3colo') == '415547'
+    # 앞 번호(05415547)의 뒷자리를 한 번 더 적은 것은 지오다노 품번이다 — 진짜 상품번호는 잘려 나갔다
+    # (삼바 주문 150일치 대조 2026-12-02: 이 모양 33건이 모두 오추정, 415547 은 2026-09-25 '삭제된 상품'으로 샜다)
+    assert infer_musinsa_product_id('남자데님팬츠 05415547 와이드 쿨 데님 415547 3colo') is None
+    assert infer_musinsa_product_id('남자데님팬츠 05415547 와이드 쿨 데님 415547 3color 6309765') == '6309765'
     assert infer_musinsa_product_id('나이키 에어포스') is None
     o = WaveOrderDetail(order_number='N', source_site='', product_name='르무통 메이트 블랙 3347848')
     assert (o.source_site, o.source_url, o.source_inferred) == (

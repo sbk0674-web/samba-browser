@@ -332,7 +332,7 @@ def test_무신사에서_사라진_상품은_재고X_로_마감한다(tmp_path):
     slack = _Slack()
     marked: list[tuple[str, str]] = []
     order = wave_order(
-        'G2', source='', product_name='남자데님팬츠 05415547 와이드 쿨 데님 415547 3colo'
+        'G2', source='', product_name='남자데님팬츠 와이드 쿨 데님 415547'
     )
     intake = Intake(
         _LinkWave([order], link_status=404),
@@ -361,7 +361,7 @@ def test_inferred_missing_product_finishes_only_after_cancel_readback(tmp_path):
         order = wave_order(
             'cancel-check',
             source='',
-            product_name='남자데님팬츠 05415547 와이드 쿨 데님 415547 3colo',
+            product_name='남자데님팬츠 와이드 쿨 데님 415547',
         )
         intake = Intake(
             _LinkWave([order], link_status=404),

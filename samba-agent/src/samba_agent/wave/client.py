@@ -142,10 +142,38 @@ _INFER_URL = {
 }
 
 
+def _unreliable_last_number(found: list[str]) -> str | None:
+    """상품명 속 마지막 번호를 소싱처 상품번호로 쓸 수 없는 까닭. 쓸 수 있으면 None.
+
+    소싱처 상품번호는 상품명 맨 끝에 붙는다. 마켓이 상품명을 잘라 그 번호가 떨어지면 남은 마지막 번호는
+    품번·색상 코드다 — 그 번호로 사면 다른 상품이다(삼바 주문 150일치 대조 2026-12-02: 아래 두 모양은 80건 모두 오추정).
+      · 0으로 시작 — 룰루레몬 색상 코드 'LW5IKAA 072761', 지오다노 품번 '01114928', 아르마니 '0814336'
+        (실기 2026-12-02 20261201135934: 072761 → 무신사 72761(신발)로 4계정 견적을 세 번 돌고 '옵션 불일치'로 멈췄다.
+        진짜 상품은 품번 LW5IKAA-072761 의 무신사 5900336)
+      · 앞 번호의 뒷자리 — 지오다노 '05325920 … 325920 2color'(품번을 한 번 더 적은 것)
+    """
+    last = found[-1]
+    if last.startswith('LE'):
+        return None
+    if last.startswith('0'):
+        return f'상품명 끝 번호 {last} 은 0으로 시작한다(상품번호가 아니라 품번·색상 코드)'
+    if len(last) <= 8:
+        for earlier in found[:-1]:
+            if len(earlier) > len(last) and earlier.endswith(last):
+                return f'상품명 끝 번호 {last} 은 앞 번호 {earlier} 의 뒷자리다(상품번호가 아니라 품번 반복)'
+    return None
+
+
+def uninferable_reason(product_name: str | None) -> str | None:
+    """상품명에 번호가 있는데도 소싱처 상품번호로 추정하지 않는 까닭. 추정했거나 번호가 없으면 None."""
+    found = _PRODUCT_NO_IN_NAME.findall(product_name or '')
+    return _unreliable_last_number(found) if found else None
+
+
 def infer_source(product_name: str | None) -> tuple[str, str] | None:
     """소싱처 미등록 상품명에서 (소싱처 id, 상품번호)를 추정한다. 못 하면 None."""
     found = _PRODUCT_NO_IN_NAME.findall(product_name or '')
-    if not found:
+    if not found or _unreliable_last_number(found):
         return None
     last = found[-1]
     if last.startswith('LE'):
@@ -221,6 +249,8 @@ class WaveOrder(BaseModel):
     inferred_product_id: str | None = None
     # 상품명 끝의 잘린 롯데온 상품번호 — 소싱처는 추정하지 않고 접두어로 수집상품 연결만 시도한다
     inferred_product_prefix: str | None = None
+    # 상품명에 번호는 있지만 품번·색상 코드라 상품번호로 못 쓰는 까닭 — 추정·구매·취소하지 않고 연결을 맡긴다
+    inferred_unreliable: str | None = None
 
     @model_validator(mode='after')
     def _infer_source(self) -> Self:
@@ -247,6 +277,8 @@ class WaveOrder(BaseModel):
             self.inferred_product_id = product_id
         else:
             self.inferred_product_prefix = infer_lotteon_prefix(self.product_name)
+            if not self.inferred_product_prefix:
+                self.inferred_unreliable = uninferable_reason(self.product_name)
         return self
 
     @property

@@ -33,6 +33,9 @@ KAKAO_RETRY_MINUTES = 20
 # 소싱처를 끝내 못 찾은 주문을 취소중으로 정리하기까지 기다리는 시간 — 추정·접두어 연결·판매자상품코드 읽기가 돌 틈을 준다
 UNLINKED_CANCEL_AFTER = timedelta(minutes=60)
 
+# 상품명 속 번호가 품번·색상 코드뿐이라 소싱처 상품번호를 모르는 주문을 넘겨 둘 때 쓰는 작업 오류 이름
+UNLINKED_ERROR = 'unlinked_source'
+
 # 슬랙 최상위 메시지에 싣는 상품명 길이 — 길면 스레드 제목이 읽히지 않는다
 SKU_LIMIT = 40
 # run_forever 가 멈춤 신호를 확인하는 간격(초). 주기가 길어도 종료는 빠르게 한다
@@ -212,6 +215,19 @@ class Intake:
                     self._linked_only.add(order.wave_key)
                     self._link_prefix(wave_order)
                 continue
+            if wave_order.inferred_unreliable and not (wave_order.source_site or '').strip():
+                # 상품명이 잘려 끝의 상품번호가 없고 남은 번호는 품번·색상 코드뿐인 주문 — 그 번호로 사면 다른 상품이고,
+                # 그 번호의 상품이 없다고 재고X 로 취소하면 살 수 있는 주문을 버린다(실기 2026-12-02 20261201135934:
+                # 룰루레몬 색상 코드 072761 → 무신사 72761(신발)로 세 번 헛돎). 사지도 취소하지도 않고 한 번 넘긴다
+                if (
+                    order.wave_key not in handled
+                    and enqueued + unsupported < self._max_new
+                    and not self._already_queued(order)
+                ):
+                    handled.add(order.wave_key)
+                    unsupported += 1
+                    self._hand_unlinked(wave_order, order)
+                continue
             if not self._in_scope(wave_order):
                 # 이행 범위 밖이라도 소싱처 미등록 주문은 상품관리 상품에 연결만 해 둔다(사용자 2026-09-25 — ABC마트).
                 # 연결되면 소싱처가 채워져 다음 주기부터는 추정 주문이 아니다
@@ -272,6 +288,8 @@ class Intake:
             return False
         if wave_order.inferred_product_prefix:
             return False  # 접두어 연결이 아직 가능성이 있다
+        if wave_order.inferred_unreliable:
+            return False  # 상품명의 품번으로 수집상품을 찾을 수 있다 — 취소하지 않고 넘긴다(_hand_unlinked)
         key = (wave_order.id or '').strip()
         if not key or key in self._unlinked_cancelled:
             return key in self._unlinked_cancelled
@@ -310,6 +328,27 @@ class Intake:
                 wave_order.order_number,
                 target,
             )
+
+    def _hand_unlinked(self, wave_order: WaveOrder, order: OrderRef) -> None:
+        """상품번호를 알 수 없는 소싱처 미등록 주문을 큐에 needs_ai 로만 남긴다 — 구매도 취소도 하지 않는다.
+
+        상품명의 품번으로 삼바 상품관리의 수집상품을 찾아 이으면 살 수 있는 주문이다. 삼바에 소싱처가 채워지면
+        (판매자상품코드 읽기·사람·AI 어느 쪽이 이었든) _already_queued 가 이 작업을 다시 큐에 넣는다.
+        """
+        ts = self._post_new(intake_line(order))
+        options: dict[str, object] = (
+            {'_order_received_at': wave_order.paid_at.isoformat()} if wave_order.paid_at else {}
+        )
+        job, _created = self._queue.enqueue(
+            order.order_no, self._requester, options, thread_ts=ts, wave_id=order.wave_id
+        )
+        self._queue.finish(job.id, 'needs_ai', error=UNLINKED_ERROR)
+        line = (
+            f'소싱처 미등록 — {wave_order.inferred_unreliable}. 상품명의 품번으로 수집상품을 찾아 '
+            '연결 필요(연결되면 자동으로 다시 접수) — AI 직접 확인·수리 필요'
+        )
+        log.info('%s %s', order.order_no, line)
+        self._post_line(ts, line)
 
     def _link_prefix(self, wave_order: WaveOrder) -> None:
         """상품명이 잘려 롯데온 상품번호 뒷자리가 없는 주문 — 접두어로 수집상품에 연결만 한다.
@@ -432,6 +471,12 @@ class Intake:
                     )
                     return True
             return False
+        if job.state == 'needs_ai' and job.error == UNLINKED_ERROR:
+            # 상품번호를 몰라 넘겨 둔 주문(_hand_unlinked) — 그 사이 수집상품에 연결돼 소싱처가 채워졌으면 다시 큐에 넣는다
+            if (order.source or '').strip():
+                self._queue.requeue_waiting(job.id, UNLINKED_ERROR)
+                log.info('소싱처가 연결돼 다시 큐에 넣었다: %s (%s)', order.order_no, order.source)
+            return True
         if self._requeue_safe_needs_ai(job):
             return True
         return True
