@@ -459,6 +459,19 @@ def main() -> None:
             '앱이 결제 버튼 차단(safety no_pay)을 지원하지 않아 AI 대행을 끈다 — 앱 재시작 필요'
         )
 
+    # 롯데온 주문 프로필의 로그인 세션 유지 — 큐를 집기 직전 틈에 90분마다 홈을 한 번 연다(비밀번호는 넣지 않는다).
+    # 롯데온을 6.5시간 넘게 안 쓰면 서버 세션이 끝나 주문이 '기존 로그인 미확인'으로 멈췄다(2026-11-26·11-28·12-02).
+    # 끄려면 SAMBA_LOTTEON_KEEPALIVE=0
+    lotteon_keepalive = None
+    if not office_scoped and os.environ.get('SAMBA_LOTTEON_KEEPALIVE') != '0':
+        from samba_agent.ops.lotteon_keepalive import make_lotteon_keepalive
+
+        lotteon_keepalive = make_lotteon_keepalive(
+            settings.bridge_url, settings.bridge_token.get_secret_value()
+        )
+        if lotteon_keepalive is not None:
+            log.info('롯데온 로그인 세션 유지를 켠다 — 작업 사이 90분마다 홈 1회')
+
     worker = Worker(
         WorkerDeps(
             queue=queue,
@@ -490,6 +503,7 @@ def main() -> None:
             ),
             # 앱 채팅이 도는 동안(409 busy)·앱이 꺼진 동안은 큐를 집지 않는다
             ready=lambda: _bridge_ready(bridge),
+            between_jobs=lotteon_keepalive,
             flag_order=flagger.mark if flagger is not None and not office_scoped else None,
             cancel_confirmed=flagger.confirmed if flagger is not None else None,
             add_memo=wave.add_memo if wave is not None else None,

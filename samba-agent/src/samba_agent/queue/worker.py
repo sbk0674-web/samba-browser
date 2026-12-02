@@ -98,6 +98,9 @@ class WorkerDeps:
     # 브릿지가 지금 일을 받을 수 있는가(앱 채팅이 도는 동안은 409 busy). 거짓이면 큐를 집지 않고
     # 다음 주기를 기다린다 — 실기: 사용자가 앱에서 채팅을 돌리는 동안 5건이 전부 bridge_down 으로 사람에게 넘어갔다
     ready: Callable[[], bool] | None = None
+    # 큐를 집기 직전(작업 사이)에 부르는 가벼운 일 — 롯데온 로그인 세션 유지(ops/lotteon_keepalive.py).
+    # 워커 스레드에서 돌아 구매 작업과 겹치지 않는다. 때가 아니면 바로 돌아와야 한다(2초마다 불린다)
+    between_jobs: Callable[[], None] | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.version, str):
@@ -152,6 +155,11 @@ class Worker:
             # (실기 2026-11-29 16:07~: 대기 7건이 폰 선물 수락 재확인 뒤에 줄을 섰다, 사용자 "언제 주문처리할래").
             # 별도 스레드 하나에서 돌리고 구매는 바로 이어 간다. 폰이 이미 쓰이는 중이면 이번 회차는 건너뛴다
             self._start_gift_drain(drain)
+        if self.d.between_jobs is not None:
+            try:
+                self.d.between_jobs()
+            except Exception:  # noqa: BLE001 — 곁다리 일이 실패해도 구매 큐는 돈다
+                _log.exception('작업 사이 처리 실패 — 구매는 계속한다')
         job = self.d.queue.claim()
         if job is None:
             if self.d.operator_drain is not None:
