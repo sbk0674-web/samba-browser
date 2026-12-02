@@ -2348,6 +2348,18 @@ LOGIN_FIELDS_NOT_FOUND = 'fields not found'
 # 앱 로그인 도구가 평문(http) 페이지라 비밀번호를 채우지 않겠다고 거절할 때의 문구(앱 tools.ts INSECURE_PAGE).
 # 이 거절은 앱이 맞다 — 하네스는 https 홈을 다시 열어 볼 뿐, 평문 페이지에서 로그인하게 만들지 않는다
 LOGIN_INSECURE_PAGE = 'insecure page'
+# 롯데온 키마스터 로그인(로그아웃이 확실할 때 한 번)을 부를 수 있는 탭 주소·호스트
+_LOTTEON_TRUSTED_URL = re.compile(r'https://www\.lotteon\.com(?:[/?#]|$)', re.IGNORECASE)
+_LOTTEON_TRUSTED_HOST = re.compile(r'(?:[a-z0-9-]+\.)*lotteon\.com', re.IGNORECASE)
+# 앱 login 도구의 단계 기록 — '로그인: <호스트> (<키마스터 라벨>)'(src/main/agent/tools.ts)
+_LOGIN_STEP_RE = re.compile(r'로그인: (\S+) \((.+)\)')
+# 로그인 제출 결과·사이트 알림에서 잠김·추가 인증·비밀번호 불일치를 알리는 말 — 보이면 다시 시도하지 않는다
+_LOTTEON_LOGIN_BLOCK_RE = re.compile(
+    r'WRONG_PASSWORD|잠금|잠겼|잠김|locked|보호\s*조치|휴면|일시\s*정지|이용\s*제한|'
+    r'본인\s*인증|추가\s*인증|2단계|2FA|OTP|인증\s*번호|일치하지\s*않|비밀번호[^.\n]{0,12}(틀|잘못|오류|확인)|'
+    r'needs_user|captcha|캡차|handoff',
+    re.IGNORECASE,
+)
 # 같은 소싱처에서 다른 계정으로 로그인을 이어 갈 때의 최소 간격(초). 연달아 바꾸면 사이트가 차단한다(실기: SSG)
 _ACCOUNT_SWITCH_GAP_S = 60.0
 
@@ -2570,10 +2582,14 @@ class BuyerAgent(AgentBase):
                 self.tool('wait', ms=_LOGIN_SETTLE_MS * 2 * retry)
         raise AssertionError('unreachable')  # 위 반복은 항상 돌려주거나 던진다
 
-    def _login_check(self, account: str, opened: list[str]) -> None:
-        self.step(f'{self.spec.name}: 로그인 확인({account})')
-        if source_of(self.spec.name).key == 'lotteon':
-            code = r"""
+    def _lotteon_session_state(self, account: str) -> str:
+        """롯데온 주문 프로필 탭의 로그인 상태 — 'signed_in' · 'signed_out' · 'unknown' 중 하나.
+
+        'signed_out' 은 롯데온 https 페이지(로그인 화면 아님)에서 '로그아웃' 없이 '로그인'만 연달아
+        세 번 보였을 때만 준다. 탭을 못 열었거나·못 옮겼거나·주소가 다르거나·확인 호출이 실패하면 'unknown' —
+        그때는 비밀번호를 넣지 않는다.
+        """
+        code = r"""
 const profile=__PROFILE__;
 const before=await tabs.list();
 const lotto=(u)=>/^https:\/\/www\.lotteon\.com(?:[/?#]|$)/i.test(u||'');
@@ -2584,27 +2600,152 @@ try {
   if(!existing){
     const opened=String(await tabs.open({url:'https://www.lotteon.com/',profile}));
     owned=(opened.match(/^ok: tab (\S+)/)||[])[1];
-    if(!owned)return {signed_in:false};
+    if(!owned)return {signed_in:false,state:'unknown'};
   }
-  if(!String(await tabs.switch(existing?.id||owned)).startsWith('ok:'))return {signed_in:false};
+  if(!String(await tabs.switch(existing?.id||owned)).startsWith('ok:'))return {signed_in:false,state:'unknown'};
+  let out=0;
   for(let n=0;n<6;n++){
     const u=String(await page.url());
     if(lotto(u)&&!/login/i.test(u)){
       const id=await page.idOf('로그아웃');
-      if(typeof id==='number'&&id>=0)return {signed_in:true};
-    }
+      if(typeof id==='number'&&id>=0)return {signed_in:true,state:'signed_in'};
+      const li=await page.idOf('로그인');
+      out=(typeof li==='number'&&li>=0)?out+1:0;
+    }else out=0;
     await sleep(500);
   }
-  return {signed_in:false};
+  return {signed_in:false,state:out>=3?'signed_out':'unknown'};
 }finally{if(owned)await tabs.close(owned).catch(()=>{});if(previous)await tabs.switch(previous.id).catch(()=>{});}
 """.replace('__PROFILE__', json.dumps(account), 1)
+        try:
             result = self.json_tool('run_js', code=code, safety='no_pay')
-            if result.get('signed_in') is not True:
+        except AgentFailure as e:
+            self.note('로그인', f'롯데온 로그인 상태 확인 실패: {mask_text(e.reason[:80])}')
+            return 'unknown'
+        if result.get('signed_in') is True:
+            return 'signed_in'
+        if result.get('signed_in') is False and result.get('state') == 'signed_out':
+            return 'signed_out'
+        return 'unknown'
+
+    def _lotteon_login(self, account: str, opened: list[str]) -> None:
+        """롯데온은 주문 프로필의 기존 세션을 쓴다. 로그아웃이 확실할 때만 키마스터 로그인을 한 번 한다.
+
+        조건(하나라도 어긋나면 비밀번호를 넣지 않고 멈춘다):
+        - 상태 확인이 '로그아웃'을 분명히 봤다(확인 실패·애매함 = 'unknown' 은 멈춤)
+        - 계정이 sources.yaml 롯데온 buy_accounts(검증된 주문 프로필)에 있다
+        - 이 실행에서 롯데온 자동 로그인을 아직 안 했다(한 실행에 한 번 — 재시도 없음)
+        - 앱 login 을 부를 탭이 방금 연 그 탭이고, 활성이며, 같은 프로필이고, https://www.lotteon.com 이다
+        제출 뒤: 앱 단계 기록으로 로그인한 호스트·키마스터 라벨이 정확히 그 계정인지 보고, 상태를 다시 확인한다.
+        거절·비밀번호 불일치·잠김·추가 인증·캡차는 다시 시도하지 않고 사람에게 넘긴다.
+        """
+        state = self._lotteon_session_state(account)
+        if state == 'signed_in':
+            self.note('로그인', '롯데온 주문 프로필의 기존 로그인 재사용')
+            return
+        if state != 'signed_out':
+            raise AgentFailure(
+                'needs_ai', '롯데온 주문 프로필의 기존 로그인 미확인 — 비밀번호 재입력 안 함',
+                FailReason.PERMISSION_DENIED,
+            )
+        source = source_of(self.spec.name)
+        if account not in (source.buy_accounts or []):
+            raise AgentFailure(
+                'needs_ai',
+                f'롯데온 로그아웃 확인({account}) — 검증된 주문 프로필이 아니라 비밀번호 재입력 안 함',
+                FailReason.PERMISSION_DENIED,
+            )
+        if getattr(self, '_lotteon_login_attempted', False):
+            raise AgentFailure(
+                'needs_ai',
+                f'롯데온 로그아웃 확인({account}) — 이번 실행에서 자동 로그인을 이미 한 번 했다, 비밀번호 재입력 안 함',
+                FailReason.PERMISSION_DENIED,
+            )
+        self._open_home(account, opened)
+        self.tool('wait', ms=_LOGIN_SETTLE_MS)
+        if not self._lotteon_trusted_tab(account, opened):
+            raise AgentFailure(
+                'needs_ai',
+                f'롯데온 로그아웃 확인({account}) — 로그인할 탭이 롯데온 https 주문 프로필 탭으로 확인되지 않아 비밀번호 재입력 안 함',
+                FailReason.PERMISSION_DENIED,
+            )
+        # 앱 호출 전에 표시한다 — 호출이 실패·예외로 끝나도 같은 실행에서 다시 부르지 않는다
+        self._lotteon_login_attempted = True
+        self.note('로그인', f'{account}: 롯데온 로그아웃 확인 — 키마스터 로그인 1회')
+        try:
+            raw = self.tool('login', accountLabel=account).strip()
+        except AgentFailure as e:
+            raise AgentFailure(
+                'needs_ai',
+                f'롯데온 키마스터 로그인 1회 거절·실패({account}): {mask_text(e.reason[:120])} — 재시도 안 함',
+                e.fail_reason if e.fail_reason == FailReason.CAPTCHA else FailReason.PERMISSION_DENIED,
+            ) from e
+        body, dialogs = split_page_dialogs(raw)
+        body = body.strip()
+        blocked = next((d for d in dialogs if _LOTTEON_LOGIN_BLOCK_RE.search(d)), None)
+        # 정상 제출 문구 'submitted: check the page for success or captcha/2FA' 자체는 고정 안내라 보지 않는다
+        if blocked is not None or (
+            not body.startswith(LOGIN_SUBMITTED) and _LOTTEON_LOGIN_BLOCK_RE.search(body)
+        ):
+            raise AgentFailure(
+                'needs_ai',
+                f'롯데온 로그인이 잠김·추가 인증·비밀번호 불일치를 알림({account}): '
+                f'{mask_text((blocked or body)[:120])} — 재시도 안 함',
+                FailReason.PERMISSION_DENIED,
+            )
+        if body.startswith(LOGIN_SUBMITTED):
+            if not self._lotteon_login_bound(account):
                 raise AgentFailure(
-                    'needs_ai', '롯데온 주문 프로필의 기존 로그인 미확인 — 비밀번호 재입력 안 함',
+                    'needs_ai',
+                    f'롯데온 로그인 제출 뒤 계정·사이트 대조 불가({account}) — 앱 단계 기록에 롯데온 호스트와 '
+                    '그 키마스터 계정이 없다, 재시도 안 함',
                     FailReason.PERMISSION_DENIED,
                 )
-            self.note('로그인', '롯데온 주문 프로필의 기존 로그인 재사용')
+            self.tool('wait', ms=_LOGIN_SETTLE_MS)
+        elif not body.startswith(ALREADY_SIGNED_IN):
+            raise AgentFailure(
+                'needs_ai',
+                f'롯데온 키마스터 로그인 1회 실패({account}): {mask_text(body[:120])} — 재시도 안 함',
+                FailReason.PERMISSION_DENIED,
+            )
+        if self._lotteon_session_state(account) != 'signed_in':
+            raise AgentFailure(
+                'needs_ai',
+                f'롯데온 키마스터 로그인 뒤 주문 프로필 로그인 미확인({account}) — 재시도 안 함',
+                FailReason.PERMISSION_DENIED,
+            )
+        self.note('로그인', f'{account}: 롯데온 키마스터 로그인 뒤 세션 확인')
+
+    def _lotteon_trusted_tab(self, account: str, opened: list[str]) -> bool:
+        """앱 login 이 채울 활성 탭이 방금 연 롯데온 https 탭이고 프로필이 그 계정인지."""
+        if not opened:
+            return False
+        try:
+            targets = json.loads(self.tool('list_tabs'))
+        except (AgentFailure, ValueError):
+            return False
+        for t in targets if isinstance(targets, list) else []:
+            if not isinstance(t, dict) or str(t.get('id') or '') != opened[-1]:
+                continue
+            return (
+                t.get('active') is True
+                and t.get('profile') == account
+                and bool(_LOTTEON_TRUSTED_URL.match(str(t.get('url') or '')))
+            )
+        return False
+
+    def _lotteon_login_bound(self, account: str) -> bool:
+        """앱 login 의 단계 기록 '로그인: <호스트> (<키마스터 라벨>)' 이 롯데온 호스트·정확히 그 계정인지."""
+        for label, _ok in getattr(self, 'last_steps', ()) or ():
+            m = _LOGIN_STEP_RE.fullmatch(str(label).strip())
+            if m and m.group(2) == account and _LOTTEON_TRUSTED_HOST.fullmatch(m.group(1)):
+                return True
+        return False
+
+    def _login_check(self, account: str, opened: list[str]) -> None:
+        self.step(f'{self.spec.name}: 로그인 확인({account})')
+        if source_of(self.spec.name).key == 'lotteon':
+            self._lotteon_login(account, opened)
             return
         # 같은 사이트에서 직전에 다른 계정으로 로그인했으면 간격을 둔다(연달아 바꾸면 차단)
         last = self._last_login

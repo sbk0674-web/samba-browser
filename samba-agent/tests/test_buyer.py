@@ -104,6 +104,207 @@ def test_lotteon_login_does_not_submit_password(reg, monkeypatch, signed_in):
             b._login_as('test-profile')
     assert calls == ['run_js']
 
+
+# ---- 롯데온: 로그아웃이 확실할 때만 키마스터 로그인 1회(실제 브라우저·로그인·주문 없음, 전부 mock) ----
+LOTTE_ACCOUNT = 'buyer01'  # sources.yaml 롯데온 buy_accounts 의 검증된 주문 프로필
+LOTTE_TAB = '0123abcd-0000-4000-8000-000000000001'
+
+
+def lotte_agent(reg, monkeypatch, *, states, login='submitted: check the page for success or captcha/2FA',
+                steps=None, tab=None, probe_error=False):
+    """롯데온 구매 에이전트와 가짜 도구. states 는 상태 확인(run_js) 응답을 차례로 준다."""
+    spec = reg['buyer.lotteon']
+    b = BuyerAgent(spec, BridgeClient(URL, 'a' * 64, allowed=spec.tools), lambda *_: None)
+    monkeypatch.setattr(b, 'step', lambda *_: None)
+    monkeypatch.setattr(b, 'note', lambda *_: None)
+    calls: list[tuple[str, dict]] = []
+    pending = list(states)
+    tab_row = tab if tab is not None else {
+        'id': LOTTE_TAB, 'kind': 'tab', 'url': 'https://www.lotteon.com/p/display/main/lotteon',
+        'active': True, 'profile': LOTTE_ACCOUNT,
+    }
+    login_steps = steps if steps is not None else ((f'로그인: www.lotteon.com ({LOTTE_ACCOUNT})', True),)
+
+    def tool(name, **kwargs):
+        calls.append((name, kwargs))
+        if name == 'run_js':
+            assert kwargs['safety'] == 'no_pay'
+            if probe_error:
+                raise AgentFailure('fail', 'error: page did not respond', FailReason.BRIDGE_DOWN)
+            return json.dumps(pending.pop(0))
+        if name == 'new_tab':
+            assert kwargs == {'url': 'https://www.lotteon.com/', 'profile': LOTTE_ACCOUNT}
+            return f'ok: tab {LOTTE_TAB}'
+        if name == 'list_tabs':
+            return json.dumps([tab_row])
+        if name == 'login':
+            assert kwargs == {'accountLabel': LOTTE_ACCOUNT}  # 라벨만 넘긴다 — 비밀번호는 앱이 키마스터에서
+            if isinstance(login, Exception):
+                raise login
+            b.last_steps = login_steps
+            return login
+        if name in ('wait', 'close_tab'):
+            return 'ok'
+        raise AssertionError(f'예상치 못한 도구: {name}')
+
+    monkeypatch.setattr(b, 'tool', tool)
+    return b, calls
+
+
+SIGNED_OUT = {'signed_in': False, 'state': 'signed_out'}
+SIGNED_IN = {'signed_in': True, 'state': 'signed_in'}
+
+
+def names(calls):
+    return [n for n, _ in calls]
+
+
+def test_lotteon_signed_out_logs_in_once_and_verifies(reg, monkeypatch):
+    b, calls = lotte_agent(reg, monkeypatch, states=[SIGNED_OUT, SIGNED_IN])
+    b._login_as(LOTTE_ACCOUNT)
+    assert names(calls).count('login') == 1
+    assert names(calls) == ['run_js', 'new_tab', 'wait', 'list_tabs', 'login', 'wait', 'run_js', 'close_tab']
+    # 어떤 호출 인자에도 비밀번호·쿠키가 없다
+    assert all('password' not in json.dumps(kw, ensure_ascii=False).lower() for _, kw in calls)
+
+
+@pytest.mark.parametrize(
+    'state',
+    [
+        {'signed_in': False},  # 옛 응답·탭 못 엶 = 불명
+        {'signed_in': False, 'state': 'unknown'},
+        {'signed_in': None, 'state': 'signed_out'},  # 모양이 어긋나면 불명
+        {'state': 'signed_out'},
+    ],
+)
+def test_lotteon_unknown_state_never_submits(reg, monkeypatch, state):
+    b, calls = lotte_agent(reg, monkeypatch, states=[state])
+    with pytest.raises(AgentFailure) as e:
+        b._login_as(LOTTE_ACCOUNT)
+    assert e.value.status == 'needs_ai'
+    assert '비밀번호 재입력 안 함' in e.value.reason
+    assert names(calls) == ['run_js']
+
+
+def test_lotteon_probe_failure_never_submits(reg, monkeypatch):
+    b, calls = lotte_agent(reg, monkeypatch, states=[], probe_error=True)
+    with pytest.raises(AgentFailure) as e:
+        b._login_as(LOTTE_ACCOUNT)
+    assert e.value.status == 'needs_ai'
+    assert '기존 로그인 미확인' in e.value.reason
+    assert 'login' not in names(calls)
+
+
+def test_lotteon_unverified_profile_never_submits(reg, monkeypatch):
+    b, calls = lotte_agent(reg, monkeypatch, states=[SIGNED_OUT])
+    with pytest.raises(AgentFailure) as e:
+        b._login_as('someone-else')
+    assert '검증된 주문 프로필이 아니' in e.value.reason
+    assert names(calls) == ['run_js']
+
+
+@pytest.mark.parametrize(
+    'tab',
+    [
+        {'id': LOTTE_TAB, 'url': 'http://www.lotteon.com/', 'active': True, 'profile': LOTTE_ACCOUNT},
+        {'id': LOTTE_TAB, 'url': 'https://www.lotteon.com.evil.example/', 'active': True, 'profile': LOTTE_ACCOUNT},
+        {'id': LOTTE_TAB, 'url': 'https://www.lotteon.com/', 'active': True, 'profile': 'default'},
+        {'id': LOTTE_TAB, 'url': 'https://www.lotteon.com/', 'active': False, 'profile': LOTTE_ACCOUNT},
+        {'id': 'other-tab-id-0000', 'url': 'https://www.lotteon.com/', 'active': True, 'profile': LOTTE_ACCOUNT},
+    ],
+)
+def test_lotteon_untrusted_tab_never_submits(reg, monkeypatch, tab):
+    b, calls = lotte_agent(reg, monkeypatch, states=[SIGNED_OUT], tab=tab)
+    with pytest.raises(AgentFailure) as e:
+        b._login_as(LOTTE_ACCOUNT)
+    assert e.value.status == 'needs_ai'
+    assert 'login' not in names(calls)
+    assert ('close_tab', {'id': LOTTE_TAB}) in calls  # 연 탭은 닫는다
+
+
+@pytest.mark.parametrize(
+    'login',
+    [
+        'failed: WRONG_PASSWORD — www.lotteon.com says the id or password does not match. Do NOT retry',
+        'page dialog: "로그인 5회 실패로 계정이 잠금 처리되었습니다"\nsubmitted: check the page for success or captcha/2FA',
+        'page dialog: "본인인증이 필요합니다"\nsubmitted: check the page for success or captcha/2FA',
+        'account not found: use list_accounts',
+        'not found: no login password saved for this account',
+        'fields not found: navigate to the login page first',
+        'filled: submit is disabled by setting; ask the user to press login',
+    ],
+)
+def test_lotteon_login_refusal_lockout_mfa_no_retry(reg, monkeypatch, login):
+    b, calls = lotte_agent(reg, monkeypatch, states=[SIGNED_OUT, SIGNED_OUT], login=login)
+    with pytest.raises(AgentFailure) as e:
+        b._login_as(LOTTE_ACCOUNT)
+    assert e.value.status == 'needs_ai'
+    assert '재시도 안 함' in e.value.reason
+    assert names(calls).count('login') == 1
+    # 같은 실행에서 다시 불려도 두 번째 비밀번호 입력은 없다
+    with pytest.raises(AgentFailure) as again:
+        b._login_as(LOTTE_ACCOUNT)
+    assert '이미 한 번' in again.value.reason
+    assert names(calls).count('login') == 1
+
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        AgentFailure('fail', 'login 거절: refused: KeyMaster access policy is Never', FailReason.PERMISSION_DENIED),
+        AgentFailure('fail', 'login 거절: refused: insecure page (https required)', FailReason.PERMISSION_DENIED),
+        AgentFailure('needs_ai', '사람 확인 필요: login', FailReason.CAPTCHA),
+    ],
+)
+def test_lotteon_login_tool_refused_no_retry(reg, monkeypatch, error):
+    b, calls = lotte_agent(reg, monkeypatch, states=[SIGNED_OUT], login=error)
+    with pytest.raises(AgentFailure) as e:
+        b._login_as(LOTTE_ACCOUNT)
+    assert e.value.status == 'needs_ai'  # 'fail' 로 두면 감독자가 다시 돌릴 수 있다
+    assert '재시도 안 함' in e.value.reason
+    assert names(calls).count('login') == 1
+    if error.fail_reason == FailReason.CAPTCHA:
+        assert e.value.fail_reason == FailReason.CAPTCHA
+
+
+@pytest.mark.parametrize(
+    'steps',
+    [
+        (),  # 단계 기록 없음 → 대조 불가
+        (('로그인: www.lotteon.com (buyer01x)', True),),  # 다른 키마스터 계정
+        (('로그인: members.example.com (buyer01)', True),),  # 다른 사이트
+        (('로그인: www.lotteon.com.evil.example (buyer01)', True),),
+    ],
+)
+def test_lotteon_login_account_binding_mismatch_stops(reg, monkeypatch, steps):
+    b, calls = lotte_agent(reg, monkeypatch, states=[SIGNED_OUT, SIGNED_IN], steps=steps)
+    with pytest.raises(AgentFailure) as e:
+        b._login_as(LOTTE_ACCOUNT)
+    assert '계정·사이트 대조 불가' in e.value.reason
+    assert names(calls).count('login') == 1
+
+
+def test_lotteon_login_not_confirmed_after_submit_stops(reg, monkeypatch):
+    b, calls = lotte_agent(reg, monkeypatch, states=[SIGNED_OUT, SIGNED_OUT, SIGNED_OUT])
+    with pytest.raises(AgentFailure) as e:
+        b._login_as(LOTTE_ACCOUNT)
+    assert '로그인 뒤 주문 프로필 로그인 미확인' in e.value.reason
+    assert names(calls).count('login') == 1
+    with pytest.raises(AgentFailure):
+        b._login_as(LOTTE_ACCOUNT)
+    assert names(calls).count('login') == 1
+
+
+def test_lotteon_already_signed_in_answer_still_reverified(reg, monkeypatch):
+    b, calls = lotte_agent(
+        reg, monkeypatch, states=[SIGNED_OUT, {'signed_in': False, 'state': 'unknown'}],
+        login='already signed in (로그아웃)',
+    )
+    with pytest.raises(AgentFailure) as e:
+        b._login_as(LOTTE_ACCOUNT)
+    assert '로그인 미확인' in e.value.reason
+
+
 def page(text: str) -> httpx.Response:
     return httpx.Response(200, json={'ok': True, 'result': text, 'steps': []})
 
