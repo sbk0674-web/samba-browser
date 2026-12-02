@@ -29,6 +29,7 @@ from samba_agent.agents.order_identity import (
     color_code_conflict,
     cross_color_conflict,
     option_color_filter,
+    unpad_letter_size,
 )
 from samba_agent.agents.registry import AgentSpec
 from samba_agent.failures import FailReason
@@ -1152,9 +1153,10 @@ def matching_options(options: list[str], wanted: str | None) -> list[str]:
         ]
         # 사이즈 글자가 서로 다르면(주문 XL ↔ 선택지 2XL·XXL) 글자 포함으로 맞추지 않는다
         # (실기 2026-09-30 그랜드스테이지: XL 품절인데 2XL 을 후보로 봐 품절 확증을 놓쳤다)
-        wl = size_letters(w)
+        # 진짜 사이즈 글자와 FREE 가 같이 적힌 주문('00M FREE' — 둘째 옵션 칸이 FREE 하나)은 FREE 를 빼고 견준다
+        wl = real_size_letters(w)
         if wl:
-            contains = [o for o in contains if not size_letters(o) or size_letters(o) == wl]
+            contains = [o for o in contains if not size_letters(o) or real_size_letters(o) == wl]
         if contains:
             return contains
         # 주문 옵션이 "카키 085(L) NP6KP12C" 처럼 여러 단계·품번이 섞인 경우 — 토큰 하나가 후보 안에 있으면 맞는 것으로
@@ -1179,8 +1181,8 @@ def matching_options(options: list[str], wanted: str | None) -> list[str]:
             if wl:
                 # 색 조각('02블랙')만 걸린 후보라도 사이즈 글자가 주문과 다르면 아니다 — 2단 옵션 목록이
                 # ['02블랙 S', 'M'] 처럼 첫 사이즈만 색에 붙어 나와 M 주문에 S 를 골랐다(실기 2026-10-18 무신사 지오다노 2건 사이즈 오구매)
-                by_piece = [o for o in by_piece if not size_letters(o) or size_letters(o) == wl]
-                by_tok = [o for o in by_tok if not size_letters(o) or size_letters(o) == wl]
+                by_piece = [o for o in by_piece if not size_letters(o) or real_size_letters(o) == wl]
+                by_tok = [o for o in by_tok if not size_letters(o) or real_size_letters(o) == wl]
             # 모든 선택지에 든 조각(색상 'YEL' ↔ 'YEL 230'…'YEL 290')은 가르는 힘이 없다 — 다음 조각으로 본다
             # (실기 2026-09-29 패션플러스: 주문 'YEL 270' 에 12개 전부가 후보가 돼 없는 270 을 골랐다)
             if len(live) > 1 and len(by_piece or by_tok) == len(live):
@@ -1215,9 +1217,9 @@ def matching_options(options: list[str], wanted: str | None) -> list[str]:
     if len(digits) == 1:
         by_digit = [o for o in live if re.findall(r'\d+', o) == digits]
         # 색 번호('02')만 같은 후보는 사이즈 글자가 다르면 아니다(M 주문에 '02블랙 S')
-        wl_all = size_letters(w)
+        wl_all = real_size_letters(w)
         if wl_all:
-            by_digit = [o for o in by_digit if not size_letters(o) or size_letters(o) == wl_all]
+            by_digit = [o for o in by_digit if not size_letters(o) or real_size_letters(o) == wl_all]
         if by_digit:
             return by_digit
     return []
@@ -1247,6 +1249,10 @@ def size_letters(text: str) -> set[str]:
     실기 2026-09-25: 주문 '라이트 블루 프리 사이즈' ↔ 선택지 'FREE' 를 AI 가 계정마다 다르게 판단해
     buyer01 이 품절로 빠지고 비싼 계정만 남아 마진 미달로 멈췄다.
     """
+    # 무신사 세 글자 사이즈 코드('0XS'·'00S'·'00M'·'00L'·'0XL')의 앞 0 은 자릿수 채움이다 — 떼고 읽는다
+    # (실기 2026-12-02 무신사 던스트 21315233390503299: '크림 S' 주문에 맞게 담긴 'CREAM · 00S' 를 주문서 옵션 불일치로 멈췄다)
+    # 대문자 코드만 뗀다 — 상품명 '캠퍼스 00s'(2000년대)의 s 는 사이즈가 아니다
+    text = unpad_letter_size(text)
     upper = re.sub(r'프리\s*사이즈|프리(?=\s|$)|원\s*사이즈', ' FREE ', text.upper())
     # 원사이즈 표기(OSFM·O/S·ONE SIZE·ONE)도 FREE 로 맞춘다(실기 2026-09-27 무신사 287: 주문 '프리 사이즈' ↔ 'OSFM')
     upper = re.sub(r'(?<![A-Z])(?:OSFM|O/S|ONE\s*SIZE|ONE)(?![A-Z])', ' FREE ', upper)
@@ -1257,6 +1263,16 @@ def size_letters(text: str) -> set[str]:
 
 
 _SIZE_LETTER_SAME = {'XXL': '2XL', 'XXXL': '3XL', 'XXS': '2XS', 'XXXS': '3XS'}
+
+
+def real_size_letters(text: str) -> set[str]:
+    """사이즈 글자 — 진짜 사이즈 글자(S·M·L…)와 FREE 가 같이 있으면 FREE 는 뺀다.
+
+    둘째 옵션 칸이 FREE 하나뿐인 상품은 주문 옵션이 '00M FREE' 로 오고 주문서엔 'BLACK · 00M' 만 보인다 — 같은 사이즈다
+    (결제 직전 대조 order_form_mismatch 와 같은 규칙).
+    """
+    letters = size_letters(text)
+    return letters - {'FREE'} if len(letters) > 1 else letters
 
 
 def size_letter_options(options: list[str], wanted: str | None) -> list[str]:

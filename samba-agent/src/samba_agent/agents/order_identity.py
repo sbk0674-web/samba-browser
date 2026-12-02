@@ -17,6 +17,23 @@ def color_code_conflict(wanted: object, actual: object) -> bool:
 _SIZE_ONLY = re.compile(r'^(?:\d{2,3}(?:\([a-z0-9]+\))?|\d?x{0,3}[sml]|free|f)$', re.IGNORECASE)
 
 
+# 무신사 세 글자 사이즈 코드 — 앞의 0 은 자릿수 채움이다('0XS'·'00S'·'00M'·'00L'·'0XL' = XS·S·M·L·XL).
+# 숫자 뒤('100L'·'1.00L')·품번 조각('A00S')·세 글자가 아닌 것('0S'·'000S')은 건드리지 않는다
+# 대문자 코드만 본다 — 상품명 '캠퍼스 00s'(2000년대)의 s 는 사이즈가 아니다. 대소문자를 바꾸기 전의 글자에 쓴다
+_ZERO_PADDED_SIZE_RE = re.compile(
+    r'(?<![A-Za-z0-9.])(?:00(?=[SML](?![A-Za-z0-9]))|0(?=X[SL](?![A-Za-z0-9])))'
+)
+
+
+def unpad_letter_size(text: str) -> str:
+    """세 글자 사이즈 코드의 자릿수 채움 0 을 뗀다 — '00S' → 'S', '0XL' → 'XL'. 다른 글자는 그대로 둔다.
+
+    실기 2026-12-02 무신사 던스트 맨투맨 21315233390503299: 선택지가 0XS·00S·00M·00L·0XL 이고(실측표도 XS~XL 다섯 칸)
+    주문 '크림 S' 에 맞게 담긴 주문서 'CREAM · 00S' 를 '주문서 옵션 불일치'로 멈췄다. 스냅샷 스크립트는 이미 앞의 0 을 떼고 고른다.
+    """
+    return _ZERO_PADDED_SIZE_RE.sub('', text)
+
+
 _KO_COLOR = {
     '블랙': 'black', '검정': 'black', '백홍색': 'white', '화이트': 'white', '흰색': 'white', '그레이': 'grey', '회색': 'grey',
     '베이지': 'beige', '네이비': 'navy', '아이보리': 'ivory', '샌드': 'sand', '크림': 'cream', '코코아': 'cocoa',
@@ -31,7 +48,8 @@ _KO_COLOR = {
 
 def _tokens(value: object) -> list[str]:
     """옵션 글자를 낱말로 — 주문 옵션에만 붙는 수량('1개')은 뺀다."""
-    text = re.sub(r'(?<!\S)\d+\s*개(?!\S)', ' ', str(value or '').casefold())
+    # 세 글자 사이즈 코드 '00S'·'0XL' 은 'S'·'XL' 과 같다(실기 2026-12-02 무신사 21315233390503299 '크림 S' ↔ 'CREAM · 00S')
+    text = re.sub(r'(?<!\S)\d+\s*개(?!\S)', ' ', unpad_letter_size(str(value or '')).casefold())
     # 신발 사이즈 '250MM' 은 '250' 과 같다(실기 2026-11-04 롯데온 4127 'BLK(BLACK) 250 NS87R61A' ↔ '250MM')
     text = re.sub(r'(?<=\d)\s*mm\b', '', text)
     # 옵션 이름표 '[SIZE]S'·'[COLOR]블랙' 의 이름표는 값이 아니다(실기 2026-11-04 29CM 4131 '그레이 S' ↔ '[SIZE]S')
