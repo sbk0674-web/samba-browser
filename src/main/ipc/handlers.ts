@@ -40,7 +40,8 @@ import {
   IDLE_SWEEP_INTERVAL_MS,
   WindowUsage,
   isBlankUrl,
-  pickIdleWindows
+  pickIdleWindows,
+  type IdleWindowCandidate
 } from '../browser/idle-windows'
 import { ClosedTabStack, newProfileName, runGesture, type GestureDeps } from '../browser/gestures'
 import { SettingsStore } from '../settings/store'
@@ -384,21 +385,44 @@ export function registerIpc(
     }
     const alive = windows.all()
     const home = defaultTabUrl(settings.get())
-    const ids = pickIdleWindows(
-      alive.map((e) => ({
-        id: e.id,
-        name: e.name,
-        primary: e.id === primaryId,
-        focused: e.win.isFocused(),
-        lastUsedAt: windowUsage.lastUsedAt(e.id),
-        inflight: windowUsage.inflightOf(e.id),
-        blank: e.tabs
-          .listAll()
-          .filter((t) => t.kind !== 'popup' && e.tabs.isUserTab(t.id))
-          .every((t) => isBlankUrl(t.url, home))
-      })),
-      Date.now()
-    )
+    // 창 하나의 검사가 던져도 나머지 창은 계속 검사한다 — 한 창 때문에 청소기 전체가 조용히 멈춰
+    // 방치 창이 18시간 넘게 안 닫혔다(2026-12-03). 던진 창은 이번 검사에서만 빼고 로그를 남긴다
+    const candidates: IdleWindowCandidate[] = []
+    for (const e of alive) {
+      try {
+        candidates.push({
+          id: e.id,
+          name: e.name,
+          primary: e.id === primaryId,
+          focused: e.win.isFocused(),
+          lastUsedAt: windowUsage.lastUsedAt(e.id),
+          inflight: windowUsage.inflightOf(e.id),
+          blank: e.tabs
+            .list()
+            .filter((t) => e.tabs.isUserTab(t.id))
+            .every((t) => isBlankUrl(t.url, home))
+        })
+      } catch (err) {
+        console.warn(
+          `[창] 방치 검사 실패 #${e.id} '${e.name ?? ''}': ${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+    }
+    const ids = pickIdleWindows(candidates, Date.now())
+    // 청소기가 실제로 도는지 로그로 확인할 수 있게 별칭 창이 있을 때 10분에 한 번 상태를 남긴다
+    if (candidates.some((c) => c.name !== null) && Date.now() - lastSweepLogAt >= 10 * 60 * 1000) {
+      lastSweepLogAt = Date.now()
+      console.info(
+        `[창] 방치 검사: ${candidates
+          .filter((c) => c.name !== null)
+          .map((c) => {
+            const idleMin = Math.round((Date.now() - c.lastUsedAt) / 60000)
+            const flags = `${c.blank ? ' 빈창' : ''}${c.focused ? ' 포커스' : ''}${c.inflight > 0 ? ` 진행${c.inflight}` : ''}`
+            return `#${c.id}'${c.name}' ${idleMin}분${flags}`
+          })
+          .join(', ')}`
+      )
+    }
     for (const id of ids) {
       const entry = windows.byId(id)
       if (!entry) continue
@@ -406,6 +430,7 @@ export function registerIpc(
       // 자동화 탭은 기본 창으로 옮기지 않고 같이 닫는다 — 오래 안 불린 작업 탭이 주문처리 창에 쌓이지 않게
       for (const t of entry.tabs.list()) if (!entry.tabs.isUserTab(t.id)) entry.tabs.close(t.id)
       if (!entry.win.isDestroyed()) entry.win.close()
+  let lastSweepLogAt = 0
     }
   }
   const idleSweepTimer = setInterval(sweepIdleWindows, IDLE_SWEEP_INTERVAL_MS)
