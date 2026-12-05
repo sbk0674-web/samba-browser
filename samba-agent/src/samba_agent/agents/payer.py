@@ -1046,7 +1046,11 @@ def _source_order_no(page: str, tabs: str = '') -> str | None:
     # 완료 화면 주소의 번호가 가장 확실하다 — 화면 글자의 '주문번호'는 다른 주문(추천·최근 주문·다른 탭)일 수 있다
     # (실기 2026-09-28 무신사 3474468594: 주소는 …/order/result/202609281237190008 인데 글자에서
     # 2026092815965556 을 읽어 기입했다). 화면 첫 줄(URL: …)을 먼저 본다
-    m = RESULT_URL_ORDER_NO_RE.search(page.splitlines()[0] if page.strip() else '')
+    # 화면 주소 줄은 'URL:' 로 시작한다. 그 위에 광고 덮개 줄(OVERLAY: …)이 먼저 올 수 있어 첫 줄만 보면 놓친다
+    # (실기 2026-12-05 KT알파 20261205103593000:001: 래플 덮개 줄 탓에 본문 속 다른 번호 2026120216262411 을 기입)
+    head = page.split('PAGE TEXT:', 1)[0].splitlines() if page.strip() else []
+    url_line = next((ln for ln in head if ln.startswith('URL:')), head[0] if head else '')
+    m = RESULT_URL_ORDER_NO_RE.search(url_line)
     if m:
         return m.group(1) or m.group(2) or m.group(3)
     m = SOURCE_ORDER_NO_RE.search(page)
