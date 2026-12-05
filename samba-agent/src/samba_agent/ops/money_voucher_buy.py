@@ -368,6 +368,13 @@ def pin_entered(steps: Iterable[tuple[str, bool]]) -> bool:
     return any(ok and str(lbl).strip().startswith(PIN_DONE_STEP) for lbl, ok in steps)
 
 
+def no_phone_not_connected(reply: str, requested_serial: str | None) -> bool:
+    """money_pay_phone.no_phone_not_connected 의 얇은 위임(지연 import — 순환 방지)."""
+    from samba_agent.ops.money_pay_phone import no_phone_not_connected as _impl
+
+    return _impl(reply, requested_serial)
+
+
 def pick_new_order(nos: Iterable[str], baseline: Iterable[str], since: datetime) -> str | None:
     """상품권 주문내역 번호 중 기준 목록에 없고 since(여유 60초) 뒤에 결제된 가장 새 번호."""
     base = set(baseline)
@@ -406,8 +413,28 @@ def load_state(path: Path) -> dict[str, Any]:
     return {'runs': []}
 
 
+def _preserve_if_corrupt(path: Path) -> None:
+    try:
+        raw = path.read_text(encoding='utf-8')
+    except OSError:
+        return  # 없거나 못 읽음 — 없으면 새로 시작, 못 읽으면 그대로 두고 쓰기가 실패하게 둔다
+    try:
+        v = json.loads(raw)
+        if isinstance(v, dict) and isinstance(v.get('runs'), list):
+            return
+    except ValueError:
+        pass
+    with contextlib.suppress(OSError):
+        stamp = now_kst().strftime('%Y%m%d%H%M%S')
+        path.with_name(f'{path.stem}.corrupt-{stamp}{path.suffix}').write_text(raw, encoding='utf-8')
+
+
 def save_run(path: Path, run: dict[str, Any]) -> None:
-    """실행 하나를 run_id 로 덮어쓰거나 붙인다(최근 50개). 임시 파일 → 교체로 원자적으로 쓴다."""
+    """실행 하나를 run_id 로 덮어쓰거나 붙인다(최근 50개). 임시 파일 → 교체로 원자적으로 쓴다.
+
+    기존 파일이 깨져 있으면 새로 시작하기 전에 깨진 파일을 옆에 보존한다(손상 증거를 지우지 않는다 — 복구 대조가 별도 장부로 본다).
+    """
+    _preserve_if_corrupt(path)
     state = load_state(path)
     runs = [r for r in state['runs'] if r.get('run_id') != run.get('run_id')]
     runs.append(dict(run))
@@ -742,6 +769,55 @@ const warn = (tx.match(/[^.!?]{0,40}(입력|선택|동의|확인)해\s*주세요
 return JSON.stringify({popups:out, url:String(await page.url()), warn})
 '''
 
+# 카드 한도 거절 알림 전용 — 이 주문서 탭이 연(openerId 일치) 팝업이 정확히 1개이고 https://sps.lottecard.co.kr 일 때만
+# 그 팝업 하나를 읽는다. 원문은 브리지 결과로 내보내지 않고 JS 에서 분류(monthly|unspecified)만 돌려준다.
+# 불일치·여럿·대상 없음·보안/비밀번호 화면이면 page.get 을 하지 않거나 분류 없음(null). 끝나면 항상 주문서 탭으로 복원한다.
+# 분류 규칙은 money_pay_phone.card_limit_class 와 같다(정규식·거부 말 동일하게 유지할 것).
+_LIMIT_POPUP_JS = r'''
+const TAB = __TAB__
+const NONE = (why) => JSON.stringify({cls:null, why})
+const okUrl = (s) => /^https:\/\/sps\.lottecard\.co\.kr(?::443)?(?:[\/?#]|$)/.test(String(s||''))
+const L = await tabs.list()
+if (!L.some(t => String(t.id) === TAB && t.kind !== 'popup')) return NONE('주문서 탭 없음')
+const mine = L.filter(t => t.kind === 'popup' && t.openerId != null && String(t.openerId) === TAB)
+if (mine.length !== 1) return NONE('이 탭이 연 팝업 ' + mine.length + '개')
+const p = mine[0]
+if (!okUrl(p.url)) return NONE('롯데카드 호스트 아님')
+let cls = null, why = ''
+try {
+  await tabs.switch(String(p.id))
+  if (!okUrl(await page.url())) { why = '이동 뒤 호스트 아님' }
+  else {
+    const raw = String((await page.get({})).tree||'').split('PAGE TEXT:')[1] || ''
+    const flat = raw.slice(0, 4000).replace(/[ \t\r\f\v]+/g, ' ')
+    const low = flat.toLowerCase()
+    const SECURE = ['비밀번호', '보안', '키패드', 'pin', 'otp', '인증번호', '보안카드']
+    const GLOBAL = ['이상거래', '이상 거래', '거래정지', '거래 정지', '인증 실패', '인증실패', '본인확인', '본인 확인']
+    const NEAR = ['가맹점', '구매한도', '구매 한도', '상품권', '판매한도', '판매 한도']
+    const CLAUSE = ['않', '아닙', '아니', '경우', '시에', '하면', '라면', '예시', '예:', '예)', '안내', '가이드', '참고', '확인하세요', '하세요', '수 있', '될 수', '미만', '이하', '진행 중', '진행중', '대기', '확인 중', '확인중']
+    const PERIOD = ['일일', '1일', '하루', '일 한도', '일한도', '1회', '회당', '건당', '1건', '한 번', '1번']
+    const MONTHLY = /월(?:간)?\s*(?:이용|사용|결제|카드|승인)?\s*한도\s*(?:를|가|이|은|는)?\s*(?:초과|부족|넘)/
+    const LIMIT = /(승인|카드|이용)\s*한도\s*(를|가|이|은|는)?\s*(초과|부족|넘)/
+    const SPLIT = /[.\n!?;|·]|(?:\s-\s)/
+    const SI = /(?:^|[^가-힣])시(?:\s|$)/
+    const has = (s, ws) => ws.some(w => s.includes(w))
+    if (has(low, SECURE)) { why = '보안 화면' }
+    else if (!has(flat, GLOBAL)) {
+      for (const c of flat.split(SPLIT)) {
+        if (has(c, NEAR) || has(c, CLAUSE) || SI.test(c) || has(c, PERIOD)) continue
+        if (MONTHLY.test(c)) { cls = 'monthly'; break }
+        if (LIMIT.test(c)) cls = 'unspecified'
+      }
+    }
+  }
+} catch (e) { why = '읽기 실패' }
+try { await tabs.switch(TAB) } catch (e) {}
+return JSON.stringify({cls, why})
+'''
+
+# JS 분류 → popup_limit_class 가 다시 같은 분류로 읽는 고정 문구(원문 대신 쓴다)
+_LIMIT_CLASS_TEXT = {'monthly': '월 이용한도 초과', 'unspecified': '이용한도 초과'}
+
 # 헥토 창을 닫은 뒤 같은 주문서 탭을 다시 읽는다 — 탭이 그대로인지·남은 결제창·주문서 값·안내창 문구.
 # 아무것도 누르지 않는다(읽기만). 요소 목록은 _FORM_JS 와 같은 모양(개인정보 값은 비었는지만)
 _RECHECK_JS = r'''
@@ -846,6 +922,35 @@ class Notifier:
 
 class Abort(Exception):
     """이 실행을 멈출 사유(결제 전)."""
+
+
+def is_stuck_reply(reply: str) -> bool:
+    """phone_approve_payment 응답이 'refused: stuck ...' 인가."""
+    return bool(re.match(r'^\s*refused:\s*stuck\b', reply, re.IGNORECASE))
+
+
+def phone_label(hardware: str | None) -> str:
+    """알림에 쓸 폰 표시 — 키마스터에서 확인된 '서병기'·'임성희', 못 확인하면 시리얼 끝 4자리만."""
+    if not hardware:
+        return '결제 폰 미확인'
+    try:
+        from samba_agent.ops.money_pay_phone import db_path_default, read_keymaster_phones
+
+        for label, serial in read_keymaster_phones(db_path_default()).items():
+            if serial == hardware:
+                return f'{label}폰'
+    except Exception as e:  # noqa: BLE001 — 표시용 조회 실패는 끝 4자리로 대체
+        log.warning('폰 표시 조회 실패: %s', type(e).__name__)
+    return f'폰 …{hardware[-4:]}'
+
+
+def stuck_alert_text(label: str, remain_s: int) -> str:
+    """승인 멈춤 조치 알림 문구. 숫자코드·비밀번호·시리얼 원문은 넣지 않고 잔여 시간만 싣는다. 원인은 단정하지 않는다."""
+    mm, ss = divmod(max(0, int(remain_s)), 60)
+    return (
+        f'⚠️ 폰 승인 멈춤 — 대상 {label} · 앱 디지로카(로카페이) · 진행 중 결제 1건(남은 시간 {mm}분 {ss}초). '
+        '지금 할 일: 폰에서 디지로카가 로그인·안내 화면인지 확인하고, 진행 중인 건만 확인해 주세요(원인 미확정).'
+    )
 
 
 def is_dry_run_reply(reply: str) -> bool:
@@ -971,6 +1076,20 @@ def force_stop_lcac(serial_want: str | None = None, adb: str | None = None) -> s
     return '끔'
 
 
+def _make_transport_resolver(runner: 'Runner') -> Callable[[str], Any]:
+    """승인 직전 하드웨어 시리얼 → 실제 adb 연결 이름 확정(읽기 전용 adb). 이미 쥔 폰 잠금의 시리얼과 대조한다."""
+    from samba_agent.ops.money_pay_phone import default_adb_run, resolve_transport
+    from samba_agent.ops.ssg_gift_accept import DEFAULT_ADB
+
+    run = default_adb_run(os.environ.get('SAMBA_ADB') or DEFAULT_ADB)
+
+    def resolve(hardware: str) -> Any:
+        locks = runner.phone_locks
+        return resolve_transport(run, hardware, locks.serial if locks is not None else None)
+
+    return resolve
+
+
 @dataclass
 class Runner:
     bridge: BridgeClient
@@ -991,6 +1110,13 @@ class Runner:
     phone_locks: PhoneLocks | None = None
     # 승인 직전 디지로카 앱 끄기(결과 한 줄). None 이면 안 함(테스트). main 이 force_stop_lcac 를 넣는다
     stop_lcac: Callable[[], str] | None = None
+    # 예약 채우기(시도 장부 + 폰 전환)가 켠 신규 시도 전용: 승인 시작 전 '요청 폰 연결 안 됨' 거절이면 사람 입력 대기 없이
+    # 결제창을 닫고 주문내역으로 판정해 끝낸다. 꺼져 있으면(기본) 예전처럼 사람 입력을 기다린다
+    no_phone_recover: bool = False
+    # 하드웨어 시리얼 → 실제 adb 연결 이름 확정(None 이면 하드웨어 시리얼 그대로 실음: 테스트). main 이 넣는다
+    resolve_transport: Callable[[str], Any] | None = None
+    # 예약 경로 전용: 폰 승인 'refused: stuck' 조치 알림용 채널(--no-slack 이어도 이 알림만 보낸다). None 이면 안 보냄
+    stuck_alert: Notifier | None = None
     # [결제 완료] 재시도 간격 대기(테스트에서 바꾼다)
     sleep: Callable[[float], None] = time.sleep
 
@@ -1238,6 +1364,25 @@ class Runner:
         code = m.group(1)
         code_at = time.monotonic()
         dry = self.dry_run_digits is not None
+        from samba_agent.ops.ssg_gift_accept import DEFAULT_PHONE, pay_phone
+
+        # 요청 폰: 하드웨어 시리얼(요약·한도/전환 판단용 정체성)과 앱에 실을 실제 adb 연결 이름(요청용)을 가른다.
+        # 앱은 요청 phoneSerial 을 연결 이름과 문자열 비교하므로 무선(IP:포트·adb-…)은 하드웨어 시리얼로 못 찾는다(2026-12-02)
+        # 예약 자동 폰 고르기(SAMBA_PAY_PHONE_EXPLICIT=1)는 임성희폰이어도 시리얼을 넘긴다 — 안 넘기면 앱이 계정 담당 폰
+        # (키마스터상 서병기폰일 수 있음)으로 승인해 고른 폰과 승인 폰이 어긋난다
+        hardware: str | None = None
+        request_serial: str | None = None
+        if pay_phone() != DEFAULT_PHONE or os.environ.get('SAMBA_PAY_PHONE_EXPLICIT') == '1':
+            # 채우기를 다른 폰(--phone)으로 할 때 — 앱이 계정 담당 폰(임성희폰) 대신 이 폰에서 승인하게(2026-12-01 폰별)
+            hardware = pay_phone()
+            request_serial = hardware
+            if self.resolve_transport is not None:
+                pick = self.resolve_transport(hardware)
+                if not pick.ok or pick.hardware != hardware:
+                    # 승인 시작 전 중단 — 다른 기기·모호·연결 변경이면 결제하지 않는다
+                    self.close_popups()
+                    raise Abort(f'결제 폰 {hardware[-4:]} 의 adb 연결을 확정 못 함({pick.reason}) — 결제하지 않음')
+                request_serial = str(pick.transport)
         self.save(step='approving')
         self.notify.post(
             f'롯데카드 승인 {"시험(결제 안 함)" if dry else "대기"} — 임성희폰 디지로카 앱 로카페이 '
@@ -1260,11 +1405,8 @@ class Runner:
             # (안 넘기면 앱이 같은 급(pay)인 우리 열쇠를 기다리다 60초 뒤 거절한다)
             # 열쇠는 하네스 잠금(PHONE_BUSY)이 'harness-phone:pid:tid' 로 받으므로 실제 주인 이름을 넘긴다
             args['leaseOwner'] = self.phone_locks.lease_owner()
-        from samba_agent.ops.ssg_gift_accept import DEFAULT_PHONE, pay_phone
-
-        if pay_phone() != DEFAULT_PHONE:
-            # 채우기를 다른 폰(--phone)으로 할 때 — 앱이 계정 담당 폰(임성희폰) 대신 이 폰에서 승인하게(2026-12-01 폰별)
-            args['phoneSerial'] = pay_phone()
+        if request_serial is not None:
+            args['phoneSerial'] = request_serial
         if self.stop_lcac is not None:
             # 디지로카가 '자동 로그아웃' 화면에 걸려 있으면 로카페이가 안 뜬다 — 껐다가 승인 도구가 새로 띄우게 한다
             try:
@@ -1296,9 +1438,50 @@ class Runner:
             return self.finish_dry_run(baseline, since)
         low = approved.lower()
         refused = low.startswith(('refused', 'error')) or any(k in approved for k in DECLINED_MARKERS)
+        # 폰 승인 응답이 어느 폰에서 왔고 거절이었는지 — 채우기가 카드 승인한도 초과로 폰을 옮길지 판단할 때만 쓴다
+        # (phoneSerial 을 실어 보낸 요청의 응답만 그 폰 것으로 인정, 안 실었으면 None)
+        # 요약 phone_serial 은 검증된 하드웨어 정체성(한도·전환 판단 키), 앱에 실은 연결 이름은 따로 남긴다
+        self.summary['phone_serial'] = hardware
+        if request_serial is not None and request_serial != hardware:
+            self.summary['phone_request_serial'] = request_serial
+        self.summary['phone_refused'] = bool(refused)
+        if refused:
+            # phone_detail 은 300자로 잘린다 — 전체 응답에서 카드 한도 종류(월/불명)만 분류해 남긴다(원문은 남기지 않음)
+            from samba_agent.ops.money_pay_phone import card_limit_class
+
+            limit_cls = card_limit_class([approved])
+            if limit_cls:
+                self.summary['phone_limit_class'] = limit_cls
+            else:
+                # 응답에 한도 라벨이 없는 일반 거절 — 이 결제의 롯데카드 팝업(읽기만)에서 발급사 한도 분류를 찾는다
+                from samba_agent.ops.money_limit_evidence import issuer_limit_class
+
+                issuer_cls = issuer_limit_class(
+                    reply=approved,
+                    steps=steps,
+                    phone_serial=hardware,
+                    dry=dry,
+                    existing_class=None,
+                    read_popups=self._read_lottecard_popups,
+                )
+                if issuer_cls:
+                    self.summary['phone_limit_class'] = issuer_cls
         if dry and refused:
             # 시험 입력은 비밀번호를 끝까지 누르지 않는다 — 사람 입력 대기(숫자코드 슬랙)로 가지 않고 그대로 중단
             raise Abort(f'시험 입력 중 폰 승인 거절({mask_text(approved[:60]).replace(code, "<code>")}) — 결제 안 함')
+        if (
+            refused
+            and self.no_phone_recover
+            and not dry
+            and not pin_entered(steps)
+            and not any(ok for _lbl, ok in steps)  # 승인 진행 흔적이 하나도 없어야 한다
+            and hardware is not None
+            # 앱 오류문은 실제 요청한 연결 이름으로 비교하고, 마커에는 하드웨어 정체성을 남긴다
+            and no_phone_not_connected(approved, request_serial)
+        ):
+            verdict = self.close_for_no_phone(baseline, since, hardware)
+            if verdict is not None:
+                return verdict
         if not refused:
             with contextlib.suppress(BridgeError):
                 self.bridge.call('run_js', code=_LOTTECARD_DONE_JS)
@@ -1314,6 +1497,7 @@ class Runner:
         rest = parse_left_seconds(left)
         remain = max(30.0, (rest if rest is not None else 300) - (time.monotonic() - code_at))
         mm, ss = divmod(int(remain), 60)
+        self.send_stuck_alert(approved, hardware, int(remain))
         self.notify.post_unmasked(code_line(code, f'{mm:02d}:{ss:02d}'))
         self.notify.post(f'폰 승인 실패({mask_text(approved[:60])}) — 사람 입력 대기 {mm}분 {ss}초')
         self.save(step='waiting_human')
@@ -1321,6 +1505,52 @@ class Runner:
         if done:
             return self.success(done)
         return self.finish_by_history(baseline, since, '폰 승인 실패 후 사람 입력 시간 만료')
+
+    def send_stuck_alert(self, approved: str, hardware: str | None, remain_s: int) -> None:
+        """예약 경로에서 폰 승인이 'refused: stuck' 으로 끝나 사람 입력 대기에 들어갈 때 조치 알림 한 건.
+
+        --no-slack 이어도 이 알림만 별도 전송한다. 실패해도 대기·재결제·타임아웃 흐름은 그대로(예외를 삼킨다).
+        """
+        if self.stuck_alert is None or not is_stuck_reply(approved):
+            return
+        try:
+            label = phone_label(hardware)
+            self.stuck_alert.post(stuck_alert_text(label, remain_s))
+        except Exception as e:  # noqa: BLE001 — 알림 실패가 결제·대기 흐름을 바꾸면 안 된다
+            log.warning('승인 멈춤 알림 실패: %s', type(e).__name__)
+
+    def close_for_no_phone(self, baseline: list[str] | None, since: datetime, serial: str) -> str | None:
+        """승인 시작 전 '요청 폰 연결 안 됨' — 숫자코드를 올리지 않고 결제창을 닫은 뒤 주문내역으로 판정한다.
+
+        결제창이 실제로 다 닫힌 것을 확인하지 못하면 None(마커를 지우고 예전 사람 입력 대기 흐름으로 간다).
+        마커(no_phone_*)는 이 실행 기록에도 남겨 채우기가 같은 실행인지 대조한다.
+        """
+        self.summary.update(no_phone_not_connected=True, no_phone_serial=serial)
+        self.save(no_phone_serial=serial, no_phone_kind='not_connected')
+        self.close_popups()
+        if not self.wait_popups_closed():
+            self.summary.pop('no_phone_not_connected', None)
+            self.summary.pop('no_phone_serial', None)
+            self.save(no_phone_serial=None, no_phone_kind=None)
+            self.notify.post('폰 연결 안 됨 응답이지만 결제창이 안 닫힘 — 예전 흐름(사람 입력 대기)으로')
+            return None
+        self.notify.post('폰 연결 안 됨(승인 시작 전) — 결제창 닫음, 주문내역으로 미결제 확인')
+        return self.finish_by_history(baseline, since, f'폰 {serial[-4:]} 연결 안 됨(승인 시작 전 거절)')
+
+    def _read_lottecard_popups(self) -> list[dict[str, Any]]:
+        """한도 거절 알림 전용 — 이 결제 탭이 연 롯데카드 팝업 1개만 읽고 분류만 돌려준다(읽기만).
+
+        원문은 가져오지 않는다. 분류가 있으면 허용된 고정 문구 하나짜리 팝업 목록으로 돌려주고,
+        그 밖(불일치·여럿·대상 없음·보안 화면·실패)은 빈 목록 — 증거 없음.
+        """
+        try:
+            snap = self.js(_js(_LIMIT_POPUP_JS, TAB=str(self.tab)))
+        except (BridgeError, Abort):
+            return []
+        text = _LIMIT_CLASS_TEXT.get(str(snap.get('cls') or ''))
+        if not text:
+            return []
+        return [{'url': 'https://sps.lottecard.co.kr/', 'title': '', 'text': text}]
 
     def press_done_after_pin(self, baseline: list[str] | None, since: datetime, approved: str) -> str:
         """비밀번호 입력 뒤 폰이 거절로 돌아왔을 때 — PC 롯데카드 창 [결제 완료]를 8초 간격 최대 6번 누르며 완료를 본다.
@@ -1434,11 +1664,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--slack', action=argparse.BooleanOptionalAction, default=None, help='기본: pay 만 켜짐')
     ap.add_argument('--close-stale', default=None, help='남은 전용 창 별칭(money-topup-*)을 닫아 본다')
     ap.add_argument('--state', default=str(STATE_PATH))
+    # 예약 채우기가 결제 전에 장부(money_voucher_attempts)에 남긴 시도와 이 실행을 정확히 잇는다(재시작 복구용)
+    ap.add_argument('--attempt-id', default=None, help='채우기 장부의 결제 시도 고유 id(재시작 복구 대조용)')
+    ap.add_argument('--target-account', default=None, help='이 결제 상품권을 등록할 계정(재시작 복구 대조용)')
+    ap.add_argument('--attempt-slot', default=None, help='예약 회차 표시(재시작 복구 대조용)')
+    ap.add_argument(
+        '--no-phone-recover',
+        action='store_true',
+        help='채우기 내부용: 승인 시작 전 요청 폰 연결 안 됨 거절이면 사람 입력 대기 없이 결제창을 닫고 주문내역으로 판정',
+    )
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
 
     state_path = Path(a.state)
     run = _new_run(a.stage)
+    if a.attempt_id:
+        run['attempt_id'] = a.attempt_id
+        run['target_account'] = a.target_account
+        run['attempt_slot'] = a.attempt_slot
+        run['amount'] = AMOUNT_KRW
     run['send_via_opt'] = a.send_via
     run['card'] = a.card
     run['vault_provider'] = a.vault_provider
@@ -1482,7 +1726,11 @@ def main(argv: list[str] | None = None) -> int:
         card=a.card.strip() or DEFAULT_CARD,
         vault_provider=a.vault_provider,
         dry_run_digits=a.dry_run_digits,
+        no_phone_recover=bool(a.no_phone_recover and a.stage == 'pay' and a.attempt_id),
     )
+    if a.stage == 'pay' and a.attempt_id and os.environ.get('SAMBA_PAY_PHONE_EXPLICIT') == '1':
+        # 예약 경로(시도 장부 + 자동 폰 고르기)만: --no-slack 이어도 승인 멈춤 조치 알림 한 건은 보낸다
+        r.stuck_alert = notify if notify.poster is not None else Notifier(True, s)
     summary['recipient_given'] = {'name': bool(r.recipient_name), 'phone': bool(r.recipient_phone)}
     code = 1
     try:
@@ -1501,6 +1749,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.stage == 'pay':
             # 승인 직전(_pay_lottecard)에 디지로카 앱을 끈다 — 잠금을 쥔 뒤라 다른 폰 작업과 안 겹친다
             r.stop_lcac = force_stop_lcac
+            r.resolve_transport = _make_transport_resolver(r)
         guard.open()
         notify.post(f'시작 — 단계 {a.stage}, edelvise06, 최대 {r.max_retries}회')
         if a.stage == 'checkout':

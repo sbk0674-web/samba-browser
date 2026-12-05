@@ -103,6 +103,64 @@ class _WindowBridge(BridgeClient):
     def _headers(self) -> dict[str, str]:
         return {**super()._headers(), 'X-Samba-Window': WINDOW}
 
+    def owned_window_id(self) -> int | None:
+        """별칭 창(WINDOW)의 지금 번호 — GET /windows 로 읽기만 한다(창을 만들지 않는다). 없거나 기본 창이면 None."""
+        r = self._client.get(f'{self._url}/windows', headers=self._headers())
+        if r.status_code != 200:
+            return None
+        return _pick_window_id(r.json().get('windows'))
+
+    def close_owned_window(self, window_id: int) -> str:
+        """POST /windows/close — 앱이 번호·별칭이 둘 다 맞을 때만 닫는다. 결과 문자열(closed·not_found …)."""
+        r = self._client.post(
+            f'{self._url}/windows/close',
+            headers=self._headers(),
+            json={'id': window_id, 'name': WINDOW},
+        )
+        try:
+            return str(r.json().get('result') or r.status_code)
+        except ValueError:
+            return str(r.status_code)
+
+
+def _pick_window_id(windows: object) -> int | None:
+    """창 목록에서 이 작업의 별칭 창 번호. 기본 창(주문처리)은 절대 고르지 않는다."""
+    if not isinstance(windows, list):
+        return None
+    for w in windows:
+        if isinstance(w, dict) and w.get('name') == WINDOW and not w.get('primary'):
+            wid = w.get('id')
+            if isinstance(wid, int) and not isinstance(wid, bool) and wid > 0:
+                return wid
+    return None
+
+
+def _owned_window_id(c: BridgeClient) -> int | None:
+    """전용 창 번호 조회. 브릿지가 지원하지 않거나(테스트 가짜·옛 앱) 실패하면 None — 인출 흐름은 막지 않는다."""
+    fn = getattr(c, 'owned_window_id', None)
+    if not callable(fn):
+        return None
+    try:
+        v = fn()
+        return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _close_owned_window(c: BridgeClient, window_id: int | None) -> None:
+    """끝난 뒤 전용 창을 닫는다. 정리 중에는 창을 만들지 않는다 — 도구 호출(X-Samba-Window)을 하지 않는다."""
+    if window_id is None:
+        return
+    fn = getattr(c, 'close_owned_window', None)
+    if not callable(fn):
+        return
+    try:
+        res = fn(window_id)
+        if res != 'closed':
+            log.info('무신사머니 인출 창 #%s 닫지 않음: %s', window_id, res)
+    except Exception as e:  # noqa: BLE001 — 창 정리 실패가 결과 보고를 막으면 안 된다
+        log.warning('무신사머니 인출 창 닫기 실패: %s', type(e).__name__)
+
 
 def _bridge() -> BridgeClient:
     token = os.environ.get('SAMBA_BRIDGE_TOKEN', '')
@@ -161,8 +219,11 @@ def withdraw_all(account: str, bridge: BridgeClient | None = None) -> str:
     """한 계정을 전액 인출하고 슬랙에 남길 한 줄 결과를 돌려준다. 예외는 문구로 바꾼다."""
     c = bridge or _bridge()
     tab = None
+    window_id: int | None = None
     try:
         r = _json(c.call('run_js', code=OPEN_JS.replace('__PROFILE__', json.dumps(account))).result)
+        # 첫 호출이 전용 창을 만들거나 찾은 직후 번호를 잡아 둔다 — 끝에 바로 이 창만 닫는다
+        window_id = _owned_window_id(c)
         tab = r.get('tab')
         if not r.get('ok'):
             return f'⚠️ {account} 출금 못 함: {r.get("why") or "알 수 없음"}'
@@ -214,11 +275,22 @@ def withdraw_all(account: str, bridge: BridgeClient | None = None) -> str:
         log.warning('무신사머니 인출 실패: %s', type(e).__name__)
         return f'⚠️ {account} 출금 중단: {type(e).__name__}'
     finally:
-        if tab:
+        # 정리 중에는 창을 만들지 않는다 — 별칭 창이 이미 사라졌는데 close_tab(X-Samba-Window)을 부르면
+        # 앱이 그 별칭으로 새 창을 만든다. 잡아 둔 창이 그대로 있을 때만 탭 닫기 도구를 부른다
+        current = _owned_window_id(c)
+        window_gone = window_id is not None and current != window_id
+        if tab and not window_gone:
             try:
                 c.call('close_tab', id=tab)
             except Exception:  # noqa: BLE001
                 pass
+        # 첫 호출 도중 예외가 났으면 번호를 못 잡았다 — 읽기만 하는 목록에서 찾은 번호를 쓴다(만들지 않음)
+        if window_id is None:
+            window_id = current
+        if window_gone:
+            log.info('무신사머니 인출 창 #%s 이 이미 없음 — 닫지 않음', window_id)
+        else:
+            _close_owned_window(c, window_id)
 
 
 def withdraw_after_alert(account: str, send: Callable[[str], object]) -> None:

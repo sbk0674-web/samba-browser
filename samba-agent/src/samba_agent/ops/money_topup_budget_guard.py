@@ -96,7 +96,9 @@ def _now_iso() -> str:
 
 
 def _valid_increase(res: redeem.RedeemResult, amount: int) -> bool:
-    """등록 전후 잔액 차이가 정확히 상품권 금액인가."""
+    """상품권 충전내역을 확인한다. 이전 등록 결과는 기존 잔액 기준을 적용한다."""
+    if res.history_verified:
+        return amount == redeem.AMOUNT_KRW
     return (
         fill.valid_balance(res.before)
         and fill.valid_balance(res.after)

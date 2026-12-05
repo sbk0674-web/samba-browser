@@ -219,7 +219,7 @@ class FakeBridge:
         self.balances = list(balances)
         self.form_ok = form_ok
         self.submit_reply = (
-            submit if submit is not None else {'ok': True, 'clicked': True, 'msg': ''}
+            submit if submit is not None else {'ok': True, 'clicked': True, 'history_verified': True, 'msg': ''}
         )
         self.codes: list[str] = []
         self.closed: list[str] = []
@@ -235,7 +235,7 @@ class FakeBridge:
         if 'const PROFILE=' in code:
             b = self.balances.pop(0) if self.balances else None
             return _Res(json.dumps({'verified': b is not None, 'balance': b}))
-        if '등록/내역' in code:
+        if '마이페이지 무신사머니 버튼' in code:
             return _Res(
                 json.dumps(
                     {
@@ -292,7 +292,7 @@ def test_redeem_success_by_balance(tmp_path: Path):
 
 
 def test_redeem_balance_unchanged_is_mismatch(tmp_path: Path):
-    b = FakeBridge([1_000_000, 1_000_000, 1_000_000, 1_000_000])
+    b = FakeBridge([1_000_000] * 4, submit={'ok': True, 'clicked': True, 'history_verified': False})
     res = _redeem(tmp_path, b, FakePhoneSide([N_NEW]))
     assert not res.ok and res.result == r.R_MISMATCH and res.submitted
     # 등록을 눌렀으니 같은 번호는 다음에 다시 넣지 않는다
@@ -309,7 +309,7 @@ def test_redeem_screen_text_success_not_trusted(tmp_path: Path):
 
 
 def test_redeem_wrong_amount(tmp_path: Path):
-    b = FakeBridge([1_000_000, 1_500_000])
+    b = FakeBridge([1_000_000, 1_500_000], submit={'ok': True, 'clicked': True, 'history_verified': False})
     assert not _redeem(tmp_path, b, FakePhoneSide([N_NEW])).ok
 
 
@@ -472,7 +472,7 @@ class LinkBridge:
         self.submit_reply = (
             submit
             if submit is not None
-            else {'ok': True, 'clicked': True, 'confirm': False, 'last4': 'ABCD', 'msg': '완료'}
+            else {'ok': True, 'clicked': True, 'confirm': False, 'last4': 'ABCD', 'history_verified': True, 'msg': '완료'}
         )
         self.submit_error = submit_error
         self.calls: list[tuple[str, dict]] = []
@@ -594,14 +594,27 @@ def test_redeem_link_screen_problem_not_clicked(tmp_path: Path):
     assert r.load_state(tmp_path / 'st.json') == {'redeemed': []}
 
 
-def test_redeem_link_mismatch_and_bridge_error_judged_by_balance(tmp_path: Path):
-    b = LinkBridge([1_000_000, 1_000_000, 1_000_000, 1_000_000])
+def test_redeem_link_needs_exact_voucher_even_when_refund_equals_face_value(tmp_path: Path):
+    b = LinkBridge([1_000_000, 1_070_000], submit={'ok': True, 'clicked': True, 'history_verified': False})
     res = _link_redeem(tmp_path, b)
     assert not res.ok and res.result == r.R_MISMATCH and res.submitted
-    # 등록을 눌렀는지 모르는 브릿지 오류 — 잔액으로만 판정(+70,000 이면 성공, 끝 4자리는 모름)
+    # 브릿지 오류가 난 경우에도 같은 금액의 환불을 등록 성공으로 기록하지 않는다.
     b3 = LinkBridge([500_000, 570_000], submit_error=True)
     res3 = _link_redeem(tmp_path / 'x', b3)
-    assert res3.ok and res3.submitted and res3.last4 is None
+    assert not res3.ok and res3.submitted and res3.last4 is None
+
+
+@pytest.mark.parametrize('after', [1_209_500, 1_061_860, 1_000_000])
+def test_verified_voucher_survives_other_money_movements(tmp_path, after):
+    res = _link_redeem(tmp_path, LinkBridge([1_000_000, after, after, after]))
+    assert res.ok and res.history_verified and res.after == after
+    assert r.load_state(tmp_path / 'st.json')['redeemed'][-1]['history_verified'] is True
+
+
+def test_refund_fills_account_before_submit(tmp_path):
+    bridge = LinkBridge([1_950_000])
+    res = _link_redeem(tmp_path, bridge)
+    assert not res.submitted and not bridge.codes('const LINK =')
 
 
 def test_link_submit_js_returns_no_link_or_number():

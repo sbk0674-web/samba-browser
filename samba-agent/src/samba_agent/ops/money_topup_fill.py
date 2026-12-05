@@ -14,7 +14,8 @@
 - 실패한 장의 사유(pay 요약의 reason·phone_detail·phone_steps 마지막 3줄 — 이미 가려진 값)를 슬랙 한 줄과 최종 JSON 에 남긴다.
 - 한 장이 끝날 때마다 output/money_topup_fill_progress.jsonl 에 한 줄(시각·계정·주문번호·결과·잔액)을 덧붙인다.
 - pay 의 '같은 날 성공 기록' 막힘은 이 드라이버가 직전 결제 장의 결제·등록을 확인했을 때만 --force 로 넘긴다
-  (첫 장은 --force-first 를 사람이 준 경우만).
+  (첫 장은 --force-first 를 사람이 준 경우, 또는 예약 전용 --slot-first-verify 로 오늘 마지막 결제의 주문번호와
+  링크 등록 성공 기록(+7만원)이 맞고 그 뒤 미확인 실행이 없음이 확인된 경우만. 링크 방식 전용).
 - 시작·장마다·끝에 #samba-wave 로 한 줄씩 알린다. 상품권 번호는 끝 4자리만, 링크는 호스트·경로 앞부분만.
 
 --live-balance(선택, 기본 꺼짐): 시작 때 장수를 미리 나누지 않고, 매 결제 직전(등록 확인 뒤 포함)마다 두 계정 잔액을
@@ -47,12 +48,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from samba_agent.ops import money_pay_phone as pay_phone_mod
 from samba_agent.ops import money_voucher_buy as buy
+from samba_agent.ops import money_voucher_recovery as rec
 from samba_agent.ops import money_voucher_redeem as redeem
+from samba_agent.ops.ssg_gift_accept import DEFAULT_PHONE as DEFAULT_PAY_PHONE
 
 log = logging.getLogger(__name__)
 
-TARGET_KRW = 2_000_000
+TARGET_KRW = redeem.TARGET_KRW
 AMOUNT_KRW = buy.AMOUNT_KRW
 DEFAULT_ACCOUNTS = ('edelvise06', 'cannonfort')
 DEFAULT_MAX_COUNT = 30
@@ -76,6 +80,9 @@ P_BLOCKED = 'blocked'  # 결제를 시작도 못 하게 막힘(같은 날 기록
 LIVE_GOAL = 'goal_complete'  # 어느 계정도 7만원이 더 안 들어간다
 LIVE_BUDGET = 'budget_exhausted'  # 결제 장수 상한(--max-count) 또는 시도 안전 상한에 닿았다 — 목표는 아직
 LIVE_FAILED = 'failed'  # 안전장치로 멈춤
+LIVE_SWITCH = 'phone_switch'  # 서병기 카드 승인한도 초과가 확정돼 임성희폰으로 한 번 옮기려고 잠깐 멈춤(바깥이 이어서 돈다)
+CARD_LIMIT_KEYWORD = 'skypass'  # --slack-card-limit 이 지켜보는 카드(이름에 공백 빼고 부분 일치)
+CARD_LIMIT_USER_SETTING = '5천만원'  # 사용자 설정 월 한도(카드사 확인값 아님)
 RESULT_BUDGET = '예산소진'
 EXIT_BUDGET = 3
 
@@ -128,9 +135,8 @@ def eligible_accounts(
 
 def is_terminal_decline(summary: dict[str, Any]) -> bool:
     """미결제 사유가 카드 거절·한도처럼 다시 해도 같은 것인가."""
-    text = ' '.join(
-        str(summary.get(k) or '') for k in ('reason', 'phone_detail')
-    ).lower()
+    # 전환 근거가 못 되는 글(불특정 화면·진행 로그)에 한도·거절이 보여도 '모르는 채로 다시 시도'하지 않고 멈춘다(fail closed)
+    text = ' '.join(pay_phone_mod.pay_texts(summary)).lower()
     return any(w.lower() in text for w in TERMINAL_DECLINE_WORDS)
 
 
@@ -246,6 +252,58 @@ def rejudge_by_history(
     return verdict, no
 
 
+def verify_slot_first_force(
+    pay_state: dict[str, Any], redeem_state: dict[str, Any], today: str, *, attempts: tuple | list = ()
+) -> tuple[bool, str]:
+    """예약 회차 전용 — 오늘 결제 이력의 마지막 결제가 '주문번호 + 실제 등록 성공'으로 대조될 때만 첫 장 --force 허용.
+
+    → (허용, 사유). 허용이 아니면 호출자는 --force 없이 pay 를 부르고, buy.preflight 가 예전처럼 막는다(fail closed).
+    허용 조건(모두):
+      1) 오늘(KST) 결제됨(성공·결제됨) 실행이 있고 주문번호가 있다 — 그중 가장 최근(시작 시각) 것을 본다.
+      2) 그 뒤에 시작한 pay 실행은 모두 '미결제로 확인'(classify_pay == P_NOT_PAID)이다 — 확인불가·승인 미종료·막힘은 불허.
+      3) 그 주문번호와 등록 계정의 상품권 충전내역이 확인됐다. 예전 기록은 당시의 잔액 검증을 적용한다.
+    """
+    pays = [r for r in pay_state.get('runs', []) if r.get('stage') == 'pay']
+    pays.sort(key=lambda r: str(r.get('started_kst', '')))
+    todays_paid = [
+        r
+        for r in pays
+        if r.get('result') in PAID_RESULTS and str(r.get('started_kst', '')).startswith(today)
+    ]
+    if not todays_paid:
+        return False, '오늘 결제된 이력 없음 — 일반 점검만 적용'
+    last = todays_paid[-1]
+    order_no = str(last.get('order_no') or '').strip()
+    if not order_no:
+        return False, '오늘 마지막 결제에 주문번호가 없음'
+    after = pays[pays.index(last) + 1 :]
+    for r in after:
+        if classify_pay(r) != P_NOT_PAID:
+            return False, f'마지막 결제 뒤 실행({r.get("started_kst")})이 미결제로 확인되지 않음({r.get("result")})'
+    hits = [
+        e
+        for e in redeem_state.get('redeemed', [])
+        if str(e.get('order_no') or '') == order_no and e.get('submitted')
+    ]
+    if not hits:
+        return False, f'주문 {order_no} 의 상품권 등록 기록 없음'
+    e = hits[-1]
+    if e.get('result') == redeem.R_MISMATCH and e.get('account') == last.get('target_account') and any(
+        rec.reviewed_payment(att, last) for att in attempts
+    ):
+        return True, f'주문 {order_no} 등록 대조는 운영자가 보류함'
+    if e.get('result') != redeem.R_REDEEMED:
+        return False, f'주문 {order_no} 등록 결과가 등록됨이 아님({e.get("result")})'
+    if 'history_verified' in e:
+        if e['history_verified'] is True and e.get('account') and e['account'] == last.get('target_account'):
+            return True, f'주문 {order_no} 대상 계정 상품권 등록내역 확인'
+        return False, f'주문 {order_no} 대상 계정 등록내역 대조 실패'
+    b, a = e.get('before'), e.get('after')
+    if not (valid_balance(b) and valid_balance(a) and int(a) - int(b) == AMOUNT_KRW):  # type: ignore[arg-type]
+        return False, f'주문 {order_no} 등록 전후 잔액이 7만원 증가로 확인되지 않음'
+    return True, f'오늘 마지막 결제 주문 {order_no} 등록 성공 확인'
+
+
 def append_progress(path: Path | None, entry: dict[str, Any]) -> None:
     """진행 한 줄(JSON)을 덧붙인다. 실패해도 채우기는 멈추지 않는다."""
     if path is None:
@@ -261,7 +319,13 @@ def append_progress(path: Path | None, entry: dict[str, Any]) -> None:
 # ───────────────────────── 실행 ─────────────────────────
 
 
-def run_pay(force: bool, send_via: str, slack: bool | None = None) -> dict[str, Any]:
+def run_pay(
+    force: bool,
+    send_via: str,
+    slack: bool | None = None,
+    attempt: dict[str, Any] | None = None,
+    no_phone_recover: bool = False,
+) -> dict[str, Any]:
     """money_voucher_buy pay 1장(같은 프로세스). 요약 JSON 을 돌려준다.
 
     slack=False 면 안쪽 buy.main 에도 --no-slack 을 넘긴다(채우기가 슬랙을 끄면 장별 결제 알림도 끈다).
@@ -272,6 +336,19 @@ def run_pay(force: bool, send_via: str, slack: bool | None = None) -> dict[str, 
         argv.append('--force')
     if slack is False:
         argv.append('--no-slack')
+    if attempt:
+        # 결제 전에 장부에 남긴 시도와 이 pay 실행을 정확히 잇는다(재시작 복구가 run_id·계정으로 대조)
+        argv += [
+            '--attempt-id',
+            str(attempt['attempt_id']),
+            '--target-account',
+            str(attempt['account']),
+            '--attempt-slot',
+            str(attempt.get('slot') or ''),
+        ]
+        if no_phone_recover:
+            # 시도 장부가 있는 신규 시도만 — 승인 시작 전 '폰 연결 안 됨'이면 사람 입력 대기 없이 닫고 판정(채우기가 입증 뒤 전환)
+            argv.append('--no-phone-recover')
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         rc = buy.main(argv)
@@ -297,6 +374,11 @@ class Filler:
     # 확인불가 재판정: pay 요약 → (판정, 주문번호). None 이면 재판정 없이 멈춘다
     rejudge: Callable[[dict[str, Any]], tuple[str, str | None]] | None = None
     force_first: bool = False
+    # 예약 회차 전용 opt-in: 오늘 마지막 결제의 주문번호·등록 성공을 대조해 (허용, 사유) 를 돌려준다. None 이면 꺼짐
+    slot_first_check: Callable[[], tuple[bool, str]] | None = None
+    # 예약 opt-in: 카드 승인한도 초과가 확정된 미결제일 때 임성희폰으로 한 번 전환(money_pay_phone.PhoneSwitch). 링크 방식 전용
+    phone_switch: Any = None
+    switch_to: str | None = None  # 전환 요청 — 바깥(main)이 폰·잠금을 바꾸고 run() 을 이어서 부른다
     wait_s: float = CONTACT_WAIT_S
     state_path: Path = redeem.STATE_PATH
     progress_path: Path | None = PROGRESS_PATH
@@ -316,6 +398,238 @@ class Filler:
     attempts: int = 0
     outcome: str | None = None
     budget_reason: str = ''
+    # _run_live 를 폰 전환 뒤 이어 부를 수 있게 지역 상태를 보관한다(결제·등록 확인 상태·연속 미결제·시작 잔액)
+    _confirmed_prev: bool = False
+    _streak: int = 0
+    _live_started: bool = False
+    # 예약 재시작 복구(--slot-first-verify, 링크 방식): 결제 전 시도 장부 + 시작 때 중단 회차 자동 대조. None 이면 꺼짐(예전 동작)
+    ledger: rec.Ledger | None = None
+    recovery: rec.Recovery | None = None
+    current_attempt: dict[str, Any] | None = None  # 지금 pay 중인 시도(main 의 pay 람다가 읽어 buy 에 넘긴다)
+    _recovered: bool = False
+    # --slack-card-limit(opt-in): SKYPASS 카드 한도 초과 미결제 경고 전용 알림(buy.Notifier). None 이면 꺼짐
+    card_limit_notify: Any = None
+    _limit_sent: dict[tuple[str, str], str] = field(default_factory=dict)  # (카드, 폰) → 보낸 종류(성공만)
+    _limit_pending: dict[str, tuple[tuple[str, str], str]] = field(default_factory=dict)  # 종류 → (키, 문구) 미전송
+
+    @staticmethod
+    def card_limit_kind(ps: dict[str, Any]) -> str | None:
+        """pay 요약이 'SKYPASS 카드 한도 초과 거절'로 증명되면 monthly|unspecified, 아니면 None.
+
+        필요(모두): 카드 이름이 SKYPASS · 폰 시리얼이 실린 승인 요청의 거절 응답(phone_refused) · 주문번호·시험 없음 ·
+        한도 분류. 분류는 buy 가 전체 응답에서 남긴 phone_limit_class 우선, 없으면 잘린 phone_detail 한 줄만 본다.
+        reason·phone_steps·phone_screen_after(진행 로그·임의 화면)는 보지 않는다.
+        """
+        if CARD_LIMIT_KEYWORD not in ''.join(str(ps.get('card') or '').split()).lower():
+            return None
+        if ps.get('order_no') or ps.get('dry_run_digits') is not None or ps.get('result') in PAID_RESULTS:
+            return None
+        if not ps.get('phone_serial') or ps.get('phone_refused') is not True:
+            return None
+        cls = ps.get('phone_limit_class')
+        if cls in (pay_phone_mod.LIMIT_MONTHLY, pay_phone_mod.LIMIT_UNSPECIFIED):
+            return str(cls)
+        return pay_phone_mod.card_limit_class([str(ps.get('phone_detail') or '')])
+
+    def _send_card_limit(self, kind: str, key: tuple[str, str], text: str) -> bool:
+        try:
+            ok = bool(self.card_limit_notify.post(text))
+        except Exception as e:  # noqa: BLE001 — 알림 오류가 결제 흐름을 막으면 안 된다
+            log.warning('카드 한도 알림 오류: %s', type(e).__name__)
+            ok = False
+        if ok:
+            self._limit_sent[key] = kind
+            self._limit_pending.pop(kind, None)
+        else:
+            self._limit_pending[kind] = (key, text)
+        return ok
+
+    def _alert_card_limit(self, ps: dict[str, Any], acc: str, unresolved: bool = False) -> None:
+        """미결제가 확인된 장에서 SKYPASS 한도 초과면 한 번 알린다(같은 카드·폰에서 성공한 경고는 다시 안 보냄).
+
+        unresolved=True: 재확인 뒤에도 결제 여부가 모름인 장 — 월 한도 거절 근거(monthly)가 있을 때만,
+        '미결제·미등록 단정 없이 주문 결과 확인 중'으로 구분해 알린다.
+        """
+        if self.card_limit_notify is None:
+            return
+        try:
+            kind = self.card_limit_kind(ps)
+            if kind is None or (unresolved and kind != pay_phone_mod.LIMIT_MONTHLY):
+                return
+            key = (''.join(str(ps.get('card') or '').split()).lower(), str(ps.get('phone_serial')))
+            prev = self._limit_sent.get(key)
+            if prev == kind or prev == pay_phone_mod.LIMIT_MONTHLY:
+                return
+            phone = pay_phone_mod.mask_serial(str(ps.get('phone_serial')))
+            if unresolved:
+                what = (
+                    f'월 한도 초과 거절 표시됨(사용자 설정 월 한도 {CARD_LIMIT_USER_SETTING} 기준, 카드사 확인값 아님) — '
+                    '주문 결과는 확인 중(미결제·미등록 단정 아님)'
+                )
+            elif kind == pay_phone_mod.LIMIT_MONTHLY:
+                what = f'월 한도 초과로 결제 안 됨(사용자 설정 월 한도 {CARD_LIMIT_USER_SETTING} 기준, 카드사 확인값 아님)'
+            else:
+                what = '카드 한도 초과로 결제 거절 — 월 한도인지는 확인 필요'
+            self._send_card_limit(kind, key, f'⚠️ SKYPASS 카드 {what} · {acc} · 폰 {phone}')
+        except Exception as e:  # noqa: BLE001 — 어떤 오류도 결제 흐름을 막지 않는다
+            log.warning('카드 한도 경고 처리 오류: %s', type(e).__name__)
+
+    def _limit_fields(self) -> dict[str, Any]:
+        """최종 JSON 에 붙일 미전송 표시 — 끝나기 전 한 번 다시 보내 보고, 그래도 못 보냈으면 monthly 우선으로 기입."""
+        for kind, (key, text) in list(self._limit_pending.items()):
+            if self.card_limit_notify is not None:
+                self._send_card_limit(kind, key, text)
+        for kind in (pay_phone_mod.LIMIT_MONTHLY, pay_phone_mod.LIMIT_UNSPECIFIED):
+            if kind in self._limit_pending:
+                return {'skypass_limit_alert_pending': kind}
+        return {}
+
+    def _recover_before_pay(self) -> bool:
+        """첫 결제 전 한 번 — 이전 예약의 중단 회차를 대조·복구한다. False 면 새 결제를 시작하지 않는다(stop 호출됨)."""
+        if self.recovery is None or self._recovered:
+            return True
+        rep = self.recovery.recover()
+        if not rep.ok:
+            self.stop('재시작 복구 — ' + ' / '.join(rep.reasons)[:600])
+            return False
+        self._recovered = True
+        for item in rep.new_registered:
+            # 이전 회차에서 결제됐고 이번에 등록한 것 — 이번 실행 결제 장수 상한(max_count)에도 센다
+            self.paid += 1
+            self.orders.append(str(item['order_no']))
+        return True
+
+    def _begin_attempt(self, acc: str) -> bool:
+        """결제하기 전에 시도(계정·회차·고유 id)를 장부에 먼저 남긴다. 못 남기면 결제하지 않는다."""
+        self.current_attempt = None
+        if self.ledger is None:
+            return True
+        try:
+            self.current_attempt = self.ledger.begin(account=acc)
+        except (rec.LedgerBusy, rec.LogCorrupt, OSError) as e:
+            self.stop(f'결제 시도 장부 기록 실패({type(e).__name__}) — 결제하지 않음: {str(e)[:120]}')
+            return False
+        return True
+
+    def _ledger_close(self, att: dict[str, Any] | None, state: str, **fields: Any) -> None:
+        if self.ledger is None or att is None:
+            return
+        try:
+            self.ledger.update(str(att['attempt_id']), state=state, **fields)
+        except (rec.LedgerBusy, rec.LogCorrupt, OSError) as e:
+            # 장부를 못 닫으면 닫히지 않은 채 남아 다음 예약 복구가 다시 본다(막는 쪽)
+            log.warning('시도 장부 갱신 실패: %s', type(e).__name__)
+
+    def _record_decline(self, att: dict[str, Any] | None, ps: dict[str, Any]) -> None:
+        """폰에 귀속된 승인한도 초과 거절 응답이 있으면 시도 장부에 증거로 남긴다(상태는 그대로). 결제됨 요약이면 남기지 않는다."""
+        sw = self.phone_switch
+        if sw is None or att is None or self.ledger is None or ps.get('order_no'):
+            return
+        text = pay_phone_mod.limit_evidence(pay_phone_mod.decline_texts(ps, sw.current))
+        evidence: dict[str, Any]
+        if text is not None:
+            evidence = {'kind': 'limit', 'text': text[:80], 'phone_serial': sw.current, 'run_id': ps.get('run_id')}
+        elif self._no_phone_marker(ps):
+            # 승인 시작 전 연결 안 됨 — 주문내역에 새 주문이 보이면 충돌로 보류하도록 같은 증거 칸에 남긴다
+            evidence = {'kind': 'no_phone', 'text': 'not connected', 'phone_serial': sw.current, 'run_id': ps.get('run_id')}
+        else:
+            return
+        try:
+            self.ledger.update(str(att['attempt_id']), decline_evidence=evidence)
+        except (rec.LedgerBusy, rec.LogCorrupt, OSError) as e:
+            log.warning('거절 증거 기록 실패: %s', type(e).__name__)
+
+    def _limit_decline_proven(self, ps: dict[str, Any], att: dict[str, Any]) -> bool:
+        """카드 승인한도 초과 거절이 폰에 귀속돼 확정됐고, 이 시도의 주문내역이 결제 전 기준과 같다(새 주문 없음)는 증거가 둘 다 있는가.
+
+        assess_attempt 는 승인 창(45분) 안에서는 '모름'이라 같은 회차 폰 전환을 막는다. 승인한도 초과는 돈이 안 빠진 확정 거절이라
+        아래를 모두 만족할 때만 창을 기다리지 않고 미결제로 본다(하나라도 빠지면 False → 기존 '모름' 그대로).
+          1) 선택 폰에 귀속된 승인 거절 응답에서 승인한도 초과 증거(pay_phone.limit_evidence)이고 주문번호가 없다
+          2) pay 요약·실행 기록·시도 장부의 run_id·attempt_id·대상 계정이 서로 맞는다
+          3) 구매 계정(BUYER)으로 검증된 새로고침 주문내역 두 번이 모두 유효하고, 기준 목록과 완전히 같다(빈 내역·잘림·다른 계정·새 주문 불가)
+        """
+        sw = self.phone_switch
+        if sw is None or ps.get('order_no') or sw.switched:
+            return False
+        if pay_phone_mod.limit_evidence(pay_phone_mod.decline_texts(ps, sw.current)) is None:
+            return False
+        return self._history_unchanged_proven(ps, att)
+
+    def _no_phone_marker(self, ps: dict[str, Any]) -> bool:
+        """pay 요약이 '지금 폰에 귀속된, 승인 시작 전 요청 폰 연결 안 됨' 마커인가(buy 가 정확한 원문 응답에서만 단다)."""
+        sw = self.phone_switch
+        return bool(
+            sw is not None
+            and ps.get('no_phone_not_connected') is True
+            and ps.get('phone_refused') is True
+            and not ps.get('order_no')
+            and ps.get('phone_serial') == sw.current
+            and ps.get('no_phone_serial') == sw.current
+        )
+
+    def _no_phone_proven(self, ps: dict[str, Any], att: dict[str, Any]) -> bool:
+        """폰 연결 안 됨(승인 시작 전)이 미결제로 입증됐는가 — 한도거절과 같은 엄격 기준 + 이 실행 기록의 마커 일치.
+
+        결제창 종료는 buy 가 확인한 뒤에만 마커를 단다. 여기서는 시도·실행·계정 일치와, 구매 계정으로 검증된 새로고침 주문내역
+        두 번이 결제 전 기준과 완전히 같은지(새 주문 없음)를 본다. 하나라도 빠지면 False → 기존 '모름'(대기·보류) 그대로.
+        """
+        sw = self.phone_switch
+        if sw is None or sw.switched or not self._no_phone_marker(ps):
+            return False
+        return self._history_unchanged_proven(
+            ps, att, run_ok=lambda run: run.get('no_phone_serial') == sw.current and run.get('no_phone_kind') == 'not_connected'
+        )
+
+    def _history_unchanged_proven(
+        self, ps: dict[str, Any], att: dict[str, Any], run_ok: Callable[[dict[str, Any]], bool] | None = None
+    ) -> bool:
+        """pay 요약·실행 기록·시도 장부의 run_id·attempt_id·계정이 맞고, 새로고침 주문내역 두 번이 결제 전 기준과 같은가."""
+        recv = self.recovery
+        if recv is None or self.send_via != 'link':
+            return False
+        try:
+            pay_state = rec.load_strict(recv.buy_state_path, 'runs')
+            cur = recv.ledger.get(str(att['attempt_id']))
+            run = recv._run_of(pay_state, cur) if cur else None
+            if cur is None or run is None or not ps.get('run_id'):
+                return False
+            if run.get('run_id') != ps.get('run_id') or run.get('attempt_id') != cur.get('attempt_id'):
+                return False
+            if cur.get('run_id') and cur.get('run_id') != run.get('run_id'):
+                return False
+            if run.get('target_account') != cur.get('account') or run.get('result') != buy.R_NOT_PAID:
+                return False
+            if run_ok is not None and not run_ok(run):
+                return False
+            baseline = run.get('baseline')
+            created = rec.parse_kst(cur.get('created_kst'))
+            win = recv._window(created, rec.parse_kst(run.get('pay_click_kst')))
+            if not isinstance(baseline, list) or not baseline or win is None:
+                return False
+            reads = recv._read_history()
+            now = recv.now()
+            for rd in reads:
+                if not isinstance(rd, rec.HistoryRead) or rd.account != redeem.BUYER or rd.fresh is not True:
+                    return False
+                if not rec.history_valid(rd.nos, win[0], now)[0] or rd.nos != baseline:
+                    return False
+            return len(reads) == 2
+        except (rec.LogCorrupt, OSError, ValueError, KeyError, TypeError):
+            return False
+
+    def _slot_first_force(self) -> bool:
+        """예약 opt-in 이 켜졌고 대조가 통과했을 때만 True. 못 하면 False → pay 의 같은 날 막힘이 그대로 선다."""
+        if self.slot_first_check is None:
+            return False
+        try:
+            ok, why = self.slot_first_check()
+        except Exception as e:  # noqa: BLE001 — 대조 오류는 '불허'(fail closed)
+            log.warning('예약 첫 장 대조 오류: %s', type(e).__name__)
+            return False
+        self.notify.post(
+            ('예약 첫 장 --force 허용 — ' if ok else '예약 첫 장 --force 불허 — ') + why
+        )
+        return ok
 
     def stop(self, why: str) -> None:
         self.stopped = why
@@ -353,6 +667,19 @@ class Filler:
 
     def _settle_unknown(self, ps: dict[str, Any], n: int, acc: str) -> tuple[str, str | None]:
         """확인불가 장 — 2분 뒤 주문내역으로 다시 판정 → (P_PAID|P_NOT_PAID|P_UNKNOWN, 주문번호)."""
+        att = self.current_attempt
+        if self.recovery is not None and att is not None:
+            # 시도 장부 모드 — 약한 재판정 대신 복구와 같은 엄격 기준(유효한 주문내역 두 번·후보 1개)으로 입증한다
+            self.notify.post(
+                f'{n}장째({acc}) 결제 확인불가 — {int(self.unknown_recheck_s)}초 뒤 주문내역으로 엄격 재판정'
+            )
+            self.sleep(self.unknown_recheck_s)
+            v = self.recovery.assess_attempt(str(att['attempt_id']))
+            if v.kind == rec.V_PAID and v.order_no:
+                return P_PAID, v.order_no
+            if v.kind == rec.V_NOT_PAID:
+                return P_NOT_PAID, None
+            return P_UNKNOWN, None
         if self.rejudge is None:
             return P_UNKNOWN, None
         self.notify.post(
@@ -418,12 +745,13 @@ class Filler:
                     break
                 n = self.paid + 1
                 self.notify.post(f'{n}/{total}장 결제 시작 → {acc} (잔액 {bal:,}원)')
-                ps = self.pay(confirmed_prev or self.force_first)
+                ps = self.pay(confirmed_prev or self.force_first or self._slot_first_force())
                 kind = classify_pay(ps)
                 order_no = str(ps['order_no']) if kind == P_PAID else None
                 if kind == P_UNKNOWN:
                     kind, order_no = self._settle_unknown(ps, n, acc)
                     if kind == P_UNKNOWN:
+                        self._alert_card_limit(ps, acc, unresolved=True)
                         d = self._fail(ps, acc, n, '확인불가')
                         self.stop(
                             f'{n}장째({acc}) 결제 여부 모름(재판정도 확인불가) — {failure_line(d)}'
@@ -434,6 +762,7 @@ class Filler:
                     self.stop(f'{n}장째({acc}) 결제 시작 전 막힘 — {failure_line(d)}')
                     return self.summary(counts)
                 if kind == P_NOT_PAID:
+                    self._alert_card_limit(ps, acc)
                     streak += 1
                     d = self._fail(ps, acc, n, '미결제')
                     if streak >= self.max_fail_streak:
@@ -468,7 +797,11 @@ class Filler:
                 if res.before is not None and res.before != bal:
                     # 등록 직전 잔액이 바뀌어 있었다(다른 결제·등록) — 판정은 등록 전·후 차이로 했으니 진행, 알림만
                     self.notify.post(f'참고: {acc} 등록 직전 잔액 {res.before:,} ≠ 예상 {bal:,}')
-                bal = int(res.after)  # type: ignore[arg-type]
+                if res.after is None:
+                    self.progress(acc, order_no, '완료', None)
+                    self.stop(f'{acc} 상품권 등록 확인 · 잔액 조회 실패로 다음 구매 중단')
+                    break
+                bal = int(res.after)
                 self.end_bal[acc] = bal
                 confirmed_prev = True
                 self.progress(acc, order_no, '완료', bal)
@@ -503,14 +836,15 @@ class Filler:
             self.stop('--live-balance 는 --max-count 양수(결제 장수 상한)가 필요')
             return self._live_summary()
         baseline_done = self.send_via == 'link'
-        confirmed_prev = False  # 직전 결제 장의 결제·등록·잔액을 확인했는가(→ 다음 pay --force)
-        streak = 0  # 연속 미결제 수
-        first = True
+        self.switch_to = None
+        self.outcome = None
+        confirmed_prev = self._confirmed_prev  # 직전 결제 장의 결제·등록·잔액을 확인했는가(→ 다음 pay --force)
+        streak = self._streak  # 연속 미결제 수
         while True:
             bals, bad = self._read_balances()
             self.end_bal = dict(bals)
-            if first:
-                first = False
+            if not self._live_started:
+                self._live_started = True
                 self.start_bal = dict(bals)
                 self.notify.post(
                     '채우기 시작(잔액 실시간) — '
@@ -521,6 +855,13 @@ class Filler:
             if bad:
                 self.stop(f'잔액을 못 읽음·이상값: {", ".join(bad)}')
                 break
+            if self.recovery is not None and not self._recovered:
+                # 이전 예약의 중단 회차를 주문내역·등록 기록으로 대조(첫 결제 전, 목표 도달 판정보다도 먼저)
+                paid_before = self.paid
+                if not self._recover_before_pay():
+                    break
+                if self.paid != paid_before:
+                    continue  # 방금 등록으로 잔액이 바뀌었다 — 처음부터 다시 읽는다
             eligible = eligible_accounts(bals, self.accounts)
             if not eligible:
                 self.outcome = LIVE_GOAL
@@ -548,17 +889,62 @@ class Filler:
                     self.stop(f'시작 전 알림톡 번호 기준 읽기 실패: {e}')
                     break
                 baseline_done = True
+            if self.phone_switch is not None and self.send_via == 'link':
+                # 안전한 경계(직전 장이 등록·잔액까지 확인됐거나 미결제로 확정, 다음 결제 시작 전) — 결제 폰이 아직 쓸 수 있는지 다시 본다.
+                # 지불중·결제 불명·등록 미확정은 위에서 이미 break 로 나갔으니 여기까지 오지 않는다
+                act, why = self.phone_switch.recheck()
+                if act == 'stop':
+                    self.stop(f'결제 시작 전 폰 재점검 — {why}')
+                    break
+                if act == 'switch':
+                    self.switch_to = self.phone_switch.fallback
+                    self.outcome = LIVE_SWITCH
+                    self._confirmed_prev, self._streak = confirmed_prev, streak
+                    self.notify.post(f'결제 시작 전 폰 재점검 — {why} · 임성희폰으로 한 번 전환(결제 {self.paid}장 유지)')
+                    break
             acc = eligible[0]
             bal = int(bals[acc])  # type: ignore[arg-type]
             self.attempts += 1
             n = self.attempts
             self.notify.post(f'{n}번째 결제 시작 → {acc} (잔액 {bal:,}원, 결제 {self.paid}/{self.max_count}장)')
-            ps = self.pay(confirmed_prev or self.force_first)
+            if not self._begin_attempt(acc):  # 결제하기 전에 계정·회차·고유 id 를 장부에 먼저 남긴다
+                break
+            att = self.current_attempt
+            ps = self.pay(confirmed_prev or self.force_first or self._slot_first_force())
             kind = classify_pay(ps)
+            self._record_decline(att, ps)  # 한도 거절 증거를 재시작 뒤에도 알 수 있게 시도 장부에 남긴다(재판정·복구가 본다)
+            direct_not_paid = kind == P_NOT_PAID  # pay 가 직접 '미결제'로 끝낸 것만(재판정으로 바뀐 것은 한도 전환 근거에서 뺀다)
+            np_ok = False  # 승인 시작 전 폰 연결 안 됨이 미결제로 입증됐는가(입증되면 임성희 1회 전환 근거)
             order_no = str(ps['order_no']) if kind == P_PAID else None
+            if att is not None:
+                if kind == P_PAID:
+                    self._ledger_close(att, rec.A_PAID, order_no=order_no, run_id=ps.get('run_id'))
+                elif kind == P_BLOCKED:
+                    self._ledger_close(att, rec.A_BLOCKED, run_id=ps.get('run_id'))
+                elif kind == P_NOT_PAID and ps.get('result') == buy.R_NOT_PAID and self.recovery is not None:
+                    # pay 의 '안됨'은 빈 주문내역·기준 누락에 약하다 — 복구와 같은 엄격 기준(유효한 내역 두 번)으로 다시 입증한다
+                    if self._no_phone_marker(ps):
+                        np_ok = self._no_phone_proven(ps, att)
+                    v = self.recovery.assess_attempt(str(att['attempt_id']))
+                    if v.kind == rec.V_PAID and v.order_no:
+                        kind, order_no, direct_not_paid = P_PAID, v.order_no, False
+                    elif v.kind == rec.V_UNKNOWN:
+                        if self._limit_decline_proven(ps, att):
+                            # 승인한도 초과 확정 거절 + 구매 계정 내역 두 번 기준과 동일 → 승인 45분 창을 기다리지 않고 미결제로 닫는다
+                            self._ledger_close(att, rec.A_NOT_PAID, run_id=ps.get('run_id'), note='승인한도 초과 확정 거절·주문내역 기준과 동일(새 주문 없음)')
+                        elif np_ok:
+                            # 승인 시작 전 폰 연결 안 됨 + 결제창 종료 + 주문내역 기준과 동일 → 승인 창을 기다리지 않고 미결제로 닫는다
+                            self._ledger_close(att, rec.A_NOT_PAID, run_id=ps.get('run_id'), note='폰 연결 안 됨(승인 시작 전)·결제창 종료·주문내역 기준과 동일(새 주문 없음)')
+                        else:
+                            kind, direct_not_paid = P_UNKNOWN, False
+                    if kind != P_NOT_PAID:
+                        np_ok = False
+                elif kind == P_NOT_PAID:
+                    self._ledger_close(att, rec.A_NOT_PAID, run_id=ps.get('run_id'), note='승인 전 중단·헥토만(구조적 미결제)')
             if kind == P_UNKNOWN:
                 kind, order_no = self._settle_unknown(ps, n, acc)
                 if kind == P_UNKNOWN:
+                    self._alert_card_limit(ps, acc, unresolved=True)
                     d = self._fail(ps, acc, n, '확인불가')
                     self.stop(f'{n}번째({acc}) 결제 여부 모름(재판정도 확인불가) — {failure_line(d)}')
                     break
@@ -567,6 +953,28 @@ class Filler:
                 self.stop(f'{n}번째({acc}) 결제 시작 전 막힘 — {failure_line(d)}')
                 break
             if kind == P_NOT_PAID:
+                self._alert_card_limit(ps, acc)
+                if self.phone_switch is not None and self.send_via == 'link':
+                    target, why = self.phone_switch.decide(ps, direct_not_paid)
+                    if not target and np_ok:
+                        target, why = self.phone_switch.decide_no_phone(ps, True)
+                    if not target and np_ok:
+                        # 입증된 '폰 연결 안 됨'인데 전환 못 함 — 같은 폰으로 되풀이하지 않고 멈춘다(주문 없음·창 종료는 확인됨)
+                        d = self._fail(ps, acc, n, '폰 연결 안 됨')
+                        self.stop(f'{n}번째({acc}) 폰 연결 안 됨(승인 시작 전) · 전환 못 함 — {why} · {failure_line(d)}')
+                        break
+                    if target:
+                        d = self._fail(ps, acc, n, '한도 전환')
+                        self.switch_to = target
+                        self.outcome = LIVE_SWITCH
+                        self._confirmed_prev, self._streak = confirmed_prev, streak
+                        self.notify.post(
+                            f'{n}번째({acc}) 미결제 확정 + {"폰 연결 안 됨" if np_ok else "카드 승인한도 초과"} — 임성희폰으로 한 번 전환 · {why} · '
+                            f'{failure_line(d)}'
+                        )
+                        break
+                    if why.startswith('임성희 폰 준비 안 됨'):
+                        self.notify.post(f'{n}번째({acc}) 카드 승인한도 초과인데 한도 전환 못 함 — {why}')
                 if is_terminal_decline(ps):
                     d = self._fail(ps, acc, n, '거절·한도')
                     self.stop(f'{n}번째({acc}) 카드 거절·한도 — {failure_line(d)}')
@@ -604,10 +1012,16 @@ class Filler:
                 self.progress(acc, order_no, f'등록 {res.result}', res.after, reason=res.reason[:200])
                 self.stop(f'{n}번째 주문 {order_no} 결제됨, {acc} 등록 {res.result}: {res.reason}')
                 break
+            if res.history_verified and res.after is None:
+                self._ledger_close(att, rec.A_REDEEMED, order_no=order_no)
+                self.progress(acc, order_no, '완료', None)
+                self.end_bal[acc] = None
+                self.stop(f'{acc} 상품권 등록 확인 · 잔액 조회 실패로 다음 구매 중단')
+                break
             if not (
                 valid_balance(res.before)
                 and valid_balance(res.after)
-                and int(res.after) - int(res.before) == AMOUNT_KRW  # type: ignore[arg-type]
+                and (res.history_verified or int(res.after) - int(res.before) == AMOUNT_KRW)  # type: ignore[arg-type]
             ):
                 self.progress(acc, order_no, '등록 확인 불충분', res.after)
                 self.stop(
@@ -617,6 +1031,7 @@ class Filler:
                 break
             self.end_bal[acc] = int(res.after)  # type: ignore[arg-type]
             confirmed_prev = True
+            self._ledger_close(att, rec.A_REDEEMED, order_no=order_no)
             self.progress(acc, order_no, '완료', res.after)
             tail = f'상품권 ****-{res.last4}' if res.last4 else '링크 상품권'
             self.notify.post(
@@ -627,6 +1042,16 @@ class Filler:
         return self._live_summary()
 
     def _live_summary(self) -> dict[str, Any]:
+        if self.outcome == LIVE_SWITCH and not self.stopped:
+            # 폰을 바꿔 이어 도는 중간 결과 — 최종 알림·종료 판정을 하지 않는다(바깥이 run() 을 다시 부른다)
+            return {
+                'result': '전환',
+                'stop_kind': LIVE_SWITCH,
+                'paid': self.paid,
+                'orders': self.orders,
+                'attempts': self.attempts,
+                'failures': self.failures,
+            }
         if self.stopped:
             result, kind = '중단', LIVE_FAILED
         elif self.outcome == LIVE_BUDGET:
@@ -663,6 +1088,7 @@ class Filler:
             'paid': self.paid,
             'orders': self.orders,
             'failures': self.failures,
+            **self._limit_fields(),
         }
 
     @staticmethod
@@ -692,6 +1118,7 @@ class Filler:
             'paid': self.paid,
             'orders': self.orders,
             'failures': self.failures,
+            **self._limit_fields(),
         }
 
 
@@ -754,6 +1181,37 @@ def phone_campaign(
             log.warning('채우기 폰 열쇠 놓기 실패', exc_info=True)
 
 
+def pick_auto_pay_phone(
+    db_path: str | None = None, run: pay_phone_mod.AdbRun | None = None
+) -> pay_phone_mod.PhoneSwitch | str:
+    """예약 회차 결제 폰 고르기 → PhoneSwitch(현재 폰·전환 후보) 또는 못 정한 사유(문자열)."""
+    from samba_agent.ops.ssg_gift_accept import DEFAULT_ADB
+
+    adb_run = run or pay_phone_mod.default_adb_run(os.environ.get('SAMBA_ADB') or DEFAULT_ADB)
+    try:
+        km = pay_phone_mod.read_keymaster_phones(db_path or pay_phone_mod.db_path_default())
+    except pay_phone_mod.PhonePickError as e:
+        return f'결제 폰을 못 정함 — {e}'
+    plan = pay_phone_mod.choose_pay_phone(km, adb_run)
+    print(
+        '결제 폰 선택: '
+        + (f'{plan.chosen_label} {pay_phone_mod.mask_serial(plan.chosen)}' if plan.chosen else '없음')
+        + f' · 한도 전환 후보 {"임성희 " + pay_phone_mod.mask_serial(plan.fallback) if plan.fallback else "없음"}'
+        + ' · '
+        + ' / '.join(plan.notes),
+        file=sys.stderr,
+    )
+    if plan.chosen is None:
+        return '결제 폰 없음 — ' + ' / '.join(plan.notes) + ' (서병기·임성희 모두 연결·디지로카 확인 안 됨, 결제 시작 안 함)'
+    return pay_phone_mod.PhoneSwitch(
+        current=plan.chosen,
+        fallback=plan.fallback,
+        # 서병기를 골랐을 때만 임성희를 예비로 본다(지금 안 이어져 있어도 결제 사이에 다시 확인) — 임성희를 골랐으면 전환 없음
+        reserve=plan.reserve if plan.chosen_label == pay_phone_mod.PRIMARY_LABEL else None,
+        probe=pay_phone_mod.make_prober(adb_run),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description='무신사머니 두 계정을 200만원까지 7만원권으로 채운다')
     ap.add_argument(
@@ -781,6 +1239,19 @@ def main(argv: list[str] | None = None) -> int:
         help='첫 장도 pay --force (오늘 결제 기록을 사람이 확인했을 때만)',
     )
     ap.add_argument(
+        '--slot-first-verify',
+        action='store_true',
+        help='예약 회차 전용: 오늘 마지막 결제의 주문번호가 상품권 등록 성공 기록(+7만원)과 맞고 그 뒤 미확인 실행이 '
+        '없을 때만 첫 장 pay --force. 못 맞추면 force 없이 가서 같은 날 막힘이 그대로 선다(--force-first 와 다름)',
+    )
+    ap.add_argument(
+        '--auto-pay-phone',
+        action='store_true',
+        help='예약 회차 전용(--slot-first-verify·--live-balance·link 와 함께, --phone 과는 못 함): 키마스터 phones.label '
+        "'서병기'·'임성희' 시리얼을 읽어 adb 에서 정상·디지로카 확인된 폰을 서병기 우선으로 고른다. 서병기 카드 승인한도 초과가 "
+        '미결제로 확정된 때만 임성희폰으로 한 번 전환',
+    )
+    ap.add_argument(
         '--wait-s',
         type=float,
         default=CONTACT_WAIT_S,
@@ -801,6 +1272,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help='기본: --plan 아니면 켜짐',
     )
+    ap.add_argument(
+        '--slack-card-limit',
+        action='store_true',
+        help='SKYPASS 카드 한도 초과로 미결제가 확인되면 #samba-wave 로 경고(--no-slack 이어도 이 경고만 별도 전송). '
+        '월 한도는 사용자 설정 5천만원 기준. 못 보내면 최종 JSON skypass_limit_alert_pending 에 남긴다',
+    )
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
     if a.live_balance:
@@ -819,9 +1296,32 @@ def main(argv: list[str] | None = None) -> int:
         max_count = a.max_count
     else:
         max_count = DEFAULT_MAX_COUNT if a.max_count is None else max(0, a.max_count)
-    if a.phone and a.phone.strip():
+    phone_switch = None
+    if a.auto_pay_phone:
+        conflict = (
+            '--phone 과 같이 못 씀'
+            if (a.phone and a.phone.strip())
+            else None
+            if (a.slot_first_verify and a.live_balance and a.send_via == 'link' and not a.plan)
+            else '--slot-first-verify·--live-balance·link(--plan 아님) 필요'
+        )
+        if conflict:
+            print(json.dumps({'result': '중단', 'reason': f'--auto-pay-phone: {conflict}'}, ensure_ascii=False))
+            return 2
+        picked = pick_auto_pay_phone()
+        if isinstance(picked, str):
+            print(json.dumps({'result': '중단', 'reason': picked}, ensure_ascii=False))
+            return 4
+        phone_switch = picked
+        # 고른 폰을 모든 폰 작업이 보게 하고, 임성희폰이어도 승인 요청에 시리얼을 넘기게 한다(담당 폰 기본 분기 차단)
+        os.environ['SAMBA_PAY_PHONE'] = phone_switch.current
+        os.environ['SAMBA_PAY_PHONE_EXPLICIT'] = '1'
+    elif a.phone and a.phone.strip():
         # 이 프로세스의 모든 폰 작업(결제 승인·번호 읽기·카톡 깨우기·폰 잠금)이 이 값을 본다 — ssg_gift_accept.pay_phone
         os.environ['SAMBA_PAY_PHONE'] = a.phone.strip()
+        if a.phone.strip() == DEFAULT_PAY_PHONE:
+            # 임성희폰을 --phone 으로 직접 지정하면 담당 폰(다른 폰일 수 있음)으로 새지 않게 시리얼을 승인 요청에 넘긴다
+            os.environ['SAMBA_PAY_PHONE_EXPLICIT'] = '1'
     accounts = [x.strip() for x in a.accounts.split(',') if x.strip()]
     bad = [x for x in accounts if x not in redeem.ACCOUNTS]
     if bad or not accounts:
@@ -873,32 +1373,83 @@ def main(argv: list[str] | None = None) -> int:
                     else redeem.make_phone_locks('무신사머니 상품권 번호 읽기')
                 )
                 phone = redeem.PhoneSide(locks=locks)
+            # 예약 재시작 복구: --slot-first-verify + --live-balance + link 경로에서만 켠다(결제 전 시도 장부 + 시작 때 자동 대조)
+            use_recovery = bool(a.slot_first_verify and a.live_balance and a.send_via == 'link')
+            ledger = rec.Ledger() if use_recovery else None
+            recovery = (
+                rec.Recovery(reg=reg, ledger=ledger, notify=notify, progress_path=PROGRESS_PATH)
+                if ledger is not None
+                else None
+            )
+            limit_notify = None
+            if a.slack_card_limit:
+                try:
+                    limit_notify = buy.Notifier(True, buy._settings())
+                except Exception as e:  # noqa: BLE001 — 알림 준비 실패는 결제를 막지 않는다(미전송으로 JSON 에 남김)
+                    log.warning('카드 한도 알림 준비 실패: %s', type(e).__name__)
+                    limit_notify = buy.Notifier(False, None)
             filler = Filler(
+                card_limit_notify=limit_notify,
                 reg=reg,
                 phone=phone,
                 notify=notify,
                 accounts=accounts,
                 max_count=max_count,
                 live_balance=a.live_balance,
-                pay=lambda force: run_pay(force, a.send_via, slack=slack),
+                ledger=ledger,
+                recovery=recovery,
+                pay=lambda force: run_pay(
+                    force,
+                    a.send_via,
+                    slack=slack,
+                    attempt=getattr(filler, 'current_attempt', None),
+                    no_phone_recover=phone_switch is not None and ledger is not None,
+                ),
                 send_via=a.send_via,
                 rejudge=lambda ps: rejudge_by_history(ps, reg.voucher_orders),
                 force_first=a.force_first,
+                slot_first_check=(
+                    (
+                        lambda: verify_slot_first_force(
+                            buy.load_state(buy.STATE_PATH),
+                            redeem.load_state(redeem.STATE_PATH),
+                            buy.now_kst().date().isoformat(),
+                            attempts=ledger.attempts() if ledger is not None else (),
+                        )
+                    )
+                    if a.slot_first_verify and a.send_via == 'link'
+                    else None
+                ),
                 wait_s=a.wait_s,
+                phone_switch=phone_switch,
             )
-            try:
-                # 채우기 동안 하네스의 무신사·29CM 주문을 보류한다(사장님 2026-12-01). 이미 사는 중인 주문은 끝날 때까지 기다린다
+
+            def run_leg(expect_phone: str | None) -> dict[str, Any]:
+                # 무신사·29CM 신규 주문을 보류하고, 충전 폰을 관제탑에 바로 요청한다.
                 from samba_agent.ops import musinsa_hold
                 from samba_agent.ops.ssg_gift_accept import pay_phone
 
+                # 승인 폰·폰 잠금·보류 열쇠가 모두 pay_phone() 한 값을 본다 — 고른 폰과 다르면 시작하지 않는다
+                if expect_phone is not None and pay_phone() != expect_phone:
+                    raise RuntimeError('결제 폰 환경값이 고른 폰과 다름 — 시작하지 않음')
                 with musinsa_hold.hold('무신사머니 상품권 채우기', phone=pay_phone()):
-                    busy = musinsa_hold.wait_harness_idle()
-                    if busy:
-                        notify.post(f'참고: 하네스가 {busy} 를 사는 중이라 끝나기를 기다리지 못하고 시작합니다')
                     # 채우기가 끝날 때까지 고른 폰의 열쇠를 통째로 쥔다(결제 급) — 장 사이에 송장 읽기·선물 수락이
                     # 끼어들어 카톡을 끄거나 화면을 바꾸지 못하게(사장님 2026-12-01 "2시간짜리 일인데 왜 끼어들어")
                     with phone_campaign(notify, wake_kakao=a.send_via == 'contact'):
-                        out = filler.run()
+                        return filler.run()
+
+            try:
+                out = run_leg(phone_switch.current if phone_switch else None)
+                if phone_switch is not None and filler.switch_to:
+                    # 서병기 열쇠·보류를 놓은 뒤(위 with 가 끝남) 임성희폰으로 바꿔 같은 Filler 로 이어 돈다(결제 장수·상한·주문 공유)
+                    old = pay_phone_mod.mask_serial(phone_switch.current)
+                    new = phone_switch.commit()
+                    os.environ['SAMBA_PAY_PHONE'] = new
+                    notify.post(f'결제 폰 전환(1회) {old} → {pay_phone_mod.mask_serial(new)} — 결제 {filler.paid}장 유지')
+                    out = run_leg(new)
+                    out['phone_switched'] = True
+                if phone_switch is not None:
+                    out['pay_phone'] = pay_phone_mod.mask_serial(phone_switch.current)
             except Exception as e:  # 예상 못 한 오류도 슬랙에 남기고 멈춘다
                 notify.post(
                     f'⛔ 채우기 중단 — 오류 {type(e).__name__} · 결제 {filler.paid}장 · 주문 {filler.orders}'

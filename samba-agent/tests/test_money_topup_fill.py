@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from samba_agent.ops import money_topup_fill as f
 from samba_agent.ops import money_voucher_buy as buy
 from samba_agent.ops import money_voucher_redeem as r
@@ -553,6 +555,19 @@ def test_live_pure_helpers():
     assert not f.is_terminal_decline(NOT_PAID)  # 사람 입력 시간 만료는 다시 해 볼 수 있다
 
 
+def test_refund_during_registration_reduces_remaining_purchases(tmp_path: Path):
+    def register_with_refund(reg, account, order_no):
+        before = reg.bals[account]
+        reg.bals[account] += 70_000 + 139_500
+        return r.RedeemResult(True, r.R_REDEEMED, before=before, after=reg.bals[account],
+                              submitted=True, history_verified=True)
+
+    fl, _, _, _ = _live(tmp_path, {'edelvise06': 1_780_000}, [_paid(1)], [],
+                        redeem_override=register_with_refund)
+    out = fl.run()
+    assert (out['paid'], out['end_balance'], out['stop_kind']) == (1, {'edelvise06': 1_989_500}, f.LIVE_GOAL)
+
+
 def test_live_cross_account_decrease_refills_and_rereads_before_each_pay(tmp_path: Path):
     # 1장째 edelvise06 을 채운 뒤 cannonfort 가 다른 결제로 7만원 줄고, 2장째 뒤 edelvise06 이 10만원 준다
     def spend(n: int, reg: Reg) -> None:
@@ -800,7 +815,7 @@ def _launch_main(monkeypatch, argv: list[str]) -> list[list[str]]:
     monkeypatch.setattr(f, 'Filler', FakeFiller)
     monkeypatch.setattr(f, 'phone_campaign', lambda *a, **k: _cl.nullcontext())
     monkeypatch.setattr(musinsa_hold, 'hold', lambda *a, **k: _cl.nullcontext())
-    monkeypatch.setattr(musinsa_hold, 'wait_harness_idle', lambda *a, **k: None)
+    monkeypatch.setattr(musinsa_hold, 'wait_harness_idle', lambda: pytest.fail('충전이 주문을 기다림'))
     monkeypatch.setattr(ssg_gift_accept, 'pay_phone', lambda: 'TEST')
     assert f.main(argv) == 0
     calls.append(['session_slack', str(seen_slack[-1])])
@@ -821,4 +836,281 @@ def test_main_default_slack_keeps_inner_buy_argv(monkeypatch, capsys):
     assert calls[-1] == ['session_slack', 'True']
     assert calls[0] == ['--stage', 'pay', '--send-via', 'link']
     assert calls[1] == ['--stage', 'pay', '--send-via', 'link', '--force']
+    capsys.readouterr()
+
+
+# ─── 예약 회차 첫 장 검증(--slot-first-verify) ───
+
+TODAY = '2026-12-01'
+
+
+def _pay_run(i: int, result: str | None, order_no: str | None = None, **kw) -> dict:  # type: ignore[no-untyped-def]
+    return {
+        'stage': 'pay',
+        'run_id': f'r{i}',
+        'started_kst': f'{TODAY}T{10 + i:02d}:00:00+09:00',
+        'result': result,
+        'order_no': order_no,
+        **kw,
+    }
+
+
+def _red(order_no: str, **kw) -> dict:  # type: ignore[no-untyped-def]
+    return {
+        'order_no': order_no,
+        'submitted': True,
+        'result': r.R_REDEEMED,
+        'before': 100_000,
+        'after': 170_000,
+        **kw,
+    }
+
+
+def _v(pays: list[dict], reds: list[dict]) -> tuple[bool, str]:
+    return f.verify_slot_first_force({'runs': pays}, {'redeemed': reds}, TODAY)
+
+
+def test_slot_verify_allows_when_last_paid_order_registered():
+    ok, _ = _v(
+        [_pay_run(1, buy.R_SUCCESS, 'A1'), _pay_run(2, buy.R_SUCCESS, 'A2')],
+        [_red('A1'), _red('A2')],
+    )
+    assert ok
+
+
+def test_slot_verify_uses_latest_paid_not_any_paid():
+    ok, why = _v([_pay_run(1, buy.R_SUCCESS, 'A1'), _pay_run(2, buy.R_SUCCESS, 'A2')], [_red('A1')])
+    assert not ok and 'A2' in why
+
+
+def test_slot_verify_blocks_unconfirmed_or_mismatch():
+    paid = [_pay_run(1, buy.R_SUCCESS, 'A1')]
+    assert not _v(paid, [])[0]
+    assert not _v(paid, [_red('A1', submitted=False)])[0]
+    assert not _v(paid, [_red('A1', result=r.R_MISMATCH)])[0]
+    assert not _v(paid, [_red('A1', after=100_000)])[0]
+    assert not _v(paid, [_red('A1', before=None)])[0]
+    assert not _v([_pay_run(1, buy.R_SUCCESS, None)], [_red('A1')])[0]
+
+
+def test_slot_verify_blocks_unknown_or_unfinished_after_paid():
+    base = _pay_run(1, buy.R_SUCCESS, 'A1')
+    reds = [_red('A1')]
+    assert not _v([base, _pay_run(2, buy.R_UNKNOWN)], reds)[0]
+    assert not _v([base, _pay_run(2, None, step='approving')], reds)[0]
+    assert not _v([base, _pay_run(2, buy.R_ABORT, last_step='approving')], reds)[0]
+    assert not _v([base, _pay_run(2, buy.R_ABORT, last_step='preflight')], reds)[0]
+    assert _v([base, _pay_run(2, buy.R_NOT_PAID)], reds)[0]
+
+
+def test_slot_verify_no_paid_today_does_not_force():
+    assert not _v([], [])[0]
+    old = _pay_run(1, buy.R_SUCCESS, 'A1')
+    old['started_kst'] = '2026-11-30T10:00:00+09:00'
+    assert not _v([old], [_red('A1')])[0]
+
+
+def _raises() -> tuple[bool, str]:
+    raise RuntimeError('x')
+
+
+def test_slot_first_check_drives_first_pay_force_only_when_opted_in(tmp_path: Path):
+    fl, sc, note = _filler(
+        tmp_path,
+        {'edelvise06': 1_930_000},
+        [_paid(1)],
+        ['ok'],
+        send_via='link',
+        slot_first_check=lambda: (True, '대조 통과'),
+    )
+    fl.run()
+    assert sc.forces == [True]
+    assert any('예약 첫 장 --force 허용' in p for p in note.posts)
+    for chk in (lambda: (False, '미등록'), _raises, None):
+        fl, sc, _n = _filler(
+            tmp_path,
+            {'edelvise06': 1_930_000},
+            [_paid(1)],
+            ['ok'],
+            send_via='link',
+            slot_first_check=chk,
+        )
+        fl.run()
+        assert sc.forces == [False]
+
+
+def test_preflight_still_blocks_same_day_paid_without_verification():
+    assert buy.preflight({'runs': [_pay_run(1, buy.R_SUCCESS, 'A1')]}, TODAY, force=False)
+
+
+# ─── --slack-card-limit: SKYPASS 카드 한도 초과 경고 ───
+
+SKY = 'SKYPASS롯데 플래티넘 체크카드'
+
+
+def _lim(detail: str, cls: str | None = None, **kw) -> dict:  # type: ignore[no-untyped-def]
+    ps = {
+        'result': buy.R_NOT_PAID,
+        'order_no': None,
+        'card': SKY,
+        'phone_serial': 'R5CR30LFATY',
+        'phone_refused': True,
+        'phone_detail': detail,
+    }
+    if cls:
+        ps['phone_limit_class'] = cls
+    ps.update(kw)
+    return ps
+
+
+class LimitNote:
+    def __init__(self, ok: bool = True, boom: bool = False) -> None:
+        self.ok, self.boom, self.posts = ok, boom, []
+
+    def post(self, text: str) -> bool:
+        self.posts.append(text)
+        if self.boom:
+            raise RuntimeError('slack down')
+        return self.ok
+
+
+def _run_limit(tmp_path: Path, pays: list, ln, redeems=None, **kw):  # type: ignore[no-untyped-def]
+    fl, sc, note, _ = _live(
+        tmp_path, {'edelvise06': 1_000_000}, pays, redeems or [], card_limit_notify=ln, **kw
+    )
+    return fl, fl.run(), note
+
+
+def test_card_limit_class_cases():
+    c = f.pay_phone_mod.card_limit_class
+    assert c(['월 이용한도를 초과했습니다']) == 'monthly'
+    assert c(['월간 이용한도 초과']) == 'monthly'
+    assert c(['카드 이용한도 초과']) == 'unspecified'
+    assert c(['승인 한도가 초과되었습니다']) == 'unspecified'
+    for neg in (
+        '결제 실패', '일 한도를 초과했습니다', '1회 이용한도 초과', '가맹점 한도 초과', '상품권 구매한도 초과',
+        '월 한도를 초과하지 않았습니다', '월 한도 초과 시 결제가 불가합니다', '월 한도 초과 안내', '이상거래 의심 월 한도 초과',
+        '진행 중 월 한도 확인', '',
+    ):
+        assert c([neg]) is None, neg
+    assert c(['일 한도 초과. 월 이용한도 초과']) == 'monthly'  # 문장별 판정
+
+
+def test_card_limit_monthly_alert_names_user_setting_once(tmp_path: Path):
+    ln = LimitNote()
+    ps = _lim('x', cls='monthly')
+    fl, out, note = _run_limit(tmp_path, [ps, dict(ps), dict(ps)], ln)
+    assert len(ln.posts) == 1  # 같은 회차 같은 카드·폰 중복 방지(미결제 연속 3번 멈춤까지 돌아도)
+    assert '월 한도' in ln.posts[0] and '5천만원' in ln.posts[0] and '카드사 확인값 아님' in ln.posts[0]
+    assert 'skypass_limit_alert_pending' not in out
+    assert not any('SKYPASS' in p for p in note.posts)  # 기존 장별 알림 쪽엔 안 섞임
+
+
+def test_card_limit_uses_truncated_detail_when_class_missing(tmp_path: Path):
+    ln = LimitNote()
+    fl, out, _ = _run_limit(tmp_path, [_lim('카드 이용한도 초과')] * 3, ln)
+    assert len(ln.posts) == 1 and '확인 필요' in ln.posts[0] and '5천만원' not in ln.posts[0]
+
+
+def test_card_limit_false_positives_not_alerted(tmp_path: Path):
+    noisy = _lim('일반 오류', reason='월 한도 초과', phone_steps=[('월 한도 초과', False)], phone_screen_after='월 한도 초과')
+    cases = [
+        _lim('일 한도를 초과했습니다'),
+        _lim('가맹점 한도 초과'),
+        _lim('결제 실패'),
+        _lim('x', cls='monthly', card='LOCA Professional'),  # 다른 카드
+        _lim('x', cls='monthly', phone_serial=None),  # 폰 귀속 없음
+        _lim('x', cls='monthly', phone_refused=False),
+        _lim('x', cls='monthly', dry_run_digits=3),  # 시험
+        noisy,  # reason·진행 로그·임의 화면만 월 한도
+    ]
+    for ps in cases:
+        ln = LimitNote()
+        _run_limit(tmp_path, [ps, dict(ps), dict(ps)], ln)
+        assert ln.posts == [], ps
+    # 결제 성공(주문번호) 요약에 한도 말이 있어도 경고 없음
+    ln = LimitNote()
+    ok = dict(_lim('월 한도 초과', cls='monthly'), result=buy.R_SUCCESS, order_no='202612021000000001')
+    _run_limit(tmp_path, [ok], ln, redeems=['ok'], max_count=1)
+    assert ln.posts == []
+
+
+def test_card_limit_send_failure_marks_pending_and_keeps_flow(tmp_path: Path):
+    for ln in (LimitNote(ok=False), LimitNote(boom=True)):
+        ps = _lim('x', cls='monthly')
+        fl, out, _ = _run_limit(tmp_path, [ps, dict(ps), dict(ps)], ln)
+        assert out['skypass_limit_alert_pending'] == 'monthly'
+        assert out['result'] == '중단' and '연속 3번' in out['reason']  # 결제 흐름·종료 보고 그대로
+        assert len(ln.posts) >= 3  # 중복 방지는 성공만 — 실패는 계속 재시도
+
+
+def test_card_limit_pending_unspecified_and_monthly_priority(tmp_path: Path):
+    fl, out, _ = _run_limit(tmp_path, [_lim('카드 이용한도 초과')] * 3, LimitNote(ok=False))
+    assert out['skypass_limit_alert_pending'] == 'unspecified'
+    fl._limit_pending['monthly'] = (('k', 's'), 't')
+    assert fl._limit_fields()['skypass_limit_alert_pending'] == 'monthly'
+
+
+def test_card_limit_later_success_clears_pending(tmp_path: Path):
+    class Flaky(LimitNote):
+        def post(self, text: str) -> bool:
+            self.posts.append(text)
+            return len(self.posts) >= 2  # 첫 전송만 실패
+
+    ln = Flaky()
+    ps = _lim('x', cls='monthly')
+    fl, out, _ = _run_limit(tmp_path, [ps, dict(ps), dict(ps)], ln)
+    assert 'skypass_limit_alert_pending' not in out and len(ln.posts) == 2
+
+
+def test_card_limit_off_by_default(tmp_path: Path):
+    fl, sc, _, _ = _live(tmp_path, {'edelvise06': 1_000_000}, [_lim('월 한도 초과', cls='monthly')] * 3, [])
+    out = fl.run()
+    assert 'skypass_limit_alert_pending' not in out and out['result'] == '중단'
+
+
+def test_card_limit_after_unknown_rejudged_not_paid(tmp_path: Path):
+    ln = LimitNote()
+    ps = _lim('x', cls='monthly', result=buy.R_UNKNOWN)
+    _run_limit(tmp_path, [ps, _paid(1)], ln, redeems=['ok'], max_count=1, rejudge=lambda p: (buy.R_NOT_PAID, None))
+    assert len(ln.posts) == 1  # 재판정으로 미결제 확인된 시점
+
+
+def test_main_slack_card_limit_uses_separate_notifier_with_no_slack(monkeypatch, capsys):
+    import contextlib as _cl
+
+    from samba_agent.ops import musinsa_hold, ssg_gift_accept
+
+    made: list[bool] = []
+    kws: list[dict] = []
+
+    class FakeNotifier:
+        def __init__(self, enabled, settings) -> None:  # type: ignore[no-untyped-def]
+            made.append(enabled)
+
+    class Spy:
+        def __init__(self, **kw) -> None:  # type: ignore[no-untyped-def]
+            kws.append(kw)
+            self.paid, self.orders = 0, []
+
+        def run(self) -> dict:
+            return {'result': '완료'}
+
+    @_cl.contextmanager
+    def fake_session(slack: bool):  # type: ignore[no-untyped-def]
+        yield object(), Note()
+
+    monkeypatch.setenv(buy.ENV_RECIPIENT_NAME, '테스트')
+    monkeypatch.setattr(buy, 'Notifier', FakeNotifier)
+    monkeypatch.setattr(buy, '_settings', lambda: object())
+    monkeypatch.setattr(r, 'window_session', fake_session)
+    monkeypatch.setattr(f, 'Filler', Spy)
+    monkeypatch.setattr(f, 'phone_campaign', lambda *a, **k: _cl.nullcontext())
+    monkeypatch.setattr(musinsa_hold, 'hold', lambda *a, **k: _cl.nullcontext())
+    monkeypatch.setattr(musinsa_hold, 'wait_harness_idle', lambda *a, **k: None)
+    monkeypatch.setattr(ssg_gift_accept, 'pay_phone', lambda: 'TEST')
+    assert f.main(['--no-slack', '--slack-card-limit']) == 0
+    assert made == [True] and isinstance(kws[-1]['card_limit_notify'], FakeNotifier)
+    assert f.main(['--no-slack']) == 0
+    assert made == [True] and kws[-1]['card_limit_notify'] is None
     capsys.readouterr()

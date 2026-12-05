@@ -9,7 +9,7 @@
   [등록/내역] → [상품권/포인트 교환권 등록하기](https://money.musinsapayments.com/voucher) → 번호 입력 → [등록하기].
   money.musinsapayments.com 은 직접 열면 계정에 따라 '로그인 세션을 찾을 수 없습니다'가 떠서(실기 2026-12-01 cannonfort)
   반드시 마이페이지 [무신사머니] 버튼으로 들어간다.
-- (c) 등록 전·후 마이페이지 잔액이 정확히 70,000원 늘었는지로만 성공을 판정한다(화면 문구로 판정하지 않는다).
+- (c) 대상 계정 등록내역의 상품권 번호 전체와 70,000원 충전 행을 대조한다. 잔액은 다음 장의 구매 여력을 정한다.
 
 단계: read(번호 끝 4자리만 출력) / form(등록 화면까지 열고 닫음, 입력 안 함) / redeem(--account 필수).
 
@@ -18,7 +18,7 @@
   뿐이라(PC 앱에서는 클립보드에도 안 들어감, 실기 2026-12-01) 구매 계정 edelvise06 프로필로 주문 상세를 연 탭에서
   fetch_url 로 그 API 를 받아 af_web_dp(= https://www.musinsa.com/member/gate-payment/voucher/<토큰>)를 쓴다.
 - 그 링크를 대상 계정 프로필로 열면 money.musinsapayments.com/voucher/external?transactionKey=… 등록 화면으로 넘어가고
-  번호가 채워진 입력칸 + [등록하기] 가 나온다 → [등록하기] → 등록 전·후 잔액 +70,000 으로 판정.
+  번호가 채워진 입력칸 + [등록하기] 가 나온다 → [등록하기] → 해당 계정의 상품권 상세에서 충전 내역을 확인한다.
 - 링크(토큰)·transactionKey·번호 전체는 stdout·상태 파일·슬랙에 남기지 않는다(호스트·경로 앞부분, 끝 4자리만).
 단계: link(--order, 링크 얻기만) / redeem-link(--order·--account 필수).
 """
@@ -53,6 +53,7 @@ STATE_KEEP = 300
 
 ACCOUNTS = ('edelvise06', 'cannonfort')
 AMOUNT_KRW = buy.AMOUNT_KRW
+TARGET_KRW = 2_000_000
 CHANNEL = '무신사스토어'
 REDEEM_URL = 'https://money.musinsapayments.com/voucher'
 MYPAGE_URL = 'https://www.musinsa.com/mypage'
@@ -94,6 +95,9 @@ R_FORM = '등록 화면 확인'
 R_REDEEMED = '등록됨'
 R_FAIL = '실패'
 R_MISMATCH = '잔액 불일치'
+R_ATTEMPT = '등록 시도중'  # 등록 버튼 누르기 직전 의도 기록(최종 기록이 이어 붙기 전까지 '눌렀는지 모름')
+PHASE_INTENT = 'intent'
+PHASE_FINAL = 'final'
 
 
 class RedeemError(Exception):
@@ -315,6 +319,14 @@ def judge_balance(
 # ─── 상태 파일(쓴 번호 끝 4자리) ───
 
 
+def registration_result(sub: dict, before: int, after: int | None) -> tuple[bool, str]:
+    if sub.get('clicked') is not True or sub.get('history_verified') is not True:
+        return False, '대상 계정의 상품권 등록내역에서 번호·충전 7만원을 확인하지 못함'
+    if after is None:
+        return True, '상품권 등록내역 70,000원 확인 · 현재 잔액 조회 실패'
+    return True, f'상품권 등록내역 70,000원 확인 · 잔액 {before:,} → {after:,}원'
+
+
 def load_state(path: Path) -> dict[str, Any]:
     try:
         v = json.loads(path.read_text(encoding='utf-8'))
@@ -346,13 +358,47 @@ def used_from_state(state: dict[str, Any]) -> set[str]:
     }
 
 
+def open_intents(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """등록 버튼을 누르기 직전에 남긴 '시도 의도'(phase=intent) 중 결과가 이어 붙지 않은 것 → {주문번호: 의도 항목}.
+
+    누른 뒤 프로세스가 죽으면 최종 기록이 없어 여기 남는다 — 눌렀는지 모르는 상태라 같은 주문을 다시 제출하지 않는다.
+    같은 주문의 뒤 항목(최종 기록·phase 없는 예전 항목)이 오면 그 의도는 닫힌 것이다.
+    """
+    open_: dict[str, dict[str, Any]] = {}
+    for r in state.get('redeemed', []):
+        no = str(r.get('order_no') or '')
+        if not no:
+            continue
+        if r.get('phase') == PHASE_INTENT:
+            open_[no] = r
+        else:
+            open_.pop(no, None)
+    return open_
+
+
 def orders_from_state(state: dict[str, Any]) -> set[str]:
-    """링크로 한 번이라도 등록을 눌러 본 주문번호 — 같은 주문 링크로 다시 등록하지 않는다."""
-    return {
+    """링크로 한 번이라도 등록을 눌러 본(또는 누른 건지 모르는) 주문번호 — 같은 주문 링크로 다시 등록하지 않는다."""
+    done = {
         str(r.get('order_no'))
         for r in state.get('redeemed', [])
         if r.get('submitted') and r.get('order_no')
     }
+    return done | set(open_intents(state))
+
+
+def discard_intent(path: Path, order_no: str) -> None:
+    """등록 버튼을 안 눌렀음이 확인된 의도 항목만 지운다(그 주문의 열린 의도 하나). 못 지우면 열린 채 남아 안전하게 막는다."""
+    state = load_state(path)
+    rows = list(state['redeemed'])
+    for i in range(len(rows) - 1, -1, -1):
+        if str(rows[i].get('order_no') or '') == order_no and rows[i].get('phase') == PHASE_INTENT:
+            del rows[i]
+            break
+    state['redeemed'] = rows
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
+    tmp.replace(path)
 
 
 # ───────────────────────── 폰(카카오톡) ─────────────────────────
@@ -539,7 +585,44 @@ if (/\/error\//.test(url)) return JSON.stringify({ok:false, tab:id, why:'무신�
 return JSON.stringify({ok: !!(box && btn), tab:id, url, box: !!box, button: !!btn, why: (box && btn) ? '' : '입력칸·등록하기 버튼 없음'})
 """
 
-# 번호 입력(엔터 없이) → 되읽어 같은지 확인 → [등록하기] → (확인 창이 뜨면 [확인]). 번호는 돌려주지 않는다
+# 대상 프로필 등록내역의 상품권 상세에서 번호 전체·액면·실제 충전 행을 대조한다.
+# 번호는 브릿지 안에서만 비교하고 확인 여부만 돌려준다.
+_HISTORY_JS = r"""
+async function historyVerified(profile, number) {
+  const norm = s => String(s).replace(/-/g, '').toUpperCase()
+  if (!/^[A-Z0-9]{16}$/.test(norm(number))) return false
+  const history = 'https://money.musinsapayments.com/voucher/history'
+  const tree = async () => String((await page.get({})).tree || '')
+  // 최신 등록은 맨 앞이다. 동시에 다른 장이 들어오거나 목록 반영이 늦은 경우 한 번 더 읽는다.
+  for (const index of [0, 0, 1]) {
+    let id
+    try {
+      id = (String(await tabs.open({url:history, profile})).match(/tab (\S+)/)||[])[1]
+      if (!id) return false
+      await tabs.switch(id)
+      await page.waitFor('무신사머니 7만원 상품권', 2200)
+      const tab = (await tabs.list()).find(t => String(t.id) === id)
+      if (!tab || tab.profile !== profile || String(await page.url()).split(/[?#]/)[0] !== history) return false
+      const rows = [...(await tree()).matchAll(/^\[(\d+)\] clickable "무신사머니 7만원 상품권"/gm)]
+      if (!rows[index]) continue
+      await page.click(Number(rows[index][1]))
+      await page.waitFor('상품권 번호', 2200)
+      if (!/^https:\/\/money\.musinsapayments\.com\/voucher\/detail(?:[/?#]|$)/.test(String(await page.url()))) continue
+      const body = ((await tree()).split('PAGE TEXT:')[1] || '').replace(/\s+/g, ' ')
+      const serial = body.match(/상품권 번호\s+([A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){3})(?=\s|$)/)
+      if (serial && norm(serial[1]) === norm(number) && /상품권 금액\s+70,000원/.test(body)
+          && /무신사머니 7만원 상품권 충전\s*•\s*\d{2}\.\d{2}\.\d{2}\s+\d{2}:\d{2}\s+\+70,000원/.test(body)) return true
+    } catch (e) {
+      // 등록/내역 조회만 다시 시도한다.
+    } finally {
+      if (id) { try { await tabs.close(id) } catch (e) {} }
+    }
+  }
+  return false
+}
+"""
+
+# 번호 입력(엔터 없이) → 되읽어 같은지 확인 → 등록 → 대상 프로필 등록/내역 대조
 _SUBMIT_JS = r"""
 const TAB = __TAB__, NUM = __NUM__
 await tabs.switch(TAB)
@@ -565,7 +648,8 @@ let confirm = false
 const c = tr.match(/^\[(\d+)\] button "확인"/m)
 if (c && !hadOk) { await page.click(parseInt(c[1])); confirm = true; await sleep(2500) }
 const tx = (String((await page.get({})).tree||'').split('PAGE TEXT:')[1]||'').replace(/\s+/g, ' ')
-return JSON.stringify({ok:true, clicked:true, confirm, url:String(await page.url()), msg: hide(tx).slice(0, 200)})
+const history_verified = await historyVerified(__PROFILE__, NUM)
+return JSON.stringify({ok:true, clicked:true, confirm, history_verified, msg: hide(tx).slice(0, 200)})
 """
 
 
@@ -614,7 +698,32 @@ tr = await T()
 let confirm = false
 const c = tr.match(/^\[(\d+)\] button "확인"/m)
 if (c && !hadOk) { await page.click(parseInt(c[1])); confirm = true; await sleep(2500) }
-return JSON.stringify({ok:true, clicked:true, confirm, tab:id, last4, url:bare(await page.url()), msg:hide(await TX()).slice(0, 200)})
+const msg = hide(await TX()).slice(0, 200)
+const history_verified = await historyVerified(PROFILE, num)
+return JSON.stringify({ok:true, clicked:true, confirm, tab:id, last4, history_verified, msg})
+"""
+
+
+# 주문내역 증명 읽기 — 구매 프로필로 새 탭을 열어(캐시 아님) 로그인·목록 문구·프로필을 관측한다. 읽기만 한다.
+_ORDERS_PROOF_JS = r"""
+const id = (String(await tabs.open({url:__URL__, profile:""" + json.dumps(BUYER) + r"""})).match(/tab (\S+)/)||[])[1]
+if (!id) return JSON.stringify({ok:false})
+try {
+  await tabs.switch(id)
+  let seen = false
+  try { await page.waitFor(/주문 상세|주문 내역이 없/, 12000); seen = true } catch (e) {}
+  await sleep(1000)
+  const url = String(await page.url())
+  const me = (await tabs.list()).find(t => String(t.id) === String(id))
+  const prof = me && typeof me.profile === 'string' ? me.profile : null
+  const t = String((await page.get({ selector: 'a[href*="order-detail"]' })).tree||'')
+  const body = String((await page.get({})).tree||'')
+  const nos = [...new Set([...t.matchAll(/order-detail\/(20\d{16})/g)].map(m => m[1]))]
+  const onList = /musinsa\.com\/order\/order-list/.test(url)
+  return JSON.stringify({ok: /로그아웃/.test(body) && onList && seen, fresh: onList && seen, profile: prof, nos})
+} finally {
+  try { await tabs.close(id) } catch (e) {}
+}
 """
 
 
@@ -647,8 +756,8 @@ class Registrar:
     def open_form(self, account: str) -> dict[str, Any]:
         return self.js(buy._js(_OPEN_FORM_JS, URL=MYPAGE_URL, PROFILE=account))
 
-    def submit(self, tab: str, number: str) -> dict[str, Any]:
-        return self.js(buy._js(_SUBMIT_JS, TAB=tab, NUM=normalize(number)))
+    def submit(self, tab: str, number: str, account: str) -> dict[str, Any]:
+        return self.js(buy._js(_HISTORY_JS + _SUBMIT_JS, TAB=tab, NUM=normalize(number), PROFILE=account))
 
     # ─ 링크로 보내기 ─
     def voucher_link(self, order_no: str) -> VoucherLink:
@@ -669,7 +778,7 @@ class Registrar:
                     self.bridge.call('close_tab', id=tab)
 
     def submit_link(self, link: VoucherLink, account: str) -> dict[str, Any]:
-        return self.js(buy._js(_LINK_SUBMIT_JS, LINK=link.url, PROFILE=account))
+        return self.js(buy._js(_HISTORY_JS + _LINK_SUBMIT_JS, LINK=link.url, PROFILE=account))
 
     def voucher_orders(self) -> list[str] | None:
         """구매 계정의 상품권 주문내역 번호들(못 읽으면 None) — 결과 모름 재판정용."""
@@ -680,6 +789,26 @@ class Registrar:
         if not r.get('ok'):
             return None
         return [str(n) for n in r.get('nos') or []]
+
+    def voucher_orders_proof(self) -> dict[str, Any] | None:
+        """상품권 주문내역을 새 탭으로 새로 읽고 {nos, account, fresh} 로 증명한다. 이상하면 None(fail closed).
+
+        - account: 탭 목록에서 **관측한** 그 탭의 프로필이 BUYER 와 같을 때만 BUYER, 아니면 None(기대값을 되돌려주지 않는다).
+        - fresh: 이 호출이 새로 연 탭이 주문내역 주소에서 '주문 상세/내역 없음' 문구와 로그아웃 링크까지 보였을 때만 True.
+        """
+        try:
+            r = self.js(buy._js(_ORDERS_PROOF_JS, URL=buy.VOUCHER_LIST_URL))
+        except BridgeError:
+            return None
+        nos = r.get('nos')
+        if r.get('ok') is not True or not isinstance(nos, list) or not all(isinstance(n, str) and ORDER_NO_RE.match(n) for n in nos):
+            return None
+        seen = r.get('profile')
+        return {
+            'nos': list(dict.fromkeys(nos)),
+            'account': BUYER if isinstance(seen, str) and seen == BUYER else None,
+            'fresh': r.get('fresh') is True,
+        }
 
     def close_all(self) -> int:
         n = 0
@@ -704,6 +833,7 @@ class RedeemResult:
     before: int | None = None
     after: int | None = None
     submitted: bool = False
+    history_verified: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -714,6 +844,7 @@ class RedeemResult:
             'balance_before': self.before,
             'balance_after': self.after,
             'submitted': self.submitted,
+            'history_verified': self.history_verified,
         }
 
 
@@ -742,7 +873,7 @@ def redeem_once(
     notify: buy.Notifier | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> RedeemResult:
-    """번호 읽기 → 등록 전 잔액 → 등록 화면 → 입력·등록 → 등록 후 잔액. 잔액 +70,000 일 때만 성공."""
+    """번호 읽기 → 등록 전 잔액 → 입력·등록 → 등록내역 대조 → 현재 잔액."""
     if account not in ACCOUNTS:
         return RedeemResult(False, R_FAIL, f'모르는 계정 {account}')
     used = {u.upper() for u in used_last4} | used_from_state(load_state(state_path))
@@ -753,6 +884,8 @@ def redeem_once(
     before = reg.balance(account)
     if before is None:
         return RedeemResult(False, R_FAIL, '등록 전 잔액을 못 읽음 — 등록하지 않음', last4=v.last4)
+    if before + AMOUNT_KRW > TARGET_KRW:
+        return RedeemResult(False, R_FAIL, '현재 잔액에 7만원을 더하면 목표 초과 — 등록 보류', before=before)
     try:
         form = reg.open_form(account)
         if not form.get('ok'):
@@ -763,9 +896,9 @@ def redeem_once(
                 last4=v.last4,
                 before=before,
             )
-        sub = reg.submit(str(form.get('tab') or ''), v.number)
+        sub = reg.submit(str(form.get('tab') or ''), v.number, account)
     except BridgeError as e:
-        # 등록을 눌렀는지 모른다 — 잔액으로만 본다(같은 번호는 다시 넣지 않게 시도로 남긴다)
+        # 클릭 결과가 불확실한 번호는 제출 시도로 남겨 다시 넣지 않는다.
         sub = {'ok': False, 'clicked': None, 'why': f'브릿지: {e.reason}'}
     finally:
         reg.close_all()
@@ -779,7 +912,7 @@ def redeem_once(
             before=before,
         )
     after = read_balance_after(reg, account, before, sleep)
-    ok, why = judge_balance(before, after)
+    ok, why = registration_result(sub, before, after)
     msg = scrub(str(sub.get('msg') or ''), [v.number])[:120]
     res = RedeemResult(
         ok,
@@ -789,6 +922,7 @@ def redeem_once(
         before=before,
         after=after,
         submitted=True,
+        history_verified=sub.get('history_verified') is True,
     )
     record(
         state_path,
@@ -798,6 +932,7 @@ def redeem_once(
             'last4': v.last4,
             'submitted': True,
             'result': res.result,
+            'history_verified': res.history_verified,
             'before': before,
             'after': after,
         },
@@ -840,7 +975,7 @@ def redeem_link_once(
     sleep: Callable[[float], None] = time.sleep,
     link_tries: int = LINK_TRIES,
 ) -> RedeemResult:
-    """선물 링크 얻기 → 등록 전 잔액 → 링크를 대상 계정으로 열어 [등록하기] → 등록 후 잔액. +70,000 일 때만 성공."""
+    """선물 링크 → 대상 계정 잔액 → 등록 → 해당 상품권 충전내역 대조 → 현재 잔액."""
     if account not in ACCOUNTS:
         return RedeemResult(False, R_FAIL, f'모르는 계정 {account}')
     if order_no in orders_from_state(load_state(state_path)):
@@ -856,10 +991,30 @@ def redeem_link_once(
     before = reg.balance(account)
     if before is None:
         return RedeemResult(False, R_FAIL, '등록 전 잔액을 못 읽음 — 등록하지 않음')
+    if before + AMOUNT_KRW > TARGET_KRW:
+        return RedeemResult(False, R_FAIL, '현재 잔액에 7만원을 더하면 목표 초과 — 결제된 상품권 등록 보류', before=before)
+    # 누르기 '전에' 의도를 먼저 남긴다 — 누른 직후 프로세스가 죽어도 '눌렀을 수 있음'이 장부에 남아 다시 제출하지 않는다.
+    # 의도를 못 남기면(디스크 오류 등) 누르지 않는다(fail closed)
+    try:
+        record(
+            state_path,
+            {
+                'at': buy.now_kst().isoformat(timespec='seconds'),
+                'via': 'link',
+                'phase': PHASE_INTENT,
+                'account': account,
+                'order_no': order_no,
+                'submitted': False,
+                'result': R_ATTEMPT,
+                'before': before,
+            },
+        )
+    except OSError as e:
+        return RedeemResult(False, R_FAIL, f'등록 의도 기록 실패 — 등록하지 않음({type(e).__name__})', before=before)
     try:
         sub = reg.submit_link(link, account)
     except BridgeError as e:
-        # 등록을 눌렀는지 모른다 — 잔액으로만 본다(같은 주문 링크는 다시 넣지 않게 시도로 남긴다)
+        # 클릭 결과가 불확실한 주문 링크는 다시 제출하지 않는다.
         sub = {'ok': False, 'clicked': None, 'why': f'브릿지: {e.reason}'}
     finally:
         reg.close_all()
@@ -867,6 +1022,9 @@ def redeem_link_once(
     if last4_seen is not None and not re.fullmatch(r'[0-9A-Z]{4}', last4_seen):
         last4_seen = None
     if sub.get('clicked') is False:
+        # 안 눌렀음이 확인됐다 — 의도를 지워 같은 주문을 다시 시도할 수 있게 한다(못 지우면 열린 채 남아 막는다)
+        with contextlib.suppress(OSError):
+            discard_intent(state_path, order_no)
         return RedeemResult(
             False,
             R_FAIL,
@@ -876,7 +1034,7 @@ def redeem_link_once(
             before=before,
         )
     after = read_balance_after(reg, account, before, sleep)
-    ok, why = judge_balance(before, after)
+    ok, why = registration_result(sub, before, after)
     msg = scrub(str(sub.get('msg') or ''))[:120]
     res = RedeemResult(
         ok,
@@ -886,14 +1044,17 @@ def redeem_link_once(
         before=before,
         after=after,
         submitted=True,
+        history_verified=sub.get('history_verified') is True,
     )
     entry: dict[str, Any] = {
         'at': buy.now_kst().isoformat(timespec='seconds'),
         'via': 'link',
+        'phase': PHASE_FINAL,
         'account': account,
         'order_no': order_no,
         'submitted': True,
         'result': res.result,
+        'history_verified': res.history_verified,
         'before': before,
         'after': after,
     }
