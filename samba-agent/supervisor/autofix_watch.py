@@ -1,7 +1,11 @@
 r"""autofix_watch.py — 멈춘 주문을 Claude 가 고치고 재큐한다(일본 주문만 제외, 마진 미달·품절은 판정이 틀렸는지 확인). **andrew 가 시킬 때만** 돈다.
 
 스스로 돌지 않는다(예약 작업 없음). andrew 가 `samba_check\autofix_run.py <삼바 주문번호>` 로 한 건씩 시킨다.
-  python supervisor/autofix_watch.py --candidates          # 시킬 만한 주문 목록만 본다(읽기 전용)
+2026-12-05: andrew(SSH = 화면 없는 0번 세션)는 요청 파일(supervisor\autofix_request.json)만 쓰고, 화면 세션의
+SAMBA Watchdog(scripts\samba-watchdog.ps1)이 `--from-request` 로 띄운다. 0번 세션에서 직접 띄운 수리는 거부한다(session_reject).
+  python supervisor/autofix_watch.py --from-request <파일>  # 감시자 전용 — 요청 파일을 읽고 지운 뒤 그 주문을 고친다
+  python supervisor/autofix_watch.py --candidates          # 시킬 만한 주문 목록만 본다(읽기 전용, 개수 제한 없음)
+  python supervisor/autofix_watch.py --check <삼바 주문번호> # 그 주문 1건만 대상인지 본다(읽기 전용, 대상이면 종료코드 0)
   python supervisor/autofix_watch.py <삼바 주문번호>        # 그 주문 1건을 고친다(오래 걸린다 — 백그라운드로 띄울 것)
   python supervisor/autofix_watch.py --status              # 지금 도는 것·최근 결과
 
@@ -41,19 +45,46 @@ SETTLE_S = 90  # 잡이 멈춘 뒤 이만큼 지나야 손댄다(하네스가 �
 LOOKBACK_H = 72  # 이 시간 안에 멈춘 잡만 본다(6시간이던 것을 늘림 — 6시간 지난 나이키 스트럭처 3485200516 2914928204 가 후보에서 빠져 방치됐다, 사용자 2026-11-29)
 MAX_ATTEMPTS_PER_ORDER = 1  # 최강 모델·최대 추론으로 한 번 해 보고 실패하면 포기하고 보고한다(사용자 2026-11-29)
 RETRY_GAP_MIN = 10  # 같은 주문 재시도 간격
+# 수리기가 셸 명령을 하나도 못 돌린 실행(runner_failed)은 주문 시도로 치지 않고 돌려준다 — 같은 주문에 이 횟수까지만(무한 반복 방지).
+# 2026-12-03~04 Codex 수리 4건이 명령 실행기가 안 떠 2~4분 만에 not_fixed 로 끝나 주문마다 1번뿐인 시도를 써 버렸다.
+MAX_RUNNER_REFUNDS = 2
 MAX_RUNS_PER_DAY = 40
 RUN_TIMEOUT_S = 60 * 60
-# 수리는 가장 강한 모델·최대 추론으로 돌린다(사용자 2026-11-29). 시험: claude-fable-5-2·claude-opus-5-5 모두 이 계정에서 실행됨
-REPAIR_MODEL = 'claude-fable-5-2'
-REPAIR_FALLBACK_MODEL = 'claude-opus-5-5'
-REPAIR_EFFORT = 'max'
+# 수리 기본값: Sonnet 5.5 · high(사용자 2026-12-05, 추론 강도 high 초과 금지).
+REPAIR_MODEL = 'claude-sonnet-5-5'
+REPAIR_FALLBACK_MODEL = 'claude-sonnet-5-5'
+REPAIR_EFFORT = 'high'
 # 일본 주문(JP_MANUAL) 말고는 전부 본다(사용자 2026-11-29). 마진 미달·품절은 '판정이 맞는지' 먼저 확인한다 — 진짜면 취소(하네스가 이미 취소중으로 둔다),
 # 29CM 처럼 쿠폰·적립금·가격을 잘못 읽어 틀린 판정이면 코드를 고치고 되살린다. 삼바에서 이미 끝난 잡(WAVE_DONE)은 닫기만 하면 된다
-ALLOWED_CATEGORIES = {'OPTION', 'OTHER', 'LOGIN', 'LOTTE_PROFILE_REVIEW', 'PAY_UNKNOWN', 'KAKAO_EXPIRED', 'RUN_STUCK', 'MARGIN', 'WAVE_CANCEL'}
-# 취소 진행 중(WAVE_CANCEL)인 잡은 마진 미달·품절 사유일 때만 판정 검증 대상이다(다른 사유로 취소된 건은 건드리지 않는다)
-CANCEL_VERIFY_WORDS = ('마진 미달', '품절')
+# 2026-12-03: 20건 넘는 주문 접수를 열면서 결제 미확정(PAY_UNKNOWN)·취소(WAVE_CANCEL)는 이번 범위에서 전부 막는다(독립 검토 지적)
+ALLOWED_CATEGORIES = {'OPTION', 'OTHER', 'LOGIN', 'LOTTE_PROFILE_REVIEW', 'KAKAO_EXPIRED', 'RUN_STUCK', 'MARGIN'}
+# 결제 여부가 불확실하다는 사유 — pay_guard 기록이 비어 있어도 막는다(classify 의 PAY_UNKNOWN 판정 문구와 같다)
+PAY_UNKNOWN_WORDS = ('결제 여부 미확정', '재결제 금지')
+# 삼바 주문이 '미발주'로 확인될 때만 손댄다. payer.WAVE_PENDING_STATUS 와 같은 값 — 그 밖의 상태·빈 값은 전부 막는다
+WAVE_UNORDERED_STATUSES = frozenset({'pending'})
+# 삼바 상세 응답에 실제로 있어야 하는 필드(기본값으로 채워진 것은 인정하지 않는다)
+WAVE_REQUIRED_FIELDS = ('id', 'order_number', 'status', 'sourcing_order_number', 'cost')
+_MISSING = object()
 # 사람이 정해야 하는 사유 — 코드를 고칠 일이 아니다
 USER_DECISION_WORDS = ('일본 주문',)
+# 일본 주문 — 사유·에이전트·분류와 상관없이 삼바 응답 원본으로 막는다(2026-12-03 검토).
+# classify 의 JP_MANUAL 은 '스크립트 미작성' 사유일 때만 붙어, 옵션·로그인 같은 일반 사유의 일본 주문이 OPTION 등으로 통과했다.
+# supervise_diff.JP_SITES 와 같은 값 + 이름에 JP·JAPAN 이 든 소싱처 전부
+JP_SITE_CODES = frozenset({'ABCMART_JP', 'GRANDSTAGE_JP', 'SNKRDUNK', 'ATMOS'})
+JP_SITE_RE = re.compile(r'(?:^|[^A-Z])(?:JP|JPN|JAPAN)(?:$|[^A-Z])|SNKRDUNK|ATMOS|일본|日本')
+JP_HOST_WORDS = ('snkrdunk', 'atmos-tokyo', 'abc-mart.net', 'gs-abc-mart', 'grandstage')
+# 일본 표시를 찾는 응답 원본 필드(문자열만 본다). 상품명은 '일본 한정' 같은 문구가 흔해 보지 않는다
+JP_TEXT_FIELDS = ('source_site', 'source_seller', 'seller', 'sales_channel_alias', 'channel_name', 'action_tag')
+JP_AGENT_WORDS = ('jp', 'japan', 'snkrdunk', 'atmos')
+JP_REASON_RE = re.compile(r'일본|日本|japan|(?:^|[^A-Za-z])JP(?:$|[^A-Za-z])', re.IGNORECASE)
+# 마켓 취소 — GET /orders/{id} 원본에 shipping_status(판매처 동기화 값)가 실린다(tools/audit_naver_costs.py 보존 대조 목록).
+# WaveOrderDetail 은 extra='ignore' 라 이 값을 버리므로 원본 dict 로 본다. 필드가 없거나 문자열이 아니면 막는다(fail closed)
+MARKET_STATUS_FIELD = 'shipping_status'
+MARKET_CANCEL_WORDS = ('취소', '반품', '교환', '환불', '반송', '클레임', '철회', 'cancel', 'return', 'refund', 'exchange', 'claim')
+# 키 이름에 이 말이 든 필드(cancel_requested_at·cancelled_at·claim_status 등)는 값이 있으면 막는다 — 백엔드 이름을 다 몰라도 막히게
+MARKET_CANCEL_KEY_WORDS = ('cancel', 'claim', 'refund', 'return')
+# 조회 주소에 넣는 행 id — 경로·질의 문자(/ ? # % 공백 등)가 있으면 조회하지 않는다
+WAVE_KEY_RE = re.compile(r'[A-Za-z0-9_\-]+')
 
 
 def now_utc() -> dt.datetime:
@@ -73,24 +104,201 @@ def log(entry: dict) -> None:
         f.write(json.dumps(entry, ensure_ascii=False) + '\n')
 
 
-def acquire_lock(order_no: str = '') -> bool:
-    """한 번에 하나만 돈다. 40분 넘은 잠금은 죽은 것으로 보고 치운다."""
+_lock_content: str | None = None  # 이 프로세스가 만든 잠금 내용 — 이것과 같을 때만 지운다
+
+
+def lock_is_stale() -> bool:
+    """잠금이 실행 제한보다 오래됐는가(알림용 — 지우지는 않는다)."""
     try:
-        if LOCK_FILE.exists() and (now_utc().timestamp() - LOCK_FILE.stat().st_mtime) > RUN_TIMEOUT_S + 300:
-            LOCK_FILE.unlink()
-        fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.write(fd, f'{os.getpid()}|{order_no}'.encode('utf-8'))  # 수리 중인 주문번호 — 재큐 도구는 이 주문만 막는다
-        os.close(fd)
-        return True
+        return (now_utc().timestamp() - LOCK_FILE.stat().st_mtime) > RUN_TIMEOUT_S + 300
     except OSError:
         return False
 
 
-def release_lock() -> None:
+def acquire_lock(order_no: str = '') -> bool:
+    """한 번에 하나만 돈다. 이미 있는 잠금은 오래됐어도 지우지 않는다 — 다른 프로세스 것일 수 있다(2026-12-03).
+
+    죽은 잠금은 사람이 확인하고 치운다(status 에 '오래된 잠금'으로 보인다).
+    """
+    global _lock_content
+    content = f'{os.getpid()}|{order_no}'  # 수리 중인 주문번호 — 재큐 도구는 이 주문만 막는다
     try:
-        LOCK_FILE.unlink()
+        fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except OSError:
+        return False
+    try:
+        os.write(fd, content.encode('utf-8'))
+    finally:
+        os.close(fd)
+    _lock_content = content
+    return True
+
+
+def release_lock() -> None:
+    """내가 만든 잠금일 때만 지운다(내용이 다르면 다른 프로세스 것 — 그대로 둔다)."""
+    global _lock_content
+    if _lock_content is None:
+        return
+    try:
+        if LOCK_FILE.read_text(encoding='utf-8') == _lock_content:
+            LOCK_FILE.unlink()
     except OSError:
         pass
+    finally:
+        _lock_content = None
+
+
+class StateError(Exception):
+    """상태 파일을 읽을 수 없다 — 한도를 모르니 거부한다."""
+
+
+def load_state_strict() -> dict:
+    """상태 파일 읽기(없으면 빈 상태). 깨졌거나 못 읽으면 StateError — 한도가 0 으로 초기화된 것처럼 보이면 안 된다."""
+    if not STATE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as e:
+        raise StateError(f'상태 파일을 읽지 못했다: {type(e).__name__}') from e
+    if not isinstance(data, dict) or not isinstance(data.get('orders', {}), dict):
+        raise StateError('상태 파일 형식이 아니다')
+    return data
+
+
+def wave_block_reason(w, order_no: str | None, wave_id: str | None) -> str | None:
+    """삼바 조회값이 '요청한 그 행의 실제 미발주'로 확인되지 않으면 막는 사유. 어떤 분류보다 먼저 본다(fail closed).
+
+    - 조회값 없음, 또는 Pydantic 모델이 아니라 응답에 실제로 온 필드를 알 수 없음 → 막는다
+    - 응답에 id·order_number·status·sourcing_order_number·cost 가 실제로 없으면 막는다.
+      WaveOrderDetail 은 빠진 필드를 기본값(None·'')으로 채우므로 getattr 로는 '없음'과 '비어 있음'을 못 가른다
+      (2026-12-03 검토) — model_fields_set 으로 응답에 있었는지 본다. 값이 null 로 명시된 것은 '없음'으로 인정한다
+    - 잡의 주문번호·행 id 가 없거나, 응답의 order_number·id 와 정확히 같지 않으면 막는다(다른 주문·다른 행)
+    - 소싱 주문번호가 있으면 상태와 상관없이 막는다(pending 이어도 이미 산 주문일 수 있다)
+    - 원가가 0 이 아닌 값으로 기록돼 있으면 막는다(기입이 끝난 주문)
+    - 상태가 미발주(pending)가 아니면 막는다(취소중·취소·배송 등 전부)
+    """
+    if w is None:
+        return '삼바 조회값 없음'
+    fields_set = getattr(w, 'model_fields_set', None)
+    if not isinstance(fields_set, (set, frozenset)):
+        return '삼바 조회값의 응답 필드를 확인할 수 없음'
+    missing = [f for f in WAVE_REQUIRED_FIELDS if f not in fields_set]
+    if missing:
+        return f'삼바 응답에 필드 없음({",".join(missing)})'
+    if not isinstance(order_no, str) or not order_no:
+        return '잡 주문번호 없음'
+    if not isinstance(wave_id, str) or not wave_id:
+        return '잡 행 id 없음'
+    resp_no = getattr(w, 'order_number', _MISSING)
+    resp_id = getattr(w, 'id', _MISSING)
+    if not isinstance(resp_no, str) or not resp_no or resp_no != order_no:
+        return '삼바 응답 주문번호가 요청과 다름'
+    if not isinstance(resp_id, str) or not resp_id or resp_id != wave_id:
+        return '삼바 응답 행 id 가 요청과 다름'
+    status = getattr(w, 'status', _MISSING)
+    sourcing_no = getattr(w, 'sourcing_order_number', _MISSING)
+    cost = getattr(w, 'cost', _MISSING)
+    if status is _MISSING or sourcing_no is _MISSING or cost is _MISSING:
+        return '삼바 조회값 불완전(필드 없음)'
+    if not isinstance(status, str) or not status.strip():
+        return '삼바 상태 비어 있음'
+    if sourcing_no is not None and (not isinstance(sourcing_no, str) or sourcing_no.strip()):
+        return '소싱 주문번호 있음'
+    if cost is not None:
+        try:
+            if float(cost) != 0:
+                return '원가 기록 있음'
+        except (TypeError, ValueError):
+            return '원가 값 이상'
+    if status.strip().lower() not in WAVE_UNORDERED_STATUSES:
+        return f'미발주 상태 아님({status.strip()[:30]})'
+    return None
+
+
+def japan_block_reason(raw, agent: str | None, reason: str | None, job_error: str | None = None) -> str | None:
+    """일본 주문이거나 일본인지 확인할 수 없으면 막는 사유. 사유 문구·에이전트·분류와 독립으로 응답 원본을 본다(fail closed).
+
+    - 원본이 dict 가 아니면 막는다
+    - 원본 source_site 가 없거나 문자열이 아니거나 비어 있으면 막는다. WaveOrder 모델은 빈 소싱처를 상품명으로
+      추정해 채우므로(_infer_source) 모델 값이 아니라 원본 값을 본다
+    - 소싱처 코드·판매처·채널·태그에 JP·JAPAN·일본·SNKRDUNK·ATMOS 가 있으면 막는다
+    - 소싱 주소 호스트가 .jp 이거나 일본 사이트면 막는다(주소가 문자열이 아니면 막는다)
+    - 에이전트 이름에 jp·snkrdunk·atmos, 사유·잡 오류에 일본·JP 가 있으면 막는다
+    """
+    if not isinstance(raw, dict):
+        return '삼바 응답 원본 없음 — 일본 여부 확인 불가'
+    site = raw.get('source_site', _MISSING)
+    if site is _MISSING or not isinstance(site, str) or not site.strip():
+        return '소싱처 비어 있음 — 일본 여부 확인 불가'
+    if site.strip().upper() in JP_SITE_CODES:
+        return f'일본 소싱처({site.strip()[:30]})'
+    for f in JP_TEXT_FIELDS:
+        v = raw.get(f)
+        if v is None:
+            continue
+        if not isinstance(v, str):
+            return f'{f} 값 이상 — 일본 여부 확인 불가'
+        if JP_SITE_RE.search(v.upper()):
+            return f'일본 표시({f})'
+    url = raw.get('source_url')
+    if url is not None:
+        if not isinstance(url, str):
+            return 'source_url 값 이상 — 일본 여부 확인 불가'
+        m = re.match(r'\s*(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?//([^/?#\s]+)', url)
+        host = (m.group(1) if m else '').rsplit('@', 1)[-1].split(':', 1)[0].lower().rstrip('.')
+        if host.endswith('.jp') or any(w in host for w in JP_HOST_WORDS):
+            return '일본 사이트 주소'
+    return japan_job_reason(agent, reason, job_error)
+
+
+def japan_job_reason(agent: str | None, reason: str | None, job_error: str | None = None) -> str | None:
+    """잡 쪽(에이전트·사유·잡 오류)의 일본 표시 — 삼바 조회 전에도 본다."""
+    a = agent.lower() if isinstance(agent, str) else ''
+    if any(w in a for w in JP_AGENT_WORDS):
+        return '일본 에이전트'
+    for text in (reason, job_error):
+        if isinstance(text, str) and JP_REASON_RE.search(text):
+            return '사유에 일본 표시'
+    return None
+
+
+def _truthy_value(v) -> bool:
+    """값이 '있음'인가 — None·빈 문자열(공백뿐)·0·False·빈 목록은 없음."""
+    if v is None or v is False:
+        return False
+    if isinstance(v, str):
+        return bool(v.strip())
+    if isinstance(v, (int, float)):
+        return v != 0
+    if isinstance(v, (list, tuple, dict, set)):
+        return bool(v)
+    return True  # 모르는 모양은 있음으로(fail closed)
+
+
+def market_cancel_block_reason(raw) -> str | None:
+    """마켓(판매처) 쪽 취소·반품·교환이거나 그걸 확인할 수 없으면 막는 사유(fail closed).
+
+    삼바 status 가 pending 이어도 마켓이 이미 취소로 돌린 미이행 주문이 있다(intake._settle_market_cancelled 가 나중에
+    취소중으로 정리하는 것들). 그 사이 수리·재큐하면 취소된 주문을 산다.
+    - 원본이 dict 가 아니면 막는다
+    - shipping_status 필드가 응답에 없거나(모르는 판) 문자열·null 이 아니면 막는다
+    - shipping_status 에 취소·반품·교환·환불 등이 들어 있으면 막는다
+    - 키 이름에 cancel·claim·refund·return 이 든 최상위 필드(cancel_requested_at 등)에 값이 있으면 막는다
+    """
+    if not isinstance(raw, dict):
+        return '삼바 응답 원본 없음 — 마켓 취소 여부 확인 불가'
+    if MARKET_STATUS_FIELD not in raw:
+        return f'삼바 응답에 {MARKET_STATUS_FIELD} 없음 — 마켓 취소 여부 확인 불가'
+    ss = raw[MARKET_STATUS_FIELD]
+    if ss is not None and not isinstance(ss, str):
+        return f'{MARKET_STATUS_FIELD} 값 이상'
+    low = (ss or '').lower()
+    if any(w in low for w in MARKET_CANCEL_WORDS):
+        return f'마켓 취소·반품 상태({(ss or "").strip()[:30]})'
+    for k, v in raw.items():
+        if isinstance(k, str) and any(w in k.lower() for w in MARKET_CANCEL_KEY_WORDS) and _truthy_value(v):
+            return f'마켓 취소 표시 필드 있음({k[:40]})'
+    return None
 
 
 def code_recently_edited(minutes: int = 10) -> bool:
@@ -118,53 +326,146 @@ def code_recently_edited(minutes: int = 10) -> bool:
     return False
 
 
-def pick_candidate(state: dict):
-    """고칠 만한 멈춘 잡 1건. (order_no, job_id, agent, reason, category) 또는 None."""
+_JOB_COLUMNS = "SELECT id, order_no, wave_id, state, updated_at, coalesce(error,'') FROM jobs WHERE state IN ('needs_ai','failed')"
+
+
+def _load_job_rows(order_no: str | None = None) -> list[tuple]:
+    """멈춘 잡 행(읽기 전용). 주문번호를 주면 그 주문 행만 — 판정 조건은 행마다 독립이라 전체에서 고르는 것과 같다.
+
+    읽고 바로 닫는다(커서를 연 채 느린 삼바 호출을 하면 하네스 쓰기가 막힌다).
+    """
+    jdb = sqlite3.connect('file:jobs.sqlite?mode=ro', uri=True, timeout=30)
+    try:
+        if order_no is None:
+            return jdb.execute(_JOB_COLUMNS + ' ORDER BY updated_at ASC').fetchall()
+        return jdb.execute(_JOB_COLUMNS + ' AND order_no=? ORDER BY updated_at ASC', (order_no,)).fetchall()
+    finally:
+        jdb.close()
+
+
+def _evaluate_row(row: tuple, state: dict, last_reason_fn, classify_fn, pay_unresolved_fn, get_wave_order):
+    """잡 한 행이 수리 대상인가 — 맞으면 (order_no, job_id, agent, reason, category), 아니면 None.
+
+    조건(예전 pick_candidate 보다 엄격, 완화 금지): 멈춘 지 SETTLE_S 이상·LOOKBACK_H 이내, 주문별 시도 한도·재시도 간격,
+    사유 없음·일본 주문 제외, 결제 미확정 사유·결제 시도 미해결 제외, 삼바 조회 실패 제외,
+    행 id 없는 잡 제외, 삼바 조회값이 그 행의 미발주로 확인되지 않으면(없음·응답 필드 누락·주문번호/행 id 불일치·소싱번호·원가·
+    pending 아님) 분류 전에 제외, 허용 분류만(취소·결제 미확정 없음).
+    2026-12-03: 일본 주문(응답 원본 소싱처·판매처·주소·에이전트·사유·잡 오류)과 마켓 취소(shipping_status·cancel_* 필드)는
+    사유·분류와 독립으로 응답 원본(dict)에서 막는다. 소싱처·shipping_status 가 응답에 없으면 확인 불가로 막는다.
+    여기서 나는 예상 밖 오류(사유·결제 기록·분류)는 잡지 않는다 — 부르는 쪽이 거부(fail closed)로 처리한다.
+    """
+    jid, order_no, wave_id, jstate, updated_at, job_err = row
+    try:
+        t = dt.datetime.fromisoformat(updated_at)
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=dt.timezone.utc)
+    except (TypeError, ValueError):
+        return None
+    age = (now_utc() - t).total_seconds()
+    if age < SETTLE_S or age > LOOKBACK_H * 3600:
+        return None
+    rec = state.get('orders', {}).get(order_no, {})
+    if rec.get('attempts', 0) >= MAX_ATTEMPTS_PER_ORDER:
+        return None
+    if rec.get('last_at') and (now_utc() - dt.datetime.fromisoformat(rec['last_at'])).total_seconds() < RETRY_GAP_MIN * 60:
+        return None
+    agent, reason = last_reason_fn(jid)
+    if not reason or any(w in reason for w in USER_DECISION_WORDS):
+        return None
+    if any(w in reason for w in PAY_UNKNOWN_WORDS):
+        return None  # 결제 미확정 사유 — pay_guard 기록이 비어 있어도 막는다
+    if pay_unresolved_fn(order_no, wave_id):
+        return None  # 결제 시도가 풀리지 않은 주문은 수리·재큐하지 않는다(중복 결제 방지)
+    if not isinstance(wave_id, str) or not wave_id:
+        return None  # 행 id 없는 잡 — 상품주문번호만으로는 어느 행인지 확정 못 한다(한 번호에 행 여럿)
+    if not WAVE_KEY_RE.fullmatch(wave_id):
+        return None  # 주소에 그대로 넣을 수 없는 행 id(경로·질의 문자) — 다른 주문을 조회할 수 있어 막는다
+    # 일본 표시가 사유·에이전트·잡 오류에 있으면 조회 전에 막는다(분류와 무관)
+    if japan_job_reason(agent, reason, job_err):
+        return None
+    try:
+        raw = get_wave_order(wave_id)  # GET /orders/{행 id} 응답 원본(dict) — 모델이 버리는 shipping_status 등을 본다
+    except Exception:  # noqa: BLE001 — 삼바 조회 실패면 이번엔 건너뛴다
+        return None
+    # 일본·마켓 취소는 응답 원본으로, 어떤 분류보다 먼저 막는다(fail closed)
+    if japan_block_reason(raw, agent, reason, job_err):
+        return None
+    if market_cancel_block_reason(raw):
+        return None
+    try:
+        from samba_agent.wave.client import WaveOrderDetail  # noqa: PLC0415
+
+        w = WaveOrderDetail.model_validate(raw)  # get_order 와 같은 모델 — model_fields_set 이 '응답에 실제로 온 필드'다
+    except Exception:  # noqa: BLE001 — 모델로 못 읽는 응답은 막는다
+        return None
+    if wave_block_reason(w, order_no, wave_id):
+        return None  # 미발주로 확인 안 됨 — 분류보다 먼저 막는다
+    category = classify_fn(jstate, updated_at, agent, reason, w)
+    if category not in ALLOWED_CATEGORIES:
+        return None
+    return order_no, jid, agent, reason, category
+
+
+def _scan_candidates(state: dict, order_no: str | None = None, first_only: bool = False) -> list[tuple]:
+    """멈춘 잡을 한 번씩만 훑어 수리 대상을 모은다(개수 제한 없음). 같은 주문은 오래된 첫 적격 행 하나만."""
     from supervise_diff import classify, last_reason  # noqa: PLC0415
 
     from samba_agent.__main__ import make_wave  # noqa: PLC0415
     from samba_agent.settings import load_settings  # noqa: PLC0415
 
-    jdb = sqlite3.connect('file:jobs.sqlite?mode=ro', uri=True, timeout=30)
+    rows = _load_job_rows(order_no)
+    if not rows:
+        return []
+    wave_box: list = []
+
+    def get_wave_order(key: str):
+        """GET /orders/{행 id} 응답 원본(dict). WaveClient.get_order 와 같은 호출(조회만)이되 모델로 바꾸기 전 값을 준다.
+
+        get_order 는 WaveOrderDetail(extra='ignore')로 바꿔 shipping_status·cancel_* 를 버린다 — 마켓 취소를 못 본다.
+        """
+        if not wave_box:
+            wave_box.append(make_wave(load_settings()))  # 삼바 클라이언트 생성 실패는 그대로 올린다(fail closed)
+        request = getattr(wave_box[0], '_request', None)
+        if not callable(request):
+            raise RuntimeError('삼바 클라이언트에 원본 조회가 없다')
+        return request('GET', f'/orders/{key}')
+
+    out: list[tuple] = []
+    seen: set[str] = set()
     edb = sqlite3.connect('file:events.sqlite?mode=ro', uri=True, timeout=30)
-    rows = jdb.execute(
-        "SELECT id, order_no, wave_id, state, updated_at, coalesce(error,'') FROM jobs "
-        "WHERE state IN ('needs_ai','failed') ORDER BY updated_at ASC"
-    ).fetchall()
-    wave = None
-    for jid, order_no, wave_id, jstate, updated_at, err in rows:
-        try:
-            t = dt.datetime.fromisoformat(updated_at)
-            if t.tzinfo is None:
-                t = t.replace(tzinfo=dt.timezone.utc)
-        except ValueError:
-            continue
-        age = (now_utc() - t).total_seconds()
-        if age < SETTLE_S or age > LOOKBACK_H * 3600:
-            continue
-        rec = state.get('orders', {}).get(order_no, {})
-        if rec.get('attempts', 0) >= MAX_ATTEMPTS_PER_ORDER:
-            continue
-        if rec.get('last_at') and (now_utc() - dt.datetime.fromisoformat(rec['last_at'])).total_seconds() < RETRY_GAP_MIN * 60:
-            continue
-        agent, reason = last_reason(edb, jid)
-        if not reason or any(w in reason for w in USER_DECISION_WORDS):
-            continue
-        if pay_guard.unresolved(order_no, wave_id):
-            continue  # 결제 시도가 풀리지 않은 주문은 수리·재큐하지 않는다(중복 결제 방지)
-        if wave is None:
-            wave = make_wave(load_settings())
-        try:
-            w = wave.get_order(wave_id or order_no)
-        except Exception:  # noqa: BLE001 — 삼바 조회 실패면 이번엔 건너뛴다
-            continue
-        category = classify(jstate, updated_at, agent, reason, w)
-        if category not in ALLOWED_CATEGORIES:
-            continue
-        if category == 'WAVE_CANCEL' and not any(k in reason for k in CANCEL_VERIFY_WORDS):
-            continue
-        return order_no, jid, agent, reason, category
-    return None
+    try:
+        for row in rows:
+            if row[1] in seen:
+                continue  # 같은 주문의 다른 잡 행 — 이미 대상으로 잡았다(중복 제외)
+            c = _evaluate_row(row, state, lambda jid: last_reason(edb, jid), classify, pay_guard.unresolved, get_wave_order)
+            if not c:
+                continue
+            out.append(c)
+            seen.add(c[0])
+            if first_only:
+                break
+    finally:
+        edb.close()
+    return out
+
+
+def pick_candidate(state: dict):
+    """고칠 만한 멈춘 잡 1건. (order_no, job_id, agent, reason, category) 또는 None."""
+    found = _scan_candidates(state, first_only=True)
+    return found[0] if found else None
+
+
+def check_candidate(state: dict, order_no: str):
+    """그 주문 하나만 수리 대상인지 본다(목록 개수와 상관없이). 대상이면 튜플, 아니면 None.
+
+    목록(list_candidates)과 같은 조건이다. 예상 밖 오류는 부르는 쪽이 거부로 처리한다.
+    """
+    if not isinstance(order_no, str) or not order_no.strip() or order_no.startswith('-'):
+        return None
+    found = _scan_candidates(state, order_no=order_no, first_only=True)
+    if not found or found[0][0] != order_no:
+        return None
+    return found[0]
 
 
 PROMPT = """당신은 삼바웨이브 주문 하네스(samba-agent)의 자동 수리 담당이다. 사람은 없다 — 스스로 끝까지 한다.
@@ -229,6 +530,10 @@ def run_claude(order_no: str, agent: str, reason: str, category: str, attempt: i
         previous=previous or '없음(첫 시도)',
         max_attempts=MAX_ATTEMPTS_PER_ORDER,
     )
+    from samba_agent.ops.repair_provider import claude_quota_refused
+
+    # 수리 순서: 1순위 Claude Code, 2순위 Codex(사용자 2026-12-05). SAMBA_CODEX_REPAIR_UNTIL 기한이 있어도 Codex 가 먼저 나서지 않는다.
+    # Codex 는 아래 한도 확인에서 Claude 가 거절됐을 때만 쓴다.
     tokens = fallback_tokens()
     cmd = [
         'claude',
@@ -256,6 +561,25 @@ def run_claude(order_no: str, agent: str, reason: str, category: str, attempt: i
     for tok in tokens[:1] or ['']:  # 첫 토큰만 쓴다(나머지는 조직이 막아 둔 계정)
         env = {**os.environ, 'CLAUDE_CODE_OAUTH_TOKEN': tok} if tok else dict(os.environ)
         try:
+            original_lock = LOCK_FILE.stat()
+        except OSError:
+            return 1, 'RESULT: needs_user\nSUMMARY: 주문 잠금을 확인할 수 없어 수리 시작 중단'
+        refused = claude_quota_refused(REPAIR_MODEL, env)
+        try:
+            with LOCK_FILE.open(encoding='utf-8') as lock:
+                owns_order = (
+                    os.path.samestat(original_lock, os.fstat(lock.fileno()))
+                    and _lock_content == f'{os.getpid()}|{order_no}'
+                    and lock.read() == _lock_content
+                )
+        except OSError:
+            owns_order = False
+        if not owns_order or OFF_FILE.exists():
+            return 1, 'RESULT: needs_user\nSUMMARY: 자동 수리 중지 또는 주문 잠금 변경으로 수리 시작 중단'
+        if refused:
+            rc, output = _run_codex_repair(prompt)
+            return rc, '[Claude 한도 거절 → Codex 수리]\n' + output
+        try:
             r = subprocess.run(
                 cmd, cwd=str(ROOT), env=env, capture_output=True, text=True, encoding='utf-8', timeout=RUN_TIMEOUT_S,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),  # 검은 콘솔 창이 뜨지 않게(2026-11-29)
@@ -267,21 +591,31 @@ def run_claude(order_no: str, agent: str, reason: str, category: str, attempt: i
     return last
 
 
+def _run_codex_repair(prompt: str) -> tuple[int, str]:
+    global _lock_content
+    from samba_agent.ops.codex_repair import RepairProcessUncertain, run_repair
+
+    try:
+        return run_repair(prompt, ROOT, RUN_TIMEOUT_S)
+    except RepairProcessUncertain:
+        _lock_content = None  # release_lock이 이 잠금을 지우지 않게 한다.
+        return 124, 'RESULT: needs_user\nSUMMARY: Codex 수리 종료 미확인 — 잠금 유지, 추가 수리 금지'
+
+
 def list_candidates(state: dict) -> list[tuple]:
-    """시킬 만한 주문 전부(읽기 전용)."""
-    out: list[tuple] = []
-    seen_state = json.loads(json.dumps(state))
-    for _ in range(20):
-        c = pick_candidate(seen_state)
-        if not c:
-            break
-        out.append(c)
-        seen_state.setdefault('orders', {})[c[0]] = {'attempts': 99}
-    return out
+    """시킬 만한 주문 전부(읽기 전용).
+
+    예전엔 pick_candidate 를 최대 20번만 불러 21번째부터의 적격 주문이 목록에 안 나왔고,
+    목록으로 대상 여부를 보던 개별 접수(main·autofix_run.py)가 그 주문을 '대상 아님'으로 거부했다(2026-12-03).
+    이제 한 번 훑어 전부 모은다. 개별 접수는 check_candidate 로 그 주문만 본다.
+    """
+    return _scan_candidates(state)
 
 
 def status() -> None:
     held = LOCK_FILE.exists()
+    if held and lock_is_stale():
+        print('주의: 실행 제한보다 오래된 잠금 — 자동으로 지우지 않는다. 그 프로세스가 죽었는지 사람이 확인하고 치울 것')
     print('잠금(자동 수리 도는 중):', '예' if held else '아니오', '| 꺼짐 스위치:', '켜짐(시킬 수 없다)' if OFF_FILE.exists() else '꺼짐(시킬 수 있다)')
     try:
         lines = LOG_FILE.read_text(encoding='utf-8').strip().split('\n')[-6:]
@@ -305,31 +639,120 @@ def main() -> int:
         for order_no, _jid, agent, reason, category in list_candidates(state):
             print(f'{order_no} | {category} | {agent} | {reason[:120]}')
         return 0
-    if not args:
-        print('사용법: autofix_watch.py <삼바 주문번호> | --candidates | --status')
+    if args and args[0] == '--check':
+        # 주문 1건만 대상인지 본다(읽기 전용) — autofix_run.py 가 접수 전에 쓴다. 대상일 때만 0 과 '<주문번호> | ...' 한 줄
+        if len(args) != 2:
+            print('사용법: autofix_watch.py --check <삼바 주문번호>')
+            return 2
+        try:
+            c = check_candidate(load_state_strict(), args[1])
+        except Exception as e:  # noqa: BLE001 — 판정·상태 읽기 오류는 대상 아님으로(fail closed)
+            print(f'거부: 대상 판정 중 오류 — {type(e).__name__}: {str(e)[:200]}')
+            return 3
+        if not c:
+            print('거부: 이 주문은 자동 수리 대상이 아니다')
+            return 3
+        print(f'{c[0]} | {c[4]} | {c[2]} | {c[3][:120]}')
+        return 0
+    if args and args[0] == '--from-request':
+        # 화면 세션의 SAMBA Watchdog 이 andrew 의 요청 파일을 넘겨 띄운다(autofix_run.py → 요청 파일 → 감시자 → 여기)
+        if len(args) != 2:
+            print('사용법: autofix_watch.py --from-request <요청 파일>')
+            return 2
+        order_no = take_request(Path(args[1]))
+        if isinstance(order_no, tuple):
+            log({'event': 'rejected', 'order_no': order_no[1], 'reason': order_no[0]})
+            print(order_no[0])
+            return 3
+        rc, message = run_order(order_no)
+        if rc != 0:
+            log({'event': 'rejected', 'order_no': order_no, 'reason': message})
+        print(message)
+        return rc
+    if not args or args[0].startswith('-'):
+        print('사용법: autofix_watch.py <삼바 주문번호> | --candidates | --check <삼바 주문번호> | --status')
         return 2
-    order_no = args[0]
-    if OFF_FILE.exists():
-        print('거부: 자동 수리가 꺼져 있다(supervisor\\AUTOFIX_OFF) — 사용자가 켜야 한다')
-        return 3
-    RUN_DIR.mkdir(exist_ok=True)
-    today = (now_utc() + dt.timedelta(hours=9)).strftime('%Y-%m-%d')
-    if state.get('day') != today:
-        state['day'], state['runs'] = today, 0
-    if state.get('runs', 0) >= MAX_RUNS_PER_DAY:
-        print('거부: 오늘 시도 한도(40번)를 넘었다')
-        return 3
-    cand = next((c for c in list_candidates(state) if c[0] == order_no), None)
-    if not cand:
-        print('거부: 이 주문은 자동 수리 대상이 아니다(결제 후·결제 미확정·일본·로그인·마진·확정 품절·이미 2번 시도 등). --candidates 로 확인')
-        return 3
-    if code_recently_edited():
-        print('거부: 최근 10분 안에 다른 세션이 코드를 고쳤다 — 잠시 뒤 다시')
-        return 3
-    if not acquire_lock(order_no):
-        print('거부: 다른 자동 수리가 돌고 있다')
-        return 3
+    rc, message = run_order(args[0])
+    print(message)
+    return rc
+
+
+def current_session_id() -> int | None:
+    """이 프로세스의 윈도우 세션 번호(0 = 서비스·SSH 처럼 화면 없는 세션). 윈도우가 아니거나 못 읽으면 None."""
+    if os.name != 'nt':
+        return None
+    import ctypes  # noqa: PLC0415
+
+    sid = ctypes.c_ulong()
+    if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid)):
+        return None
+    return sid.value
+
+
+def session_reject(session_id: int | None) -> str | None:
+    """화면 없는 세션(0번)에서는 수리를 시작하지 않는다.
+
+    2026-12-03~04: andrew 가 SSH(0번 세션)로 띄운 수리에서 Codex 샌드박스 명령 실행기가 한 번도 뜨지 않아
+    수리 4건이 명령 하나 못 돌리고 not_fixed 로 끝났다. 같은 명령이 화면 세션(1번)에서는 12초에 끝났다.
+    andrew 는 autofix_run.py 로 요청 파일만 쓰고, 화면 세션의 SAMBA Watchdog 이 `--from-request` 로 띄운다.
+    """
+    if session_id == 0:
+        return '거부: 화면 없는 세션(0번, SSH·서비스)에서는 수리를 시작하지 않는다 — autofix_run.py 요청 파일 경로로 띄울 것'
+    return None
+
+
+REQUEST_FILE = ROOT / 'supervisor' / 'autofix_request.json'
+REQUEST_MAX_AGE_S = 180  # 이보다 오래된 요청은 버린다(andrew 는 '시작 실패'로 이미 보고했다)
+
+
+def take_request(path: Path) -> str | tuple[str, str]:
+    """감시자가 넘긴 요청 파일을 읽고 지운다. 통과면 주문번호, 아니면 (거부 문구, 주문번호 또는 '')."""
     try:
+        raw = path.read_text(encoding='utf-8-sig')
+    except OSError as e:
+        return (f'거부: 요청 파일을 못 읽었다({type(e).__name__})', '')
+    finally:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    try:
+        req = json.loads(raw)
+        order_no = req['order_no']
+        at = dt.datetime.fromisoformat(req['at'])
+    except (ValueError, KeyError, TypeError):
+        return ('거부: 요청 파일 형식이 틀렸다', '')
+    if not isinstance(order_no, str) or not order_no.strip() or order_no.startswith('-'):
+        return ('거부: 요청의 주문번호가 틀렸다', '')
+    if at.tzinfo is None:
+        return ('거부: 요청 시각에 시간대가 없다', order_no)
+    age = (now_utc() - at).total_seconds()
+    if age < -60 or age > REQUEST_MAX_AGE_S:
+        return (f'거부: 요청이 너무 오래됐다({int(age):,}초)', order_no)
+    return order_no
+
+
+def run_order(order_no: str) -> tuple[int, str]:
+    """주문 1건 수리. (종료코드, 마지막 문구)."""
+    rejected = session_reject(current_session_id())
+    if rejected:
+        return 3, rejected
+    # 잠금 전 검사(빠른 거부). 잠금을 쥔 뒤 상태를 다시 읽어 같은 검사를 한 번 더 한다 — 동시 접수 경합 방지
+    reason_rejected = _admission_reject(order_no)
+    if reason_rejected:
+        return reason_rejected
+    if code_recently_edited():
+        return 3, '거부: 최근 10분 안에 다른 세션이 코드를 고쳤다 — 잠시 뒤 다시'
+    if not acquire_lock(order_no):
+        stale = ' (실행 제한보다 오래된 잠금 — 다른 프로세스 것일 수 있어 지우지 않는다, 사람이 확인)' if lock_is_stale() else ''
+        return 3, '거부: 다른 자동 수리가 돌고 있다' + stale
+    try:
+        # 잠금 전에 읽은 상태는 버린다 — 그 사이 다른 접수가 한도·시도 횟수를 올렸을 수 있다
+        admitted = _admit_locked(order_no)
+        if isinstance(admitted, str):
+            return 3, admitted + ' (잠금 뒤 재확인)'
+        state, cand = admitted
+        RUN_DIR.mkdir(exist_ok=True)
         order_no, jid, agent, reason, category = cand
         rec = state.setdefault('orders', {}).setdefault(order_no, {'attempts': 0})
         rec['attempts'] += 1
@@ -344,12 +767,59 @@ def main() -> int:
         summary = (re.findall(r'^SUMMARY:\s*(.+)$', out, re.M) or [''])[-1]
         rec['result'] = result
         rec.setdefault('history', []).append(f'{rec["attempts"]}번째 {result}: {summary[:120]}')
+        settle_attempt(rec, result)
         STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
         log({'event': 'done', 'order_no': order_no, 'rc': rc, 'result': result, 'summary': summary[:300]})
-        print(f'{order_no}: {result} {summary[:120]}')
-        return 0
+        return 0, f'{order_no}: {result} {summary[:120]}'
     finally:
         release_lock()
+
+
+def settle_attempt(rec: dict, result: str) -> None:
+    """수리기가 명령을 하나도 못 돌린 실행은 시도 횟수를 돌려준다(MAX_RUNNER_REFUNDS 번까지). 그 밖 결과는 그대로 1회로 센다."""
+    if result != 'runner_failed':
+        return
+    refunds = int(rec.get('runner_refunds', 0) or 0)
+    if refunds >= MAX_RUNNER_REFUNDS:
+        return
+    rec['runner_refunds'] = refunds + 1
+    rec['attempts'] = max(0, int(rec.get('attempts', 0) or 0) - 1)
+
+
+def _today_kst() -> str:
+    return (now_utc() + dt.timedelta(hours=9)).strftime('%Y-%m-%d')
+
+
+def _admit_locked(order_no: str) -> tuple[dict, tuple] | str:
+    """접수 판정 — 통과면 (오늘로 맞춘 상태, 후보), 아니면 거부 문구. 상태 파일은 매번 새로 읽는다. 오류는 전부 거부."""
+    if OFF_FILE.exists():
+        return '거부: 자동 수리가 꺼져 있다(supervisor\\AUTOFIX_OFF) — 사용자가 켜야 한다'
+    try:
+        state = load_state_strict()
+    except StateError as e:
+        return f'거부: {e} — 한도를 확인할 수 없다'
+    if state.get('day') != _today_kst():
+        state['day'], state['runs'] = _today_kst(), 0
+    try:
+        runs = int(state.get('runs', 0) or 0)
+    except (TypeError, ValueError):
+        return '거부: 상태 파일의 오늘 시도 수가 숫자가 아니다'
+    if runs >= MAX_RUNS_PER_DAY:
+        return f'거부: 오늘 시도 한도({MAX_RUNS_PER_DAY}번)를 넘었다'
+    state['runs'] = runs
+    try:
+        cand = check_candidate(state, order_no)  # 목록 20건 제한과 상관없이 그 주문만 같은 조건으로 본다(주문별 한도·간격 포함)
+    except Exception as e:  # noqa: BLE001 — 판정 중 오류는 거부(fail closed)
+        return f'거부: 대상 판정 중 오류 — {type(e).__name__}: {str(e)[:200]}'
+    if not cand:
+        return '거부: 이 주문은 자동 수리 대상이 아니다(결제 후·결제 미확정·취소·일본·미발주 아님·이미 시도 등). --candidates 로 확인'
+    return state, cand
+
+
+def _admission_reject(order_no: str) -> tuple[int, str] | None:
+    """잠금 전 빠른 거부 — 판정은 _admit_locked 와 같다."""
+    admitted = _admit_locked(order_no)
+    return (3, admitted) if isinstance(admitted, str) else None
 
 
 if __name__ == '__main__':

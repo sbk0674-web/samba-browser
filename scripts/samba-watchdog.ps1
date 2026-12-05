@@ -28,6 +28,29 @@ function BridgeUp {
   try { $null = Invoke-WebRequest -Uri 'http://127.0.0.1:47811/' -TimeoutSec 3 -UseBasicParsing; return $true }
   catch { return [bool]$_.Exception.Response }  # 401·404 도 떠 있는 것이다
 }
+# 자동 수리 요청 — andrew 는 SSH(화면 없는 0번 세션)라 거기서 띄운 Codex 수리는 샌드박스 명령 실행기가 안 떠 명령을 하나도 못 돌렸다
+# (2026-12-03~04 수리 4건 not_fixed). andrew 의 autofix_run.py 는 요청 파일만 쓰고, 화면 세션인 이 감시자가 수리를 띄운다.
+$autofixReq = Join-Path $agent 'supervisor\autofix_request.json'
+function StartAutofixIfRequested {
+  if (-not (Test-Path -LiteralPath $autofixReq)) { return }
+  $logs = Join-Path $agent 'logs'
+  New-Item -ItemType Directory -Force -Path $logs | Out-Null
+  $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+  # 요청 파일을 먼저 옮겨 받는다 — 다음 점검이 같은 요청으로 또 띄우지 않게(옮기기 실패 = 다른 쪽이 가져감)
+  $taken = Join-Path $agent ('supervisor\autofix_request.' + $stamp + '.taken.json')
+  try { Move-Item -LiteralPath $autofixReq -Destination $taken -ErrorAction Stop } catch { return }
+  $flog = Join-Path $logs ('autofix-' + $stamp + '.log')
+  Say "자동 수리 요청 → $flog"
+  $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+  $startInfo.FileName = $env:ComSpec
+  $startInfo.Arguments = '/d /s /c ""' + (Join-Path $agent '.venv\Scripts\python.exe') + '" -X utf8 supervisor\autofix_watch.py --from-request "' + $taken + '" > "' + $flog + '" 2>&1"'
+  $startInfo.WorkingDirectory = $agent
+  $startInfo.UseShellExecute = $false
+  $startInfo.CreateNoWindow = $true
+  $startInfo.EnvironmentVariables['PYTHONIOENCODING'] = 'utf-8'
+  $startedProcess = [System.Diagnostics.Process]::Start($startInfo)
+  $startedProcess.Dispose()
+}
 
 Say "감시자 시작 ($root)"
 while ($true) {
@@ -70,5 +93,9 @@ while ($true) {
     Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) } | Remove-Item -Force -ErrorAction SilentlyContinue
   Get-ChildItem -Path (Join-Path $agent 'logs') -Filter 'harness-*.log' -ErrorAction SilentlyContinue |
     Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) } | Remove-Item -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Seconds 30
+  # 30초 쉬는 동안 5초마다 자동 수리 요청을 본다(andrew 는 최대 90초 기다린다)
+  for ($t = 0; $t -lt 6; $t++) {
+    try { StartAutofixIfRequested } catch { Say "자동 수리 요청 처리 오류: $($_.Exception.Message)" }
+    Start-Sleep -Seconds 5
+  }
 }
