@@ -1,0 +1,127 @@
+"""괄호 안내문 때문에 동·호수가 20자에서 잘리지 않아야 한다."""
+
+import pytest
+
+from test_lotteon_set_shipping_renamed_district import run_script
+
+
+def test_remove_parenthesized_hint_before_typing_full_room():
+    args = {
+        'name': '테스트',
+        'address': '서울특별시 예시구 예시로 123 (예시동, 예시행복아파트) 101동1234호',
+    }
+    results = {
+        '서울특별시 예시구 예시로 123': [
+            '[12345] 서울특별시 예시구 예시로 123 도로명 서울특별시 예시구 예시로 123 (예시동, 예시행복아파트)'
+        ]
+    }
+    out = run_script(args, results)
+    assert [90, '101동1234호'] in out['typed']
+    assert out['result']['address_detail'] == '101동1234호'
+
+
+def test_refuse_long_essential_detail_instead_of_truncating_it():
+    detail = '101동123456789012345678호'
+    args = {'name': '테스트', 'address': '서울특별시 예시구 예시로 123', 'address_detail': detail}
+    results = {
+        '서울특별시 예시구 예시로 123': [
+            '[12345] 서울특별시 예시구 예시로 123 도로명 서울특별시 예시구 예시로 123'
+        ]
+    }
+    out = run_script(args, results)
+    assert out['result'].get('error') == 'detail-long'
+    assert not any(x[0] == 90 for x in out['typed'])
+
+
+def test_parenthesized_delivery_location_must_not_be_dropped():
+    args = {
+        'name': '테스트',
+        'address': '서울특별시 예시구 예시로 123',
+        'address_detail': '(가동) 예시물류센터서쪽전용입구 101호',
+    }
+    results = {
+        '서울특별시 예시구 예시로 123': [
+            '[12345] 서울특별시 예시구 예시로 123 도로명 서울특별시 예시구 예시로 123'
+        ]
+    }
+    out = run_script(args, results)
+    assert out['result'].get('error') == 'detail-long'
+    assert not any(x[0] == 90 for x in out['typed'])
+
+
+def test_hint_components_present_in_official_result_without_parentheses():
+    args = {
+        'name': '테스트',
+        'address': '경기도 예시시 예시구 예시로111번길 100',
+        'address_detail': '101동 1001호 (예시동, 예시마을행복아파트)',
+    }
+    line = '[12345] 경기 예시시 예시구 예시동 500 예시마을행복아파트 도로명 경기 예시시 예시구 예시로111번길 100'
+    out = run_script(args, {args['address']: [line]})
+    assert out['result'].get('error') is None
+    assert [90, '101동 1001호'] in out['typed']
+
+
+@pytest.mark.parametrize('building', ['다른마을행복아파트', '마을행복아파트'])
+def test_all_hint_components_must_be_in_official_result(building):
+    args = {
+        'name': '테스트',
+        'address': '경기도 예시시 예시구 예시로111번길 100',
+        'address_detail': f'101동 1001호 (예시동, {building})',
+    }
+    line = '[12345] 경기 예시시 예시구 예시동 500 예시마을행복아파트 도로명 경기 예시시 예시구 예시로111번길 100'
+    out = run_script(args, {args['address']: [line]})
+    assert out['result'].get('error') == 'detail-long'
+    assert not any(x[0] == 90 for x in out['typed'])
+
+
+def test_spaced_building_hint_matches_exact_official_building_token():
+    args = {
+        'name': '테스트',
+        'address': '경기도 예시시 예시구 예시로 123',
+        'address_detail': '(예시동, 예시 행복마을아파트) 101-1001',
+    }
+    line = '[12345] 경기 예시시 예시구 예시동 500 예시행복마을아파트 도로명 경기 예시시 예시구 예시로 123'
+    out = run_script(args, {args['address']: [line]})
+    assert out['result'].get('error') is None
+    assert out['result']['address_detail'] == '101-1001'
+    assert [90, '101-1001'] in out['typed']
+
+
+def test_spaced_building_hint_cannot_match_only_an_official_building_suffix():
+    args = {
+        'name': '테스트',
+        'address': '경기도 예시시 예시구 예시로 123',
+        'address_detail': '(예시동, 행복 마을아파트) 101-1001',
+    }
+    line = '[12345] 경기 예시시 예시구 예시동 500 예시행복마을아파트 도로명 경기 예시시 예시구 예시로 123'
+    out = run_script(args, {args['address']: [line]})
+    assert out['result'].get('error') == 'detail-long'
+    assert not any(x[0] == 90 for x in out['typed'])
+
+
+def test_building_name_after_jibun_is_dropped_when_official_line_has_it():
+    """주문 주소 끝 건물명 + 동·호수가 20자를 넘어도 공식 검색 줄에 그 건물명이 있으면 동·호수만 친다(2026-12-05 수원 망포동)."""
+    args = {
+        'name': '테스트',
+        'address': '경기도 예시시 예시구 예시동 683 예시마을현대2차아이파크',
+        'address_detail': '205동 102호',
+    }
+    line = (
+        '[12345] 지번 경기 예시시 예시구 예시동 683 예시마을현대2차아이파크 '
+        '도로명 경기 예시시 예시구 예시로 10 (예시동, 예시마을현대2차아이파크)'
+    )
+    out = run_script(args, {'경기도 예시시 예시구 예시동 683': [line]})
+    assert out['result'].get('error') is None
+    assert [90, '205동 102호'] in out['typed']
+
+
+def test_building_name_is_kept_out_of_detail_only_when_official_line_has_it():
+    args = {
+        'name': '테스트',
+        'address': '경기도 예시시 예시구 예시동 683 예시마을현대2차아이파크',
+        'address_detail': '205동 102호',
+    }
+    line = '[12345] 지번 경기 예시시 예시구 예시동 683 도로명 경기 예시시 예시구 예시로 10'
+    out = run_script(args, {'경기도 예시시 예시구 예시동 683': [line]})
+    assert out['result'].get('error') == 'detail-long'
+    assert not any(x[0] == 90 for x in out['typed'])
