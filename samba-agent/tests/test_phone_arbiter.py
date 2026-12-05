@@ -76,6 +76,17 @@ def test_lower_priority_never_preempts_higher(board):
     assert not grab(board, 'batch-1', 'batch')
 
 
+def test_waiting_topup_gets_phone_before_next_order(board):
+    owner = 'money-topup-fill:123:0'
+    assert grab(board, 'order-1', 'pay')
+    assert not grab(board, owner, 'pay')
+    board.release(S, 'order-1')
+    board.waiters[S] = {owner: arb.PRIORITY['topup']}
+    assert not grab(board, 'order-2', 'pay')
+    assert grab(board, owner, 'pay')
+    assert board.leases[S]['priority'] == arb.PRIORITY['topup']
+
+
 def test_human_blocks_automation_but_not_pay(board):
     board.human(S, 10, 'touch')
     assert not grab(board, 'gift-1', 'gift')

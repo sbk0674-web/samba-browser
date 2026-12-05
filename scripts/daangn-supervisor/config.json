@@ -1,0 +1,6 @@
+{
+  "interval_seconds": 180,
+  "timeout_seconds": 1800,
+  "codex_path": "C:/Users/canno/AppData/Local/OpenAI/Codex/bin/22cfb1d302613eae/codex.exe",
+  "model": "gpt-6.1-sol"
+}

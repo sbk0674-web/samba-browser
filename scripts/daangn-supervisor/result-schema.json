@@ -1,0 +1,15 @@
+{
+  "type": "object",
+  "properties": {
+    "status": {"type":"string", "enum":["completed","partial","blocked","needs_assets","no_work"]},
+    "registered": {"type":"integer", "minimum":0},
+    "hidden": {"type":"integer", "minimum":0},
+    "badges": {"type":"integer", "minimum":0},
+    "bumped": {"type":"integer", "minimum":0},
+    "converted": {"type":"integer", "minimum":0},
+    "pending_submissions_checked": {"type":"integer", "minimum":0},
+    "problems": {"type":"array", "items":{"type":"string"}}
+  },
+  "required":["status","registered","hidden","badges","bumped","converted","pending_submissions_checked","problems"],
+  "additionalProperties":false
+}

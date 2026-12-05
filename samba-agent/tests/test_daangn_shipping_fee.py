@@ -19,6 +19,6 @@ def test_daangn_seller_never_gets_forwarding_charge_regardless_of_order_number(n
 
 
 @pytest.mark.parametrize('number,seller', [('당근 237', '쿠팡'), ('A-1', '스마트스토어')])
-def test_other_shipping_charges_are_preserved(number, seller):
+def test_no_shipping_charge_is_entered_before_receiving(number, seller):
     order = OrderRef(order_no=number, source='MUSINSA', seller=seller, sku='7580605')
-    assert shipping_fee_for(order, 'kkadaegi') == 2300
+    assert shipping_fee_for(order, 'kkadaegi') == 0

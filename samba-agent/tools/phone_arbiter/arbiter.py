@@ -4,6 +4,7 @@
 #     같은 폰을 동시에 잡아 서로 화면을 망쳤다(사장님 2026-11-30 "종합 관리하는 시스템"). 열쇠(사용권)를 여기 하나로 모은다.
 #
 # 우선순위(숫자가 작을수록 급하다)
+#   0 topup 무신사머니 충전 — 주문 결제보다 먼저 받는다.
 #   1 pay   결제 승인(카카오페이·디지로카·알리페이) — 언제 올지 모르고 몇 분 안에 끝내야 한다. 사람 쉬는 중에도 받는다.
 #   2 human 사람 — 폰을 손으로 만지면 자동으로 걸린다(마지막 터치 뒤 1분). 슬랙 "폰 쓸게" 도 이것.
 #   3 gift  SSG 선물 수락처럼 늦으면 발송이 막히는 일
@@ -40,7 +41,7 @@ TOKEN_FILE = os.path.join(DIR, 'arbiter.token')
 LOG_FILE = os.path.join(DIR, 'arbiter.log')
 PORT = 47830
 
-PRIORITY = {'pay': 1, 'human': 2, 'gift': 3, 'batch': 4}
+PRIORITY = {'topup': 0, 'pay': 1, 'human': 2, 'gift': 3, 'batch': 4}
 NAMES = {v: k for k, v in PRIORITY.items()}
 GRACE_S = 20.0  # 양보 표시 뒤 이만큼 안 놓으면 빼앗는다
 HUMAN_MINUTES = 1.0  # 손으로 만지면 자동화가 쉬는 시간(사장님 2026-12-01 10분→1분)
@@ -161,6 +162,9 @@ class Board:
 
     # --- 공개 ---------------------------------------------------------------
     def acquire(self, serial: str, owner: str, prio: int, purpose: str, minutes: float, wait_s: float) -> dict:
+        # 기존 충전기도 pay로 요청하므로 충전 프로세스의 바깥 잠금에 최우선 순위를 준다.
+        if prio == PRIORITY['pay'] and re.fullmatch(r'money-topup-fill:\d+:0', owner):
+            prio = PRIORITY['topup']
         deadline = self.now() + min(max(wait_s, 0.0), MAX_WAIT_S)
         with self.cond:
             self.waiters.setdefault(serial, {})[owner] = prio

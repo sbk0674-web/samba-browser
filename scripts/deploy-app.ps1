@@ -3,11 +3,11 @@
 # 1) 깨끗한 워크트리(samba_browser-mastersync)를 최신 origin/master 로 맞춘다
 # 2) 거기서 빌드한다(미커밋 변경·옛 소스가 섞일 수 없다)
 # 3) 메인 폴더 out/ 에 복사한다(기존 out/ 은 out.bak-<시각> 으로 옮기고 최신 3개만 남긴다)
-# 4) -Restart 를 주면 하네스 큐가 30초 비었을 때만 앱을 껐다 켠다
+# 4) -Restart 를 주면 하네스 큐가 5분 비었을 때만 앱을 껐다 켠다
 #
 # 사용(Windows PowerShell 5.1 은 BOM 없는 한글 스크립트를 잘못 읽어 못 돈다 — 반드시 pwsh 로):
 #       pwsh -File scripts\deploy-app.ps1            (빌드·복사만, 실행 중인 앱은 그대로)
-#       pwsh -File scripts\deploy-app.ps1 -Restart   (큐가 30초 비면 재시작까지)
+#       pwsh -File scripts\deploy-app.ps1 -Restart   (큐가 5분 비면 재시작까지)
 #
 # 재시작 전에 사람·세션에게 알린다: 삼바 브라우저를 쓰는 세션(SAMBASNS·선녀체크인 등)에 한 줄 통지 → 답/무응답 확인.
 param([switch]$Restart, [switch]$Force)
@@ -27,7 +27,9 @@ $rev = (git -C $wt log -1 --format='%h %s').Trim()
 Write-Host "      $rev"
 
 Write-Host '[2/4] 빌드'
-Push-Location $wt
+# Vite의 HTML 입력 파일과 빌드 기준 폴더가 같은 실제 경로를 쓰게 한다.
+$buildRoot = (Get-Item -LiteralPath $wt -Force).ResolveLinkTarget($true)
+Push-Location -LiteralPath $(if ($buildRoot) { $buildRoot.FullName } else { $wt })
 try { npm run build; if ($LASTEXITCODE -ne 0) { throw '빌드 실패' } } finally { Pop-Location }
 
 Write-Host '[3/4] 메인 out/ 교체'
@@ -39,7 +41,7 @@ Get-ChildItem $main -Directory -Filter 'out.bak-*' | Sort-Object Name -Descendin
 
 if (-not $Restart) { Write-Host '[4/4] 재시작 안 함(-Restart 로 재시작). 앱은 다음 시작부터 새 판이다.'; exit 0 }
 
-Write-Host '[4/4] 하네스 큐가 30초 비면 재시작'
+Write-Host '[4/4] 하네스 큐가 5분 비면 재시작'
 # 큐 검사 파이썬 조각은 파일로 만들어 부른다 — -c 에 여러 줄·따옴표를 넘기면 PowerShell 이 따옴표를 벗겨 SyntaxError 로 끝났다(2026-10-21)
 $idleCheck = Join-Path $env:TEMP 'samba-queue-idle-check.py'
 @'
@@ -58,7 +60,7 @@ try:
     paying = any((p.get('holder') or {}).get('priority') == 'pay' for p in st.get('phones', []))
 except Exception:
     paying = False
-print('ok' if n == 0 and age >= 30 and not paying else 'wait')
+print('ok' if n == 0 and age >= 300 and not paying else 'wait')
 '@ | Set-Content -Encoding UTF8 $idleCheck
 for ($i = 0; $i -lt 180; $i++) {
   $r = (& $py $idleCheck $jobs | Select-Object -Last 1)

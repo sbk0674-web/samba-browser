@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import time
-from pathlib import Path
 
 import pytest
 
@@ -137,9 +136,15 @@ def test_fill_phone_option_sets_env(monkeypatch):
 
 
 @pytest.mark.parametrize('serial,expected', [(sga.DEFAULT_PHONE, None), (OTHER, OTHER)])
-def test_voucher_pay_passes_phone_serial_only_for_other_phone(monkeypatch, serial, expected):
+def test_voucher_pay_passes_phone_serial_only_for_other_phone(monkeypatch, tmp_path, serial, expected):
     """기본 폰이면 phoneSerial 을 안 넘긴다(예전 앱과 같은 요청), 다른 폰이면 넘긴다."""
     monkeypatch.setenv('SAMBA_PAY_PHONE', serial)
-    src = (Path(sga.__file__).parent / 'money_voucher_buy.py').read_text(encoding='utf-8')
-    assert "args['phoneSerial'] = pay_phone()" in src
-    assert (sga.pay_phone() != sga.DEFAULT_PHONE) == (expected is not None)
+    from tests.test_money_voucher_buy import FakeBridge, _runner, _since
+
+    monkeypatch.delenv('SAMBA_PAY_PHONE_EXPLICIT', raising=False)
+    bridge = FakeBridge([], approve_reply='refused: dry-run (typed 2 digits then cancelled)')
+    runner = _runner(tmp_path, bridge, dry_run_digits=2)
+    runner.pay_lottecard([], _since())
+    assert bridge.approve_args is not None
+    assert bridge.approve_args.get('phoneSerial') == expected
+    assert ('phoneSerial' in bridge.approve_args) == (expected is not None)
