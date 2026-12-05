@@ -24,6 +24,9 @@ def tool_schema(tool):
 
 
 def credentials(provider: str) -> tuple[str, str]:
+    if provider == 'claude_code':
+        # Claude Code CLI uses its own saved login; no API key is read here.
+        return '', ''
     if provider == 'codex_sdk':
         # Authentication is checked through SDK.account() at session start.
         return '', ''
@@ -42,11 +45,11 @@ def credentials(provider: str) -> tuple[str, str]:
     return key, workspace
 
 
-async def run_api_loop(provider, model, prompt, system, tools, max_turns, finished):
+async def run_api_loop(provider, model, prompt, system, tools, max_turns, finished, effort=None):
     if provider == 'codex_sdk':
         from samba_agent.repair.codex_sdk import run_sdk_loop
 
-        await run_sdk_loop(model, prompt, system, tools, max_turns, finished)
+        await run_sdk_loop(model, prompt, system, tools, max_turns, finished, effort)
         return
     key, workspace = credentials(provider)
     handlers = {t.name: t.handler for t in tools}

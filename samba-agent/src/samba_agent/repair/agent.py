@@ -24,14 +24,15 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from samba_agent.agents.base import split_page_dialogs
+from samba_agent.repair.policy import CLAUDE_CODE, CLAUDE_REPAIR_MODEL, repair_effort, repair_model
 
 # 도구 이름 → 결과 문자열. 호출부(에이전트)의 브릿지에 그대로 잇는다
 BridgeCall = Callable[[str, dict[str, object]], str]
 # 결과 JSON → 문제 문장(None 이면 통과)
 Validate = Callable[[dict[str, object]], str | None]
 
-# SDK 내장 CLI 가 아는 모델이어야 한다(실기: claude-opus-5-5 는 'does not support this model')
-DEFAULT_REPAIR_MODEL = 'claude-opus-5-5'
+# 수리 모델은 repair.policy 가 고정한다(Claude Code Sonnet 5.5, 사용자 2026-12-05)
+DEFAULT_REPAIR_MODEL = CLAUDE_REPAIR_MODEL
 DEFAULT_MAX_TURNS = 70  # 40 이면 화면을 살피다 시험 전에 끝나는 일이 잦았다(실기 로그)
 DEFAULT_TIMEOUT_S = 900.0
 # 앱 run_js·저장 스크립트 코드 상한(RUN_JS_MAX_CODE)
@@ -157,7 +158,9 @@ class ScriptRepairer:
         query_fn: Any = None,
         api_provider: str | None = None,
     ) -> None:
-        self.model = model
+        # 수리 경로 전용: 환경변수·호출자가 다른 모델을 넘겨도 제공자별 고정 모델과 high 이하 강도만 쓴다
+        self.model = repair_model(api_provider, model)
+        self.effort = repair_effort()
         self.max_turns = max_turns
         self.timeout_s = timeout_s
         self._query_fn = query_fn
@@ -280,13 +283,15 @@ class ScriptRepairer:
             state.genuine = str(inp.get('reason', '')).strip()[:300] or '불가(근거 없음)'
             return text('기록했다. 끝내라.')
 
-        if self.api_provider:
+        # claude_code 는 아래 Claude Code(claude_agent_sdk) 경로다 — 직접 API 호출이 아니다
+        if self.api_provider and self.api_provider != CLAUDE_CODE:
             from samba_agent.repair.api import run_api_loop
 
             await run_api_loop(
                 self.api_provider, self.model, prompt, SYSTEM_PROMPT,
                 [run_js, test_script, report_genuine], self.max_turns,
                 lambda: state.passed_code is not None or state.genuine is not None,
+                effort=self.effort,
             )
             return
 
@@ -304,6 +309,7 @@ class ScriptRepairer:
             permission_mode='bypassPermissions',
             system_prompt=SYSTEM_PROMPT,
             model=self.model,
+            effort=self.effort,  # type: ignore[arg-type] — high 이하만 repair_effort 가 통과시킨다
             max_turns=self.max_turns,
         )
         query_fn = self._query_fn or with_fallback(default_query)

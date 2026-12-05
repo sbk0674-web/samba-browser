@@ -12,7 +12,7 @@ from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 from samba_agent.repair.api import ACCOUNT, tool_schema
 
 
-def sdk_config(cwd: str) -> CodexConfig:
+def sdk_config(cwd: str, model: str = '', effort: str = '') -> CodexConfig:
     overrides = [
         'features.shell_tool=false',
         'features.apps=false',
@@ -25,6 +25,11 @@ def sdk_config(cwd: str) -> CodexConfig:
         'web_search="disabled"',
         'project_doc_max_bytes=0',
     ]
+    # 수리 경로는 사용자 config.toml 의 기본 모델·강도(예: xhigh)가 새어 들지 못하게 명시로 덮는다
+    if model:
+        overrides.append(f'model="{model}"')
+    if effort:
+        overrides.append(f'model_reasoning_effort="{effort}"')
     # Do not inherit user-configured MCP services (they may write to external apps).
     home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
     config = home / 'config.toml'
@@ -43,7 +48,7 @@ def sdk_config(cwd: str) -> CodexConfig:
     return CodexConfig(cwd=cwd, env=env, config_overrides=tuple(overrides))
 
 
-async def run_sdk_loop(model, prompt, system, tools, max_turns, finished):
+async def run_sdk_loop(model, prompt, system, tools, max_turns, finished, effort=None):
     handlers = {t.name: t.handler for t in tools}
     properties = {
         name: {'type': ['string', 'null']} for t in tools for name in tool_schema(t)['properties']
@@ -73,7 +78,7 @@ async def run_sdk_loop(model, prompt, system, tools, max_turns, finished):
         + json.dumps(tool_info, ensure_ascii=False)
     )
     with tempfile.TemporaryDirectory(prefix='samba-codex-repair-') as cwd:
-        async with AsyncCodex(sdk_config(cwd)) as codex:
+        async with AsyncCodex(sdk_config(cwd, model or '', effort or '')) as codex:
             account = (await codex.account()).model_dump(mode='json').get('account') or {}
             if account.get('email', '').casefold() != ACCOUNT or account.get('type') != 'chatgpt':
                 raise RuntimeError('Codex SDK requested account login missing')
@@ -92,7 +97,7 @@ async def run_sdk_loop(model, prompt, system, tools, max_turns, finished):
             )
             next_input = prompt
             for _ in range(max_turns):
-                result = await thread.run(next_input, output_schema=schema)
+                result = await thread.run(next_input, output_schema=schema, effort=effort)
                 action = json.loads(result.final_response)
                 name = action['tool']
                 if name == 'done':

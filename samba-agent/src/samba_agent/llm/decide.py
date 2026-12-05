@@ -62,6 +62,12 @@ def make_decide(
     qf = query_fn or _default_query
 
     def decide(prompt: str, schema: type[BaseModel]) -> BaseModel:
+        from samba_agent.llm.auth import env_value
+
+        if env_value('SAMBA_DECIDE_PROVIDER').lower() == 'codex':
+            from samba_agent.llm.codex_decide import ask_codex
+
+            return ask_codex(prompt, schema)
         # 구독: 기본 로그인 → 막히면 다른 계정 토큰 순서로(Claude Code 프로그램 경유)
         # 예비 토큰이 있으면 그것만 쓴다(기본 로그인은 로그아웃된 죽은 칸). 없을 때만 기본 로그인
         envs: list[dict[str, str]] = [
