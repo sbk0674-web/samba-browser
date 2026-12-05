@@ -1362,6 +1362,29 @@ _SINGLE_DIGIT_SIZE_RE = re.compile(r'(?<![\d./])([1-9])(?![\d./])\s*$')
 _CODE_OPTION_RE = re.compile(r'^0*(\d{1,3})\s*\(')
 
 
+_WAIST_LENGTH_RE = re.compile(r'(?<![\d.])([234]\d)\s*/\s*([234]\d)(?![\d./])')
+_BOTTOMS_NAME_RE = re.compile(r'팬츠|바지|데님|청바지|슬랙스|조거|레깅스|PANTS|JEANS|DENIM', re.IGNORECASE)
+
+
+def waist_length_options(options: list[str], wanted: str | None, sku_name: str = '') -> list[str]:
+    """바지 주문 옵션 '28/30'(허리/기장)에서 허리 숫자만 쓰는 선택지로 좁힌다.
+
+    소싱처 사이즈표가 허리 인치('24'~'30')뿐이면 규칙 매칭이 허리(28)와 기장(30)을 둘 다 후보로 올려 AI 가
+    needs_ai 로 답하고 멈춘다. 허리 숫자가 든 후보만 남기고 기장 숫자만 든 후보는 버린다 — 허리가 선택지에
+    없으면 빈 목록(호출한 쪽이 원래 후보를 그대로 쓴다). 상품명이 바지가 아니면 건드리지 않는다.
+    (실기 2026-12-04 29CM 아디다스 배럴 팬츠 KQ6476 '블루 28/30': 후보 ['28','30'], 롯데온 주문서는 28)
+    """
+    if not wanted or not _BOTTOMS_NAME_RE.search(sku_name or ''):
+        return []
+    m = _WAIST_LENGTH_RE.search(wanted)
+    if not m:
+        return []
+    waist, length = m.group(1), m.group(2)
+    if waist == length:
+        return []
+    return [o for o in options if waist in size_numbers(o) and length not in size_numbers(o)]
+
+
 def single_digit_code_options(options: list[str], wanted: str | None) -> list[str]:
     """주문 옵션 끝의 한 자리 사이즈('SKB/초콜릿향 3')를 선택지의 세 자리 코드('003(95) …')와 맞춘다.
 
@@ -4478,6 +4501,12 @@ try {
         """
         options = [o for o in options if not color_code_conflict(wanted, o)]
         rule = matching_options(options, wanted)
+        if len(rule) >= 2:
+            # 바지 '28/30'(허리/기장) 주문에 허리 28 과 기장 30 이 둘 다 후보로 오른 것을 허리로 좁힌다
+            by_waist = waist_length_options(rule, wanted, getattr(self, '_sku_name', ''))
+            if by_waist:
+                self.note('옵션 선택', mask_text(f'[{wanted}] → {by_waist} (바지 허리/기장 표기: 허리 숫자 기준)'))
+                return by_waist
         if rule or not wanted:
             return rule
         women = nike_women_size_options(options, wanted, getattr(self, '_sku_name', ''))

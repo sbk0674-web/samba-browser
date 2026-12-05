@@ -2888,3 +2888,18 @@ def test_검증기는_포이즌_옛지번과_새도로명을_같은_주소로_�
     assert _detail_found(actual, key('로지스허브 9층910호'), 'direct')
     other = key('인천 서해구 원석로 197 9층910호')
     assert not _detail_found(other, key('인천광역시 서구 원창동 488'), 'direct')
+
+
+def test_바지_허리_기장_표기는_허리_숫자_후보로_좁힌다():
+    """29CM 배럴 팬츠 '블루 28/30' — 선택지 24~30(허리 인치)에서 28 과 30 이 둘 다 후보라 needs_ai 로 멈췄다(2026-12-04)."""
+    from samba_agent.agents.buyer import waist_length_options
+
+    opts = ['24', '25', '26', '27', '28', '29', '30']
+    name = '아디다스 오리지널스 빈티지 블루 색상 여성 데님 팬츠 [블루 28/30]'
+    assert waist_length_options(['28', '30'], '블루 28/30', name) == ['28']
+    # 허리가 선택지에 없으면 기장 숫자로 대신하지 않는다
+    assert waist_length_options(['30'], '블루 28/30', name) == []
+    # 바지가 아닌 상품·허리/기장 표기가 아닌 옵션은 건드리지 않는다
+    assert waist_length_options(opts, '블루 28/30', '아디다스 운동화') == []
+    assert waist_length_options(opts, '블루 28', name) == []
+    assert waist_length_options(opts, '블루 30/30', name) == []
