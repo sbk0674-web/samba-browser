@@ -376,6 +376,7 @@ export function registerIpc(
     entry.win.on('focus', () => windowUsage.touch(entry.id))
   })
   windows.onClosed((entry) => windowUsage.forget(entry.id))
+  let lastSweepLogAt = 0
   const sweepIdleWindows = (): void => {
     let primaryId: number | null = null
     try {
@@ -430,7 +431,6 @@ export function registerIpc(
       // 자동화 탭은 기본 창으로 옮기지 않고 같이 닫는다 — 오래 안 불린 작업 탭이 주문처리 창에 쌓이지 않게
       for (const t of entry.tabs.list()) if (!entry.tabs.isUserTab(t.id)) entry.tabs.close(t.id)
       if (!entry.win.isDestroyed()) entry.win.close()
-  let lastSweepLogAt = 0
     }
   }
   const idleSweepTimer = setInterval(sweepIdleWindows, IDLE_SWEEP_INTERVAL_MS)
