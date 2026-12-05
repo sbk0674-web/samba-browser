@@ -39,6 +39,7 @@ import { isNewWindowShortcut } from '../browser/window-manager'
 import {
   IDLE_SWEEP_INTERVAL_MS,
   WindowUsage,
+  closeOwnedWindow,
   isBlankUrl,
   pickIdleWindows,
   type IdleWindowCandidate
@@ -367,6 +368,36 @@ export function registerIpc(
         windows.create({ openTab: true, ...(name ? { name } : {}) })
       windowUsage.touch(entry.id)
       return bridgeWindowInfo(entry)
+    },
+    // 호출자가 쓴 별칭 창 닫기 — 번호로만 찾고(만들지 않음) 별칭이 같을 때만. 기본 창·호출 중인 창은 거부
+    closeWindow: (id, name) => {
+      const entry = windows.byId(id)
+      let primaryId: number | null = null
+      try {
+        primaryId = windows.primary().id
+      } catch {
+        primaryId = null
+      }
+      const result = closeOwnedWindow(
+        entry
+          ? {
+              name: entry.name,
+              primary: primaryId === null || entry.id === primaryId,
+              inflight: windowUsage.inflightOf(entry.id),
+              automationTabIds: entry.tabs
+                .list()
+                .filter((t) => !entry.tabs.isUserTab(t.id))
+                .map((t) => t.id),
+              closeTab: (tabId) => entry.tabs.close(tabId),
+              close: () => {
+                if (!entry.win.isDestroyed()) entry.win.close()
+              }
+            }
+          : null,
+        name
+      )
+      console.info(`[창] 브릿지 닫기 요청 #${id} '${name}' → ${result}`)
+      return result
     }
   })
   // 방치된 별칭 창 청소 — 하네스·스크립트가 별칭으로 만든 창을 아무도 안 닫아 5~6개(최대 45개)로 늘던 문제.

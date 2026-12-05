@@ -22,6 +22,7 @@ SAMBA Browser 의 에이전트 도구를 로컬 HTTP 로 연다. 밖의 LangGrap
 
 - `GET /windows` → `{ ok, windows: [{ id, name, title, tabs, primary }] }` (읽기 전용). `id` 는 재시작마다 바뀌고 `name`(별칭)은 유지된다
 - `POST /windows` 본문 `{ "name": "video" }`(선택) → `{ ok, window: { id, name, … } }`. 같은 이름의 창이 있으면 그 창을 돌려준다(새로 만들지 않음)
+- `POST /windows/close` 본문 `{ "id": 7, "name": "withdraw" }` → 자기 별칭 창 닫기. 번호와 별칭이 **둘 다** 맞아야 닫는다(재시작·청소로 번호가 바뀐 창은 404 `name_mismatch`/`not_found`). 창을 만들지 않는다. 기본 창·호출 진행 중인 창은 409(`primary`/`busy`). 남은 자동화 탭은 기본 창으로 옮기지 않고 함께 닫는다
 - `POST /tool/{name}` 에 헤더 `X-Samba-Window: <id 또는 별칭>` → 그 창의 탭만 보고 만들고 바꾼다. 응답에 `window` 가 함께 온다
   - **별칭 권장**: `X-Samba-Window: video` 처럼 글자로 시작하는 이름(32자까지, `[A-Za-z][A-Za-z0-9_.-]*`). 그 이름의 창이 없으면 **그 이름으로 새 창을 만들어** 쓴다. 별칭은 user-tabs.json 에 창과 함께 저장돼 재시작 뒤에도 같은 창으로 이어진다
   - 번호는 있어야 한다(닫힌 번호 404). 모양이 틀리면 400. 도중에 창이 닫히면 도구 오류(500) — 다른 창으로 조용히 넘어가지 않는다

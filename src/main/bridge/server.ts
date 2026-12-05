@@ -9,6 +9,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { timingSafeEqual } from 'node:crypto'
 import type { ToolSession } from '../agent/runner'
 import type { DaangnOrderCandidate, DaangnSaleSignal } from '../daangn/order-watch'
+import type { OwnedWindowCloseResult } from '../browser/idle-windows'
 
 /** 브릿지가 밖에 보여 주는 창 한 개(비밀값 없음) */
 export interface BridgeWindowInfo {
@@ -48,6 +49,11 @@ export interface BridgeDeps {
   windows?: () => BridgeWindowInfo[]
   /** 새 창 만들기(POST /windows {name?}) — 사람 탭 하나가 열린 빈 창. 같은 이름이 있으면 그 창. 없으면 404 */
   createWindow?: (name?: string) => BridgeWindowInfo
+  /**
+   * 호출자가 쓴 별칭 창 닫기(POST /windows/close {id, name}). 번호와 별칭이 둘 다 맞아야 닫는다.
+   * 새 창을 만들지 않는다. 없으면 404
+   */
+  closeWindow?: (id: number, name: string) => OwnedWindowCloseResult
   /** 로그인된 당근 계정에서 최근 상품 채팅을 찾아 본문 확인 대상으로 전달한다. */
   daangnOrderCandidates?: () => DaangnOrderCandidate[]
   daangnInspectSale?: (accountId: number, roomId: string) => Promise<DaangnSaleSignal>
@@ -173,6 +179,29 @@ export class BridgeServer {
       } catch {
         return json(res, 503, { error: 'chat unavailable' })
       } finally { this.inspectingDaangn = false }
+    }
+    // 자기 별칭 창 닫기 — 전용 창을 쓴 작업(무신사머니 인출 등)이 끝나면 창을 남기지 않게
+    if (req.method === 'POST' && url.pathname === '/windows/close') {
+      if (!this.deps.closeWindow) return json(res, 404, { error: 'not found' })
+      let id: unknown
+      let name: unknown
+      try {
+        const body = await readBody(req)
+        const parsed = (body.trim() === '' ? {} : JSON.parse(body)) as { id?: unknown; name?: unknown }
+        id = parsed.id
+        name = parsed.name
+      } catch {
+        return json(res, 400, { error: 'invalid json' })
+      }
+      if (!Number.isSafeInteger(id) || (id as number) <= 0)
+        return json(res, 400, { error: 'invalid window id' })
+      // 별칭은 필수 — 번호만으로는 재시작 뒤 다른 창을 닫을 수 있다
+      if (typeof name !== 'string' || !WINDOW_REF_RE.test(name) || /^[0-9]+$/.test(name))
+        return json(res, 400, { error: 'invalid window name' })
+      const result = this.deps.closeWindow(id as number, name)
+      const status =
+        result === 'closed' ? 200 : result === 'not_found' || result === 'name_mismatch' ? 404 : 409
+      return json(res, status, { ok: result === 'closed', result })
     }
     // 창 목록·새 창 — 호출을 창 단위로 묶을 때(영상수익화 창 ≠ 주문처리 창) 창 번호를 고르는 데 쓴다
     if (url.pathname === '/windows') {
