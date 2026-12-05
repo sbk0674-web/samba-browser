@@ -344,6 +344,58 @@ def lotteon_recipient_name(name: object) -> str:
     return re.sub(r'[^가-힣A-Za-z0-9 *]', '', str(name or '')).strip()
 
 
+def _lotteon_address_line(value: object) -> str:
+    line = ' '.join(str(value or '').split())
+    return re.sub(
+        r'^(서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|제주)(?:특별자치[시도]|특별시|광역시|도) ',
+        r'\1 ',
+        line,
+    )
+
+
+def _lotteon_lot_on_sheet(
+    shipping: dict[str, object], pair: str, saved: dict[str, object], sheet: str
+) -> bool:
+    """선택한 검색 결과의 지번과 도로명을 이어서 실제 주문서의 받는 분·건물·상세주소까지 대조한다."""
+    if saved.get('ok') is not True or saved.get('gift') or saved.get('quick_gift'):
+        return False
+    row = re.fullmatch(r'\[(\d{5})\]\s+(?:지번\s+)?(.+?)\s+도로명\s+(.+)', pair.strip())
+    original = _lotteon_address_line(shipping.get('address'))
+    lot = re.fullmatch(r'(.+)\s+[가-힣0-9]+(?:동|리|가)\s+\d+(?:-\d+)?', original)
+    if not row or not lot or not address_districts(lot[1]):
+        return False
+    selected_lot = _lotteon_address_line(row[2])
+    if not re.match(re.escape(original) + r'(?=$|[\s(])(?!\s*-)', selected_lot):
+        return False
+    road = _lotteon_address_line(row[3])
+    building = re.fullmatch(r'(.+(?:로|길)\s+\d+(?:-\d+)?)(?:\s*\([^()]*\))?', road)
+    if not building or not road.startswith(lot[1] + ' '):
+        return False
+
+    # 주문서는 검색 줄의 참고 괄호를 생략할 수 있다. 도로명·건물번호와 고객이 적은 상세주소는 전부 있어야 한다.
+    detail = ' '.join(str(shipping.get('address_detail') or '').split())
+    addresses = {f'{base} {detail}'.rstrip() for base in (road, building[1])}
+    if saved.get('zip') != row[1] or _lotteon_address_line(saved.get('address')) not in addresses:
+        return False
+    text = ' '.join(sheet.partition('PAGE TEXT:')[2].split())
+    sections = re.split(r'(?:^|\s)배송정보(?=\s)', text)
+    if len(sections) != 2:
+        return False
+    destination = re.match(
+        r'\s+받는\s*분\s+(\S+?)(?:\s*기본배송지)?\s+배송지\s+\[(\d{5})\]\s+'
+        r'([^\[\]]+?)\s+변경\s+휴대전화',
+        sections[1],
+    )
+    if not destination:
+        return False
+    recipient, postcode, address = destination.groups()
+    name = lotteon_recipient_name(shipping.get('name')).replace('*', 'O')
+    return bool(
+        name and recipient == name == saved.get('name')
+        and postcode == row[1] and _lotteon_address_line(address) in addresses
+    )
+
+
 def _same_name(want: str, got: str) -> bool:
     """받는 분 이름이 같은가. 사이트가 가려 보여 주는 글자('장순O'·'장*희'·'장순○')는 그 자리만 건너뛴다
     (실기 2026-11-10 롯데온 선물 20261109102050: 되읽은 이름 '장순O' 를 다른 이름으로 봐서 멈췄다)."""
@@ -656,6 +708,7 @@ def cheapest_quotes(
             if w not in method and (card is None or w not in card):
                 continue
         reward = _as_float(q.get('reward'))
+        site_reward = reward
         if quote_provider(method, card) == 'naver':
             card = NAVERPAY_CARD
             # 네이버페이 기본 적립(결제액 1%)은 사이트 적립(A-RT 포인트 등)과 따로 붙는다 — 원가에서 뺀다
@@ -667,6 +720,7 @@ def cheapest_quotes(
                 'card': card,
                 'paid': cost,
                 'reward': reward,
+                **({'site_reward': site_reward} if quote_provider(method, card) == 'naver' else {}),
                 'points_used': _as_float(q.get('points_used')),
                 'cost': effective_cost({**q, 'cost': cost, 'card': card, 'reward': reward}),
             }
@@ -683,7 +737,7 @@ def cheapest_quotes(
 
 
 # 포이즌 외 마켓의 까대기 건 배송비(삼바웨이브 기록, 원). 사무실 경유 재발송비 — poizon-sourcing 스킬 규칙
-KKADAEGI_SHIPPING_FEE = 2300
+ESTIMATED_KKADAEGI_SHIPPING_FEE = 2500
 # 사무실 주소 표식 — 까대기의 기본 배송지가 이 주소여야 한다(경북 가상시 사무실길 58)
 OFFICE_ADDRESS_HINT = local_aliases.apply('사무실길 58')
 # 사무실 수령인 — 주소가 사무실이어도 이름이 다르면 사무실 배송지로 보지 않는다(사용자 2026-09-24)
@@ -959,17 +1013,16 @@ def decide_order_type(
 
 
 def shipping_fee_for(order: OrderRef, order_type: str) -> float:
-    """판매자가 당근마켓인 주문(직배·까대기 모두)·포이즌·직배는 0, 그 외 까대기는 2,300원.
-
-    당근마켓 무신사 유즈드 주문은 까대기여도 배송비를 적지 않는다(사용자 2026-11-23). 주문번호가 '당근 N' 이든
-    상품주문번호(FMIB…)든 판매자가 당근마켓이면 같다 — FMIB 모양 당근 주문 2건에 2,300원이 적혔다.
-    """
-    seller = order.seller.strip()
-    if seller.startswith('당근') or seller.lower() == 'daangn':
-        return 0.0
-    if order_type == 'kkadaegi' and not is_poison_seller(order.seller):
-        return float(KKADAEGI_SHIPPING_FEE)
+    """발주 시 배송비는 미입력. 까대기 실제 배송비는 물건 수령 후 별도로 입력한다."""
     return 0.0
+
+
+def margin_shipping_fee_for(order: OrderRef, order_type: str) -> float:
+    """마진 검사에는 까대기 예상 배송비 2,500원만 한 번 반영한다. 장부에는 쓰지 않는다."""
+    seller = order.seller.strip()
+    if seller.startswith('당근') or seller.lower() == 'daangn' or is_poison_seller(seller):
+        return 0.0
+    return float(ESTIMATED_KKADAEGI_SHIPPING_FEE) if order_type == 'kkadaegi' else 0.0
 
 
 # 옵션이 아닌 추가 신청 칸(선물포장·쇼핑백)
@@ -2213,6 +2266,17 @@ def snapshot_sold_out(out: dict[str, object]) -> bool:
     return out.get('sold_out') is True and not out.get('options')
 
 
+def snapshot_sale_scheduled(out: dict[str, object]) -> bool:
+    """구매 버튼 대신 판매 시작 예정 버튼만 읽힌 상태다. 품절로 확정하지 않는다."""
+    return (
+        isinstance(out.get('sale_scheduled'), str)
+        and '판매예정' in str(out['sale_scheduled'])
+        and not out.get('options')
+        and not out.get('selected')
+        and not _as_float(out.get('cost'))
+    )
+
+
 def is_confirmed_sold_out_skip(skip: str) -> bool:
     """계정 견적 건너뜀 사유가 '주문 옵션이 품절 표시로 떠 있다'·'상품 전체 품절 표시'인가."""
     return SOLD_OUT_LISTED_SKIP in skip or SOLD_OUT_PRODUCT_SKIP in skip
@@ -2293,6 +2357,8 @@ def snapshot_problem(
             return None
         # 상품 전체 품절(SOLD OUT, 선택지 0개) — 고칠 스크립트가 없다. 호출부가 확정 품절로 끝낸다
         if snapshot_sold_out(out):
+            return None
+        if snapshot_sale_scheduled(out):
             return None
         if option:
             sel = str(out.get('selected') or '').strip()
@@ -3285,6 +3351,9 @@ try {
             check=lambda o: None if pick_failed(o) else base_check(o),
         )
         snap = self._finish_orders_wizard(snap, args)
+        if snapshot_sale_scheduled(snap):
+            scheduled = re.sub(r'^\[\d+\] button\s*"?|"$', '', str(snap['sale_scheduled']))
+            raise AgentFailure('needs_ai', f'판매 시작 전 — {scheduled}', FailReason.UNKNOWN)
         mall_sku = lotteon_dept_mall_url(source.key, snap, str(args.get('sku') or ''))
         if mall_sku:
             # '롯데백화점몰 전용 상품'은 롯데ON 몰 주소에서 '바로 구매하기'를 눌러도 "롯데백화점몰 전용 상품입니다. 롯데백화점몰
@@ -4323,6 +4392,10 @@ try {
         # 견적의 적립(사이트 적립예정 + 네이버페이 기본 1%) — 주문 상세에 적립이 안 나오는 사이트(ABC: 구매확정 뒤 지급)는
         # 기록 단계가 이 값으로 원가를 낸다
         snap['reward'] = best['reward']
+        if 'site_reward' in best:
+            snap['site_reward'] = best['site_reward']
+        else:
+            snap.pop('site_reward', None)
         label = f'{best["method"]}/{best["card"]}' if best['card'] else best['method']
         payable_note = '' if payable is None else f', 결제 가능 {sorted(payable)}'
         self.note(
@@ -5488,7 +5561,15 @@ try {
                 f'주문 옵션 [{a.order.option}] 이 선택지에 없다(품절 미확인): {options}',
                 FailReason.UNKNOWN,
             )
-        if len(candidates) == 1:
+        no_extra = str(snap.get('chosen') or '')
+        if (
+            self.spec.name == 'buyer.musinsa'
+            and not a.order.option
+            and no_extra in candidates
+            and re.fullmatch(r'(?:선택\s*)?(?:안함|없음)', no_extra)
+        ):
+            picked = Decision(choice=no_extra, reason='옵션 없는 본품 — 추가 상품 선택 안함 확인')
+        elif len(candidates) == 1:
             picked = Decision(
                 choice=candidates[0], reason=f'주문 옵션 [{a.order.option}] 과 일치하는 후보가 하나'
             )
@@ -5656,12 +5737,11 @@ try {
         cost = _as_float(snap.get('cost'))
         # 실제 결제액(적립·배송비 보정 전) — 스냅샷이 주면 기록 메모에 싣는다. 0 이면 모름
         paid = float(snap.get('pay_amount') or 0)
-        # 마진은 삼바에 기록할 배송비(포이즌 외 까대기 2,300원)까지 넣고 본다 — 빼고 보면 −0.5% 적자 건이
-        # +1.3~1.6% 로 보여 결제됐다(실기 2026-09-26 174·181)
+        # 장부 배송비와 마진용 예상 배송비를 구분한다. 직배는 0원, 까대기 예상은 2,500원.
         fee = shipping_fee_for(a.order, self.order_type_of(a.order, snap))
-        margin = self._margin(a.order, cost + fee, float(snap.get('margin_pct') or 0))
-        # 원 단위 마진 — 감독자가 포이즌 외 주문에 최소 2,500원을 요구한다(사용자 2026-12-01)
-        margin_won = margin_won_of(a.order, cost + fee)
+        margin_fee = margin_shipping_fee_for(a.order, self.order_type_of(a.order, snap))
+        margin = self._margin(a.order, cost + margin_fee, float(snap.get('margin_pct') or 0))
+        margin_won = margin_won_of(a.order, cost + margin_fee)
         self.step(f'{self.spec.name}: 결제 직전까지 준비 완료')
         # 실제로 산 상품 번호 — 스냅샷 값 우선, 없으면 이 사이트 상품 주소(교차 비교면 order2 의 이 사이트 주소)
         pno = str(snap.get('product_no') or '') or product_no_of(a.order.product_url)
@@ -5685,7 +5765,7 @@ try {
                     else {}
                 ),
                 'order_type': self.order_type_of(a.order, snap),
-                'shipping_fee': shipping_fee_for(a.order, self.order_type_of(a.order, snap)),
+                'shipping_fee': fee,
                 'card': card,
                 **({'card_issuer': card_issuer} if card_issuer else {}),
                 'cost': cost,
@@ -5698,6 +5778,7 @@ try {
                     else {}
                 ),
                 **({'reward': snap.get('reward')} if snap.get('reward') is not None else {}),
+                **({'site_reward': snap['site_reward']} if 'site_reward' in snap else {}),
                 # 결제 진입이 주문서를 대조·지정하는 데 쓴다(주문서에 담긴 옵션 글자, 스냅샷이 만든 주문서 탭 id)
                 **({'selected': str(snap.get('selected'))} if snap.get('selected') else {}),
                 **({'order_tab': str(snap.get('order_tab'))} if snap.get('order_tab') else {}),
@@ -6446,6 +6527,7 @@ try {
             self._save_edited_shipping(
                 shipping,
                 {**args, 'gift': bool(applied.get('gift')), 'row_index': applied.get('row_index')},
+                address_pair=str(applied.get('address_pair') or ''),
             )
             self.note('배송지', '보호 줄(사무실·포이즌)이 아닌 칸을 덮어씀(새 배송지 추가 없음)')
         else:
@@ -6593,16 +6675,28 @@ try {
             check=shipping_set_problem(shipping),
         )
 
-    def _save_edited_shipping(self, shipping: dict[str, object], args: dict[str, object]) -> None:
+    def _save_edited_shipping(
+        self, shipping: dict[str, object], args: dict[str, object], *, address_pair: str = ''
+    ) -> None:
         """덮어쓴 셋째 배송지를 저장하고 골라 주문서에 반영한다. 주문서에서 되읽은 값이 달라야 멈춘다."""
         self._gift_quick_saved = False
+
+        def matches(result: dict[str, object]) -> bool:
+            if shipping_matches(shipping, result):
+                return True
+            if not address_pair or args.get('gift') or shipping.get('postal_code'):
+                return False
+            return _lotteon_lot_on_sheet(
+                shipping, address_pair, result, self.tool('get_page', query='배송정보')
+            )
+
         saved = self.script_json(
             f'{source_of(self.spec.name).key}_save_edited',
             {k: v for k, v in args.items() if k in ('name', 'address', 'tab', 'gift', 'row_index') and v is not None},
             goal='배송지 수정 창을 저장하고 그 줄을 골라 주문서에서 되읽은 이름·주소를 ok:true 와 함께 돌려준다.',
             check=lambda o: (
                 None
-                if o.get('ok') and shipping_matches(shipping, o)
+                if o.get('ok') and matches(o)
                 # 선물 결제 직전 재확인이 '다른 줄'이라 막은 것은 스크립트 고장이 아니다 — AI 수리가 검증을 우회하지
                 # 못하게 수리로 보내지 않고 바로 멈춘다(사장님 2026-11-27)
                 or '빠른 선물 안 켬' in str(o.get('note') or '')
@@ -6615,7 +6709,7 @@ try {
                 f'선물 배송지 재확인 실패 — 결제하지 않음: {mask_text(str(saved.get("note") or "")[:120])}',
                 FailReason.UNKNOWN,
             )
-        if not saved.get('ok') or not shipping_matches(shipping, saved):
+        if not saved.get('ok') or not matches(saved):
             raise AgentFailure(
                 'needs_ai',
                 # 원인을 알 수 있게 되읽은 값의 모양(개인정보 가림)을 같이 남긴다(2026-11-09 선물 주문 3건 note 빈칸)

@@ -42,9 +42,8 @@ SKU_LIMIT = 40
 TICK_S = 0.5
 REQUEUE_NEEDS_HUMAN_ERRORS = frozenset({'unknown', 'permission_denied', 'bridge_down'})
 REQUEUE_AFTER = timedelta(minutes=2)
-# 카카오페이 승인이 2번 안 와 멈춘 주문을 다시 큐에 넣기까지의 시간·최대 횟수(사용자 2026-11-28 "1시간 후 즉시 다시")
+# 카카오페이 승인이 2번 안 와 멈춘 주문은 1시간 뒤 다시 요청한다. 누적 6회 뒤 멈추던 상한은 제거(사용자 2026-12-03).
 KAKAO_REQUEUE_AFTER = timedelta(hours=1)
-KAKAO_REQUEUE_MAX = 6
 
 # KT알파쇼핑 주문번호는 직수집이 '17자리:3자리', 플레이오토 경유가 '17자리-3자리' 로 들어온다 — 같은 주문의 두 표기
 _TWIN_ORDER_NO = re.compile(r'^(\d{17})([-:])(\d{3})$')
@@ -502,15 +501,14 @@ class Intake:
         품절·마진·검증불일치·결제중단은 결론이거나 결제 위험이 있어 여기서 재시도하지 않는다.
         """
         if job.state == 'needs_ai' and job.error == 'kakao_unapproved':
-            # 카카오페이 승인이 안 와 결제창을 닫은 주문 — 멈춘다(사용자 2026-11-11: 승인이 안 되면 멈추는 것).
-            # 다른 결제수단으로 넘기지도, 같은 요청을 다시 보내지도 않는다. 사람이 다시 넣을 때까지 needs_ai 로 둔다.
+            # 미승인 결제창은 닫고 대기한다. 다른 수단으로 바꾸지 않고, 1시간 뒤 같은 카카오페이로 다시 요청한다.
             # 삼바 주문 메모에 한 번 남긴다(사용자 2026-11-08)
             noted: set[int] = self.__dict__.setdefault('_kakao_noted', set())
             if job.id not in noted:
                 try:
                     self._wave.add_memo(
                         job.order_no,
-                        '[하네스] 카카오페이 결제요청 미승인 — 결제 멈춤(다른 수단·재요청 안 함), 사람 확인 필요',
+                        '[하네스] 카카오페이 결제요청 미승인 — 이번 결제창 종료, 결제 완료 여부 확인 후 1시간 뒤 자동 재요청',
                     )
                     noted.add(job.id)
                 except Exception as exc:  # noqa: BLE001 — 메모 실패는 무시
@@ -561,7 +559,7 @@ class Intake:
         """카카오페이 승인이 2번 안 와 멈춘 주문을 1시간 뒤 처음부터 다시 큐에 넣는다(사용자 2026-11-28).
 
         다시 넣지 않는 경우: 1시간이 안 지남 · 결제 성공 기록이 있음(또는 못 읽음) · 삼바에 매입번호가 이미 있거나
-        취소된 주문 · 삼바 조회 실패 · 이미 KAKAO_REQUEUE_MAX 번 다시 넣었음(폰 알림이 끝없이 가지 않게).
+        취소된 주문 · 삼바 조회 실패.
         결제창은 미승인 때 닫고 결제 완료 화면이 없는 것을 확인한 뒤에 멈춘 건이라(payer) 다시 사도 중복 결제가 아니다.
         """
         try:
@@ -569,8 +567,6 @@ class Intake:
         except ValueError:
             return False
         if idle < KAKAO_REQUEUE_AFTER:
-            return False
-        if int(job.options.get('kakao_requeues') or 0) >= KAKAO_REQUEUE_MAX:
             return False
         if self._paid_already(job.id):
             return False

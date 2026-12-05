@@ -1138,18 +1138,18 @@ def test_정산금이_있으면_정산금_기준으로_마진을_계산한다(re
     assert not any('근사' in e.detail for e in out.evidence)
 
 
-def test_포이즌_외_까대기_마진은_배송비_2300원까지_넣고_본다(reg):
+def test_포이즌_외_까대기_마진은_예상배송비만_넣고_본다(reg):
     # 실기 2026-09-26 174·181: 배송비를 빼고 +1.3~1.6% 로 보고 결제했는데 실제 −0.5% 적자
-    from samba_agent.agents.buyer import shipping_fee_for
+    from samba_agent.agents.buyer import margin_shipping_fee_for, shipping_fee_for
 
     buyer = agent(reg, lambda p, m: m(choice='260', reason='일치'))
     order = ORDER.model_copy(
         update={'sale_price': 100000, 'revenue': 81825, 'order_type': 'kkadaegi'}
     )
-    fee = shipping_fee_for(order, 'kkadaegi')
-    assert fee == 2300
-    # (81,825 − 80,114 − 2,300) ÷ 100,000 = −0.6%
-    assert buyer._margin(order, 80114 + fee, 0) == -0.6
+    fee = margin_shipping_fee_for(order, 'kkadaegi')
+    assert fee == 2500
+    # (81,825 − 80,114 − 2,500) ÷ 100,000 = −0.8%
+    assert buyer._margin(order, 80114 + fee, 0) == -0.8
     poison = order.model_copy(update={'seller': 'poison(x)'})
     assert shipping_fee_for(poison, 'kkadaegi') == 0
 
@@ -1639,7 +1639,7 @@ def test_직배_까대기_판정_규칙():
     # 그 외 마켓: 정가 vs 고객 결제액
     assert decide_order_type(order('쿠팡', 50000), 79000)[0] == 'direct'
     assert decide_order_type(order('쿠팡', 50000), 39000)[0] == 'kkadaegi'
-    assert shipping_fee_for(order('쿠팡', 50000), 'kkadaegi') == 2300
+    assert shipping_fee_for(order('쿠팡', 50000), 'kkadaegi') == 0
     assert shipping_fee_for(order('쿠팡', 50000), 'direct') == 0
     # 정가 모르면 판정 불가, 고객 결제액을 모르면 태그를 따른다
     assert decide_order_type(order('쿠팡', 50000), None)[0] == ''
@@ -1952,7 +1952,7 @@ def test_라자다_배대지_주문은_까대기다(reg):
 
     o = OrderRef(order_no='L1', source='무신사', seller='신세계몰(x)', sku='S', sale_price=38800)
     assert decide_order_type(o, 99000, None, forwarder=True)[0] == 'kkadaegi'
-    assert shipping_fee_for(o, 'kkadaegi') == 2300
+    assert shipping_fee_for(o, 'kkadaegi') == 0
 
     a = agent(reg, lambda _p, _m: '{}')
     a.set_shipping_provider(

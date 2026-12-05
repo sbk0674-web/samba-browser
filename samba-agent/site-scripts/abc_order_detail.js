@@ -11,7 +11,8 @@ const tid = (String(await tabs.open(args.profile ? { url, profile: args.profile 
 if (!tid) return { source_order_no: no, status: '', paid: 0, points_used: 0, reward: 0, card: '', note: 'tab open failed' }
 await tabs.switch(tid)
 await page.waitFor(/결제 정보|주문내역이 없|로그인/, 8000).catch(() => {})
-const t = ((await page.get({})).tree.split('PAGE TEXT:')[1] || '').replace(/\s+/g, ' ')
+const tree = (await page.get({})).tree
+const t = (tree.split('PAGE TEXT:')[1] || '').replace(/\s+/g, ' ')
 await tabs.close(tid).catch(() => {})
 if (!t.includes(no)) return { source_order_no: null, status: '', paid: 0, points_used: 0, reward: 0, card: '', note: /\bLOGOUT\b/.test(t) ? '주문번호를 찾지 못함(다른 계정 주문?)' : '로그인 안 됨' }
 
@@ -50,4 +51,15 @@ if (co && !card.includes(co)) card = [card, co + '카드'].filter(Boolean).join(
 if (paid === 0 && points > 0) card = '포인트전액'
 else if (!card && points > 0) card = '포인트'
 
-return { source_order_no: no, status, paid, points_used: points, reward, card, total, note: total ? null : '총 결제금액 못 읽음' }
+// 현재 주문 상세에서 실제 상품·수량·수령지를 읽는다. 구매 전 기대값으로 채우지 않는다.
+const goods = [...t.matchAll(/상품 주문정보\s+(.{1,200}?)\s+([^\s/]{1,30})\s*\/\s*(\d+)\s*개/g)]
+const productIds = [...new Set([...tree.matchAll(/href=javascript:abc\.goProductDetail\(['"](\d+)['"]\)/g)].map(m => m[1]))]
+const goodsArea = (t.match(/상품 주문정보\s+(.+?)(?:주문자 정보|배송지 정보|결제 정보)/) || [])[1] || ''
+const optionRows = [...goodsArea.matchAll(/([^\s/]{1,30})\s*\/\s*(\d+)\s*개/g)]
+const one = goods.length === 1 && optionRows.length === 1 && productIds.length === 1 ? goods[0] : null
+const ship = t.match(/배송지 정보.*?나타낸 표입니다\.\s*이름\s+(.{1,80}?)\s+휴대폰 번호[\s\d+()-]*배송주소\s+(.{1,300}?)\s+배송 메세지/)
+const shipping = ship ? { name: ship[1].trim(), address: ship[2].replace(/^\[\s*\d+\s*\]\s*/, '').trim(), address_detail: '' } : null
+return { source_order_no: no, status, paid, points_used: points, reward, card, total,
+  selected: one ? one[2] : null, qty: one ? Number(one[3]) : null,
+  product_name: one ? one[1] : null, product_no: productIds.length === 1 ? productIds[0] : null,
+  shipping, note: total ? null : '총 결제금액 못 읽음' }

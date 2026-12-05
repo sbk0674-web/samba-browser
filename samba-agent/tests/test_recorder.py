@@ -254,6 +254,22 @@ def recorder_with_wave(reg) -> RecorderAgent:
     return a
 
 
+@pytest.mark.parametrize('existing_fee', [0, 3100])
+@respx.mock
+def test_까대기_예상운임은_쓰지_않고_수령후_실제배송비는_보존한다(reg, existing_fee):
+    stored = {**WAVE_ORDER, 'shipping_fee': existing_fee}
+    respx.get(f'{WAVE_API}/orders/A1').mock(return_value=httpx.Response(200, json=stored))
+    put = respx.put(f'{WAVE_API}/orders/A1/sourcing').mock(
+        return_value=httpx.Response(200, json={'ok': True, 'order': stored})
+    )
+    respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
+    a = assignment(reg, dry_run=False, expected={**EXPECTED, 'order_type': 'kkadaegi', 'shipping_fee': 2500})
+    out = recorder_with_wave(reg)(a)
+    assert out.status == 'ok'
+    assert json.loads(put.calls[0].request.content)['shipping_fee'] == existing_fee
+    assert out.payload['values']['shipping_fee'] == existing_fee
+
+
 @respx.mock
 def test_삼바웨이브가_있으면_앱_저장_대신_API_로_기입한다(reg):
     put = respx.put(f'{WAVE_API}/orders/A1/sourcing').mock(

@@ -21,6 +21,7 @@ from samba_agent.agents.source_detail import (
     detail_script,
     site_of,
     with_pay_card,
+    with_art_site_reward,
 )
 from samba_agent.failures import FailReason
 from samba_agent.ops.crosscheck import note_recorded
@@ -322,7 +323,8 @@ class RecorderAgent(AgentBase):
                 body = text[text.find('PAGE TEXT'):] if 'PAGE TEXT' in text else text
                 receipt = parse_receipt(body, sourcing_no)
                 self.note('네이버 영수증', f'{receipt["card"]} · 결제 {receipt["paid"]:,}원 · 적립 {receipt["naver_reward"]:,}원')
-                return {**receipt, 'reward': receipt['naver_reward']}
+                # actual_cost가 naver_reward를 따로 차감한다. reward에도 복제하면 이중 차감된다.
+                return receipt
             self.note('네이버 영수증', '결제내역에서 이 주문을 못 찾음')
         except (AgentFailure, ValueError) as e:
             self.note('네이버 영수증', mask_text(f'못 읽음: {e}'[:120]))
@@ -364,7 +366,10 @@ class RecorderAgent(AgentBase):
                     '적립금 대조',
                     f'결제 전 주문서 보유 적립금 {float(box):,.0f}원 ≠ 주문 상세 {float(detail_box):,.0f}원 — 상세 값으로 기록',
                 )
-        elif isinstance(box, int | float) and not isinstance(box, bool) and box >= 0:
+        elif (
+            site_of(a).upper() not in ('ABCMART', 'GRANDSTAGE')
+            and isinstance(box, int | float) and not isinstance(box, bool) and box >= 0
+        ):
             detail = {**detail, 'points_used': min(float(box), float(detail.get('points_used') or 0) or float(box))}
         quoted_reward = a.handoff.get('reward')
         if (
@@ -411,6 +416,7 @@ class RecorderAgent(AgentBase):
             self.note('롯데온 적립', '롯데온 자체 적립 미확인 — 0원으로 기록(네이버 적립만 반영)')
         if naver and not detail.get('payment_verified'):
             raise AgentFailure('needs_ai', '네이버 실제 결제수단·적립 미확인 — 원가 확정 보류, 재결제 금지', FailReason.VERIFY_MISMATCH)
+        detail = with_art_site_reward(detail, a.handoff)
         cost = actual_cost(detail)
         if cost is None:
             self.note('실제 원가', '결제액을 못 읽어 견적 원가로 기록')
@@ -493,6 +499,10 @@ class RecorderAgent(AgentBase):
         # (실기 2026-11-16 20261113101940550:001 무신사 네파: 202611161036150002·202611161053560002 중복 결제)
         for _try in range(9):
             try:
+                if _order_type_value(a.expected.get('order_type')) == 'kkadaegi':
+                    # 예상 운임은 기입하지 않는다. 수령 후 사람이 입력한 실제 배송비는 보존한다.
+                    current = self._wave.get_order(a.order.wave_key)  # type: ignore[union-attr]
+                    values['shipping_fee'] = float(current.shipping_fee or 0)
                 self._wave.record_sourcing(  # type: ignore[union-attr]
                     # 행 id 로 기입한다 — 같은 상품주문번호의 다른 행(다른 사이즈)에 적히지 않게
                     a.order.wave_key,

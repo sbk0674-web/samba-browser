@@ -23,6 +23,7 @@ from samba_agent.ops.ssg_gift_accept import (
     same_product,
 )
 from samba_agent.ops.ssg_gift_search import gift_overlay
+from samba_agent.repair.policy import repair_effort, repair_model
 
 log = logging.getLogger(__name__)
 
@@ -107,7 +108,9 @@ class GiftRepairTools:
 
 class GiftScreenRepairer:
     def __init__(self, *, model: str, timeout_s: float = 180, query_fn=None) -> None:
-        self.model = model
+        # 수리 경로: Claude Code Sonnet 5.5 · high 이하로 고정(사용자 2026-12-05)
+        self.model = repair_model(None, model)
+        self.effort = repair_effort()
         self.timeout_s = timeout_s
         self.query_fn = query_fn
 
@@ -172,6 +175,7 @@ class GiftScreenRepairer:
             allowed_tools=['mcp__giftrepair__screen', 'mcp__giftrepair__act'],
             permission_mode='bypassPermissions',
             model=self.model,
+            effort=self.effort,  # type: ignore[arg-type] — high 이하만 통과
             max_turns=16,
             system_prompt=(
                 '이미 결제된 해당 SSG 선물만 수락한다. 매 동작 전 screen 사진을 보고 실제 보이는 버튼 좌표를 고른다. '

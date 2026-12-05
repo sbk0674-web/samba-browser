@@ -86,7 +86,7 @@ class Settings(BaseSettings):
     # 기본 꺼짐 — 2026-09-24 수리 시험 중 '결제하기' 클릭으로 실결제 발생. 앱 쪽 결제 버튼 클릭 차단 전까지 켜지 않는다
     repair_enabled: bool = Field(default=False, alias='SAMBA_REPAIR_ENABLED')
     repair_api_tiers: bool = Field(default=False, alias='SAMBA_REPAIR_API_TIERS')
-    repair_model: str = Field(default='claude-opus-5-5', alias='SAMBA_REPAIR_MODEL')
+    repair_model: str = Field(default='claude-sonnet-5-5', alias='SAMBA_REPAIR_MODEL')
     repair_timeout_s: float = Field(default=900.0, ge=60, alias='SAMBA_REPAIR_TIMEOUT_S')
     # AI 대행 — 결제 전에 막힌 작업의 상황 판단(retry·cancel·human). 화면은 읽기만 한다
     operator_enabled: bool = Field(default=False, alias='SAMBA_OPERATOR_ENABLED')

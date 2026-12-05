@@ -59,6 +59,8 @@ try {
     if (!pid) pid = m[2]
     if (m[2] === pid) names.push(nz(m[1]))
   }
+  R.product_no = pid || null
+  R.product_name = names.join(' ') || null
   // 유즈드 상품은 '판매자 정보' 줄이 없다 — '주문 상품' 뒤부터 본다(2026-11 eBay 주문 3건이 결제 뒤 수량 미확인으로 멈춤)
   const oi = t.indexOf('주문 상품'), si = t.indexOf('판매자 정보', oi)
   const seg = si >= 0 ? t.slice(si + 6, t.indexOf('결제 정보')) : oi >= 0 ? t.slice(oi + 5, t.indexOf('결제 정보')) : ''

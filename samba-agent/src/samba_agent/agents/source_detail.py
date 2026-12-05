@@ -106,6 +106,27 @@ def with_pay_card(detail: dict[str, object], handoff: dict[str, object]) -> dict
     return detail
 
 
+def with_art_site_reward(detail: dict[str, object], handoff: dict[str, object]) -> dict[str, object]:
+    """ABC의 상세에 없는 구매 적립만 보완한다. 네이버 적립은 실제 결제값을 따로 쓴다."""
+    import math
+
+    if str(handoff.get('buy_source') or '').upper() not in ('ABCMART', 'GRANDSTAGE'):
+        return detail
+    if detail.get('payment_verified') is not True or '네이버' not in str(detail.get('card') or ''):
+        return detail
+    if detail.get('reward') not in (None, 0) or not handoff.get('source_order_no'):
+        return detail
+    if str(detail.get('source_order_no') or '') != str(handoff['source_order_no']):
+        return detail
+    fields = ('site_reward', 'paid', 'points_used')
+    values = [handoff.get(k) for k in fields] + [detail.get('paid'), detail.get('points_used')]
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 for v in values):
+        return detail
+    if handoff['paid'] <= 0 or abs(handoff['paid'] - detail['paid']) > 1 or abs(handoff['points_used'] - detail['points_used']) > 1:
+        return detail
+    return {**detail, 'reward': handoff['site_reward']}
+
+
 def actual_cost(detail: dict[str, object]) -> float | None:
     """상세 값으로 원가(플레이북 §6): 결제액 × 카드 청구할인 − 후기 제외 적립 + 사용 적립금. 결제액을 모르면 None."""
     try:

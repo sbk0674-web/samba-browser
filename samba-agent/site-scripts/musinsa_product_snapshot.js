@@ -5,41 +5,18 @@ if(!oo&&!(await U()).includes(K)){await tabs.open({url:'https://www.musinsa.com/
 if(!oo)await G.waitFor('구매하기',6e3).catch(z)
 let PN=oo?'':String(await G.title()).replace(/\s+-\s+사이즈.*$|\s*\|\s*무신사$/,'').trim(),sf=async(fn,d)=>{for(let i=0;i<3;i++){try{return await fn()}catch{await z()}}return d},
 tx=async s=>{let t=(await G.get({selector:s})).tree;return t.slice(t.indexOf('PAGE TEXT'))},
-it=async s=>(await sf(()=>G.get({interactive:true,selector:s}),{tree:''})).tree.split('\n'),
+it=async s=>(await sf(()=>G.get({interactive:!0,selector:s}),{tree:''})).tree.split('\n'),
 H=(L,re)=>L.some(l=>re.test(l)),rf=async()=>{for(let i=0;i<3&&/옵션 정보를 불러오지 못/.test(await sf(tx,''));i++){await sf(()=>G.clickText('새로고침'));await S(2e3)}},DD='[class*=dropdown]',ia=async()=>(await it()).concat(await it(DD)),ln=await ia(),BY=/button "(?![^"]*장바구니)[^"]*구매하기/,OPN=/선택 목록 열기/,ID=l=>+l.match(/^\[(\d+)\]/)[1],ck=i=>G.click(i),iL=(a,re)=>{let l=a.find(x=>re.test(x));return l&&ID(l)},
 CL=/선택 목록 닫기/,dl=async()=>/\] button "옵션 삭제/.test(await G.find('옵션 삭제')),CM=/^\[(\d+)\] clickable "([^"]+)"/,il=async(L,D)=>(L=await it(),D=await it(DD),H(D,CM)?L.filter(l=>D.includes(l)):L),
 o1=async L=>{let o=iL(L,OPN);if(o){await ck(o);await z()}},hs=!oo&&H(ln,/선택 목록 [열닫]기/),op=[],cho='',pk=!hs
-if(!oo&&!H(ln,BY)&&!hs&&H(ln,/button "(일시)?품절"/))return{options:op,sold_out:true,note:'so'}
+if(!oo&&!H(ln,BY)&&!hs&&H(ln,/button "(일시)?품절"/))return{options:op,sold_out:!0,note:'so'}
+let v=ln.find(l=>/button ".*판매예정"/.test(l));if(!oo&&!H(ln,BY)&&v)return{options:[],sale_scheduled:v}
 let A=String(args.size||'').trim(),NN=!A||/^\(?없음\)?$/.test(A),nz=s=>s.toLowerCase().replace(/[\s_·()-]/g,'').replace(/xxl/g,'2xl'),w=nz(A),we=w.replace(/블랙|화이트|그레이|베이지|네이비|아이보리|샌드|크림/g,k=>({블랙:'black',화이트:'white',그레이:'grey',베이지:'beige',네이비:'navy',아이보리:'ivory',샌드:'sand',크림:'cream'})[k]),cw=we.match(/black|white|grey|beige|navy/g)||[],ch=n=>{n=nz(n).replace(/^\d+\./,'');return n&&(w.includes(n)||we.includes(n)||cw.some(c=>n.includes(c)))},oz=nz(P(A)),TK=A.toLowerCase().match(/[a-z0-9가-힣]+/g)||[],KM={95:'s',100:'m',105:'l',110:'xl',115:'2xl',60:'xs',65:'s',70:'m',75:'l'}[+oz],cs=nm=>{let p=nm.split('-').map(nz),c=p[0],y=p.slice(1).join('')
 if(p.length<2||!c||!y||!ch(c))return 0
 return y==oz||y=={s:'sm',m:'md',l:'lg'}[oz]?300:0},SZ=/^(xs|s|m|l|xl|2xl|f|free|\d{2,3})$/,CRE=/textbox "(색상|컬러|허리)/i,ci=L=>L.findIndex(l=>CRE.test(l)),SRE=/textbox "(사이즈|size|[a-z]+|바지길이)/i,
 si=L=>{let i=L.findIndex(l=>SRE.test(l));return i<0?ci(L):i},af=L=>{let a=L.slice(si(L)+1),e=a.findIndex(l=>/button "(좋아요|장바구니|[^"]*구매하기)/.test(l));return e<0?a:a.slice(0,e)},
 avl=L=>af(L).filter(l=>/clickable "([^"]*((발송|도착) 예정|도착보장)|\d{2,3}")/.test(l)).map(ID),
-AR=/clickable "(.*(?:(?:발송|도착) 예정|도착보장)|.*\(품절\))"/,rd1=async()=>{
-let dt=await tx(DD)
-dt=/도착보장|(발송|도착) 예정/.test(dt)?dt.replace(/^PAGE TEXT:\s*/,''):''
-let head=dt||(await tx()).split(/장바구니\s+(?:\S+\s+)?구매하기/)[0],st=-1,m,pm,pr=/(?<![\d,+])[\d,]+원/g
-while((pm=pr.exec(head)))if(!/(예정|도착보장|출발)\s*$/.test(head.slice(pm.index-30,pm.index)))st=pm.index+pm[0].length
-if(st<0)st=head.lastIndexOf('LV.')+1
-let seg=dt||head.slice(st),mi=seg.lastIndexOf('더보기')
-if(mi>=0&&/발송|도착/.test(seg.slice(mi)))seg=seg.slice(mi+3)
-else seg=seg.replace(/^.*?LV\.\d+\s*\S+\s*/,m=>m.length<200?'':m)
-let re=/(.+?)\s*(?:(?:\S+\([^)]*\)\s+(?:이내\s+)?)?(?:(?:발송|도착) 예정|도착보장|출발)(?:\s*오늘출발)?|\(품절\))/g,R=[]
-while((m=re.exec(seg))){let nm=m[1].replace(/재입고 알림|마지막 \d+개|\d+개 남음/g,'').trim().replace(/^.*?추가\s*적립\s*/,'').replace(/\s*\(\+[\d,]+원\)$|^(\d+%\s*)?[\d,]+원\s+/g,'');if(dt&&R.some(r=>r.name==nm))continue;R.push({name:nm,so:/\(품절\)/.test(m[0])})}
-if(dt&&R.length>1){let n0=R[0].name,r=R.slice(1).map(x=>x.name).find(x=>n0.endsWith(' '+x));if(r)R[0].name=r;return R.filter((r,j)=>R.findIndex(x=>x.name==r.name)==j)}
-return R},rd2=L=>{let R=[]
-for(let l of af(L)){let m=l.match(CM)
-if(!m||/^(\d+개 남음|마지막 \d+개)$/.test(m[2]))continue
-let so=/\(품절\)/.test(m[2])
-R.push({id:+m[1],name:!so&&/도착|발송|배송|출고/.test(m[2])?'(옵션'+(R.length+1)+')':m[2].replace(/\(품절\)/,'').trim(),so})}
-return R},sO=L=>{let a=ci(L),b=si(L);return L.slice(a+1,b>a?b:a+8)},pc=async()=>{for(let tr=0;tr<2;tr++){
-let L=await ia(),c0=ci(L)
-if(c0<0||/textbox "[^"]+" value="[^"]+"/.test(L[c0]))return
-if(!H(sO(L),CL)){await o1(sO(L));L=await it()}
-let cd=sO(L).map(l=>l.match(CM)).filter(Boolean).map(m=>({id:+m[1],name:m[2]})),pick=cd.filter(c=>ch(c.name)).sort((a,b)=>nz(b.name).length-nz(a.name).length)[0]||(cd.length==1&&cd[0])
-if(!pick)return
-await(tr?G.clickNative(pick.id):ck(pick.id))
-await z()}}
+AR=/clickable "(.*(?:(?:발송|도착) 예정|도착보장)|.*\(품절\))"/,rd1=async()=>{let t=await tx(DD);t=/도착보장|(발송|도착) 예정/.test(t)?t.replace(/^PAGE TEXT:\s*/,""):"";let l=t||(await tx()).split(/장바구니\s+(?:\S+\s+)?구매하기/)[0],d=-1,e,n,f=/(?<![\d,+])[\d,]+원/g;for(;n=f.exec(l);)/(예정|도착보장|출발)\s*$/.test(l.slice(n.index-30,n.index))||(d=n.index+n[0].length);d<0&&(d=l.lastIndexOf("LV.")+1);let i=t||l.slice(d),m=i.lastIndexOf("더보기");m>=0&&/발송|도착/.test(i.slice(m))?i=i.slice(m+3):i=i.replace(/^.*?LV\.\d+\s*\S+\s*/,a=>a.length<200?"":a);let p=/(.+?)\s*(?:(?:\S+\([^)]*\)\s+(?:이내\s+)?)?(?:(?:발송|도착) 예정|도착보장|출발)(?:\s*오늘출발)?|\(품절\))/g,s=[];for(;e=p.exec(i);){let a=e[1].replace(/재입고 알림|마지막 \d+개|\d+개 남음/g,"").trim().replace(/^.*?추가\s*적립\s*/,"").replace(/\s*\(\+[\d,]+원\)$|^(\d+%\s*)?[\d,]+원\s+/g,"");t&&s.some(c=>c.name==a)||s.push({name:a,so:/\(품절\)/.test(e[0])})}if(t&&s.length>1){let a=s[0].name,c=s.slice(1).map(r=>r.name).find(r=>a.endsWith(" "+r));return c&&(s[0].name=c),s.filter((r,h)=>s.findIndex(x=>x.name==r.name)==h)}return s},rd2=t=>{let l=[];for(let d of af(t)){let e=d.match(CM);if(!e||/^(\d+개 남음|마지막 \d+개)$/.test(e[2]))continue;let n=/\(품절\)/.test(e[2]);l.push({id:+e[1],name:!n&&/도착|발송|배송|출고/.test(e[2])?"(옵션"+(l.length+1)+")":e[2].replace(/\(품절\)/,"").trim(),so:n})}return l},sO=L=>{let a=ci(L),b=si(L);return L.slice(a+1,b>a?b:a+8)},pc=async()=>{for(let e=0;e<2;e++){let a=await ia(),c=ci(a);if(c<0||/textbox "[^"]+" value="[^"]+"/.test(a[c]))return;H(sO(a),CL)||(await o1(sO(a)),a=await it());let i=sO(a).map(t=>t.match(CM)).filter(Boolean).map(t=>({id:+t[1],name:t[2]})),n=i.filter(t=>ch(t.name)).sort((t,l)=>nz(l.name).length-nz(t.name).length)[0]||i.length==1&&i[0];if(!n)return;await(e?G.clickNative(n.id):ck(n.id)),await z()}}
 if(hs){
 if(!NN){await pc();let c=(await G.find(P(A))).match(RegExp(`(\\d+)] button "${P(A)} .*off`));c&&await ck(+c[1])}
 for(let at=0;at<3&&!pk;at++){
@@ -50,7 +27,7 @@ if(!H(af(ln),CL))await o1(af(ln))
 ln=await il()
 let ids=L=>af(L).filter(l=>AR.test(l)).map(ID),ri=ids(ln),R=await sf(rd1,[])
 if(!R.length||R.length<ri.length){R=rd2(ln);ri=R.map(r=>r.id)}
-op=op[0]?op:R.filter(r=>/안함/.test(w)||!/선택\s?안함$/.test(r.name)).map(r=>r.name+(r.so?' (품절)':''))
+op=op[0]?op:R.filter(r=>NN||/안함/.test(w)||!/선택\s?안함$/.test(r.name)).map(r=>r.name+(r.so?' (품절)':''))
 let txo=!ri.length&&R.length&&!R.some(r=>/^\(옵션\d+\)$/.test(r.name)),ot=KM&&!R.some(r=>/\d{2,3}/.test(r.name))?KM:oz,B=-1,bs=0
 R.forEach((r,i)=>{
 if(r.so)return
@@ -89,7 +66,7 @@ if(!oo){
 let bi=iL(await it(),BY)
 await(bi?ck(bi):G.clickText('구매하기'))
 await z()
-let bb=iL(await it(),/button "바로 구매하기"/);bb&&await ck(bb)}
+let bb=iL((await G.find('바로 구매하기')).split('\n'),BY);bb&&await ck(bb)}
 let t=''
 for(let i=0;i<12;i++){await z()
 t=await sf(()=>tx('body'),'')

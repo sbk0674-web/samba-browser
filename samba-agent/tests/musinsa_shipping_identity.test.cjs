@@ -17,6 +17,8 @@ async function main() {
   const tabs = { open: async () => 'tab test', switch: async () => {}, close: async () => { closed++ } }
   const result = await new AsyncFunction('args', 'page', 'tabs', 'sleep', code)({ source_order_no: no }, page, tabs, async () => {})
   assert.equal(result.source_order_no, no)
+  assert.equal(result.product_no, '1234')
+  assert.equal(result.product_name, '시험상품')
   assert.equal(result.shipping_text.trim(), shipping)
   assert.equal(result.shipping.name, editable ? '테스트' : null)
   assert.equal(result.shipping.address, null)

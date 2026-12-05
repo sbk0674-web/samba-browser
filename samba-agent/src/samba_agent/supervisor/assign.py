@@ -29,6 +29,7 @@ BUYER_HANDOFF_FIELDS = (
     'points_used',
     # 견적의 적립(사이트 적립예정 + 네이버페이 1%) — 주문 상세에 적립이 안 나오는 ABC·그랜드스테이지 원가에 쓴다
     'reward',
+    'site_reward',  # 사이트 구매 적립과 실제 네이버 적립은 기록·검증에서 따로 대조한다.
     # 결제 진입 대조·주문서 탭 지정(2026-09-26 재작성 계약)
     'selected',
     'order_tab',
@@ -111,4 +112,9 @@ def _expected(state: RunState) -> dict[str, object]:
             source_order_no = r.payload.get('source_order_no')
             if source_order_no is not None:
                 out['source_order_no'] = source_order_no
+        if name == 'recorder':
+            # 수령 후 직접 입력된 실제 배송비를 기록 단계가 보존했으면 검증도 그 값을 대조한다.
+            values = r.payload.get('values')
+            if isinstance(values, dict) and values.get('shipping_fee') is not None:
+                out['shipping_fee'] = values['shipping_fee']
     return {k: v for k, v in out.items() if v is not None}

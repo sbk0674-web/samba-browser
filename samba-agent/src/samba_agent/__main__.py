@@ -318,8 +318,8 @@ def main() -> None:
                 claude_model=settings.repair_model,
                 timeout_s=settings.repair_timeout_s,
             )
-            repairer.record(0, 'configuration', 'active', 'Claude API -> Codex SDK -> chat monitor')
-            log.info('AI 수리 연결: 1차 Claude API → 2차 Codex SDK → 3차 대화 감시')
+            repairer.record(0, 'configuration', 'active', 'Claude Code(Sonnet 5.5) -> Codex(gpt-6.1-terra) -> chat monitor')
+            log.info('AI 수리 연결: 1차 Claude Code Sonnet 5.5 → 2차 Codex gpt-6.1-terra → 3차 대화 감시')
         else:
             repairer = ScriptRepairer(
                 model=settings.repair_model, timeout_s=settings.repair_timeout_s

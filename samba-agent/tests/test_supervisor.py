@@ -325,17 +325,20 @@ def test_마진_기준은_판매처에_따라_다르다(seller, margin, ok):
 @pytest.mark.parametrize(
     ('seller', 'margin', 'won', 'ok'),
     [
-        # 사용자 지시(2026-12-01): 포이즌 제외 최소 마진 2,500원
+        # 사용자 정정(2026-12-03): 예상 배송비를 뺀 최종 이익 0원 초과
         ('신세계몰(seller01)', 3.0, 2500, True),
-        ('신세계몰(seller01)', 5.0, 2499, False),
-        ('쿠팡', 1.0, 1200, False),
+        ('신세계몰(seller01)', 5.0, 2499, True),
+        ('쿠팡', 1.0, 1200, True),
+        ('쿠팡', 0.1, 1, True),
+        ('쿠팡', 0.0, 0, False),
+        ('쿠팡', -0.1, -1, False),
         ('쿠팡', 10.0, 9000, True),
         # 포이즌은 원 단위와 관계없이 −3% 이상
         ('포이즌', -2.0, -800, True),
         ('POIZON', -3.5, 5000, False),
     ],
 )
-def test_포이즌_외_최소마진은_2500원(seller, margin, won, ok):
+def test_배송비_반영후_이익이_양수면_이행한다(seller, margin, won, ok):
     from samba_agent.supervisor.policy import check_buyer
 
     result = AgentResult(
@@ -348,7 +351,7 @@ def test_포이즌_외_최소마진은_2500원(seller, margin, won, ok):
     if not ok:
         assert out.fail_reason is FailReason.MARGIN
         if '포이즌' not in seller and 'POIZON' not in seller:
-            assert '2,500원' in out.reason
+            assert '0원 초과' in out.reason
 
 
 def test_원단위_마진_계산():

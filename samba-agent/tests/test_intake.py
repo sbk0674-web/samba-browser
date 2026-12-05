@@ -791,13 +791,13 @@ def test_kakao_unapproved_stays_if_wave_lookup_fails(tmp_path):
     assert q.get('K11').state == 'needs_ai'  # 삼바를 못 읽으면 결제 여부를 모르니 다시 넣지 않는다
 
 
-def test_kakao_unapproved_stops_after_max_requeues(tmp_path):
-    from samba_agent.queue.intake import KAKAO_REQUEUE_MAX
-
+def test_kakao_unapproved_keeps_hourly_requeues_after_six(tmp_path):
     order = wave_order('K11', source='LOTTEON')
-    intake, q = _kakao_stuck(tmp_path, _GetOrderWave([order], order), requeues=KAKAO_REQUEUE_MAX)
+    intake, q = _kakao_stuck(tmp_path, _GetOrderWave([order], order), requeues=6)
     intake.run_once()
-    assert q.get('K11').state == 'needs_ai'  # 폰 알림이 끝없이 가지 않게 상한
+    assert q.get('K11').state == 'queued'
+    assert q.get('K11').options['kakao_requeues'] == 7
+    assert not q.get('K11').options.get('no_kakao')
 
 
 def test_kakao_unapproved_requeue_clears_checkpoints(tmp_path):

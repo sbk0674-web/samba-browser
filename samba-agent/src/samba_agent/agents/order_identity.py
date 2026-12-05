@@ -94,6 +94,8 @@ def paid_option_matches(wanted: object, actual: object) -> bool:
     # (실기 2026-11-05 4298 '상세 이미지 참조 L' ↔ 'BLACK · L', 11-04 4153·4162·4202·4261 같은 꼴)
     wanted = re.sub(r'상세\s*(?:이미지|페이지)?\s*(?:참조|참고)', ' ', str(wanted or '')).strip()
     # 노스페이스 여성 '085(WS)' 의 W 는 여성 표시 — S 로 본다(실기 2026-11-15 21315226315593299 '핑크 S')
+    # 주문 쪽도 같은 변환을 해야 동일한 '94(WXL)'끼리 불일치하지 않는다.
+    wanted = re.sub(r'(?<=\()W(?=(?:XS|S|M|L|XL|XXL)\))', '', wanted)
     actual = re.sub(r'(?<=\()W(?=(?:XS|S|M|L|XL|XXL)\))', '', str(actual or ''))
     got, want = _tokens(actual), _tokens(wanted)
     # SSG 선물 주문 상세는 선택란 없는 단일 상품('대표단품 FREE')의 옵션 자리에 '쇼핑백' 을 적는다 — 같은 상품이다

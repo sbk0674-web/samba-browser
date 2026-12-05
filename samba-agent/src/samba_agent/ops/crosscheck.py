@@ -147,10 +147,11 @@ class Ledger:
         """
         with self._open() as db:
             db.execute(
-                'INSERT INTO ledger(order_no, source_order_no, cost, shipping_fee, account, site, recorded_at, restored_at) '
-                'VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(order_no, source_order_no) DO UPDATE SET '
+                'INSERT INTO ledger(order_no, source_order_no, cost, shipping_fee, account, site, recorded_at, restored_at, wave_id) '
+                'VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(order_no, source_order_no) DO UPDATE SET '
                 'cost=excluded.cost, shipping_fee=excluded.shipping_fee, account=excluded.account, '
-                'site=excluded.site, recorded_at=excluded.recorded_at, state="ok", restored_at=excluded.restored_at',
+                'site=excluded.site, recorded_at=excluded.recorded_at, state="ok", restored_at=excluded.restored_at, '
+                'wave_id=CASE WHEN excluded.wave_id <> \'\' THEN excluded.wave_id ELSE ledger.wave_id END',
                 (
                     order_no,
                     source_order_no,
@@ -160,6 +161,7 @@ class Ledger:
                     site,
                     recorded_at or _now(),
                     None if trusted else BACKFILLED,
+                    wave_id,
                 ),
             )
 

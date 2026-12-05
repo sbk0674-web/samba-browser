@@ -111,13 +111,15 @@ if (shipping && rawName && /\*/.test(rawName) && did) {
       await page.waitFor('배송지 추가', 6000).catch(() => {})
       const full = text((await page.get({})).tree)
       const modal = full.includes('배송지 추가') ? full.slice(full.lastIndexOf('배송지 변경 배송지 추가')) : ''
-      const pat = new RegExp('^' + rawName.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[가-힣A-Za-z*]') + '$')
+      const namePart = rawName.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[가-힣A-Za-z* ]')
+      const pat = new RegExp('^' + namePart + '$')
       const norm = s => String(s || '').replace(/\s+/g, '')
-      const cands = [...modal.matchAll(/([가-힣A-Za-z*]{2,6})(?: \/ ([가-힣A-Za-z*]{2,6}))? \((\d{5})\) (.*?) 010-/g)]
-        .map(m => ({ n: m[1], n2: m[2], a: m[4] }))
-        .filter(c => (pat.test(c.n) || (c.n2 && pat.test(c.n2))) && rawAd && norm(c.a).includes(norm(rawAd)))
-      const real = cands.map(c => [c.n, c.n2].find(v => v && !/\*/.test(v) && pat.test(v))).find(Boolean)
-      if (real) shipping.name = real
+      const cands = modal.split(/010-[\d*]{3,4}-[\d*]{4}/)
+        .map(s => s.match(/^(.*?)\((\d{5})\)\s+(.*?)\s*$/)).filter(Boolean)
+        .map(m => ({ n: m[1].trim().replace(/^(?:(?:배송지 변경|배송지 추가|기본배송지|수정|삭제|선택|취소|확인)\s*)+/, '').split(' / ').at(-1).trim(), a: m[3] }))
+        .filter(c => pat.test(c.n) && rawAd && norm(c.a).includes(norm(rawAd)))
+      const real = [...new Set(cands.map(c => c.n).filter(v => v && !/\*/.test(v)))]
+      if (real.length === 1) shipping.name = real[0]
     }
   } catch (e) {}
 }
