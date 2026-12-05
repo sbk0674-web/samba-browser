@@ -2,9 +2,10 @@
 
 import json
 import re
+from urllib.parse import urlsplit
 
 from samba_agent.agents.base import AgentBase, AgentFailure, Decision, run_agent
-from samba_agent.agents.buyer import _norm_address
+from samba_agent.agents.buyer import _norm_address, address_districts, join_jibun, road_key, road_key_variants
 from samba_agent.agents.contracts import AgentResult, Assignment
 from samba_agent.agents.buyer import _same_name
 from samba_agent.agents.order_identity import paid_option_matches
@@ -16,6 +17,7 @@ from samba_agent.agents.source_detail import (
     detail_script,
     site_of,
     with_pay_card,
+    with_art_site_reward,
 )
 from samba_agent.failures import FailReason
 from samba_agent.ops.masking import mask_value
@@ -55,6 +57,27 @@ def _identity_address_key(value: object) -> str:
 
 
 OFFICE_ROOMS = ('101호', '102호')
+
+
+def _purchase_road_key_matches(handoff: dict[str, object], applied: object) -> bool:
+    """구매 때 확정한 도로명 열쇠로 같은 건물인지 본다(지번 고객 주소 ↔ 도로명 주문내역).
+
+    구매 단계는 사이트 주소 검색 줄의 지번↔도로명 짝으로 고객 지번(망포동 683)이 가리키는 도로명(태장로 45)을 확정해
+    handoff 의 ship_key·ship_districts 로 넘긴다. 결제 뒤 주문내역은 도로명으로만 보여 글자 대조가 늘 어긋났다
+    (실기 2026-12-05 761393649074217 — 맞는 주소로 결제됐는데 주소 불일치로 멈춤).
+    열쇠가 도로명(…로/길+번호)이고, 주문내역 주소의 도로명+번호가 그 열쇠(또는 같은 곳 별칭)이며,
+    구매 때의 시·군·구가 주문내역에도 모두 있을 때만 참이다. 동·호수는 이 함수가 보지 않는다(따로 대조).
+    """
+    if not isinstance(applied, dict):
+        return False
+    key = str(handoff.get('ship_key') or '')
+    if not re.search(r'(?:로|길)\d', key):
+        return False
+    address = applied.get('address')
+    if road_key(address) not in road_key_variants(key):
+        return False
+    districts = {str(d) for d in (handoff.get('ship_districts') or []) if str(d)}
+    return bool(districts) and districts <= address_districts(address)
 
 
 def _address_contains(actual: str, value: str) -> bool:
@@ -104,6 +127,26 @@ def _single_color_buy(wanted: object, actual: object, choice: object) -> bool:
     return bool(sizes) and sizes[-1] in got
 
 
+def _confirmed_product_color(a: Assignment, source: dict[str, object]) -> bool:
+    # 제조사 6015382-011의 정식 색상은 Ultimate Black / Red다.
+    # https://www.underarmour.com.au/en-au/p/tops/heatgear_elite/6015382.html?dwvar_6015382_color=011
+    # 실제 주문 상품 링크·품번이 모두 맞아야 무신사의 짧은 Black 표기를 인정한다.
+    try:
+        url = urlsplit(a.order.product_url or '')
+    except ValueError:
+        return False
+    product = re.fullmatch(r'/products/(\d+)/?', url.path)
+    if url.hostname not in ('musinsa.com', 'www.musinsa.com') or not product:
+        return False
+    if str(source.get('product_no') or '') != product[1]:
+        return False
+    if not re.search(r'(?<![A-Za-z0-9-])6015382-011(?![A-Za-z0-9-])', str(source.get('product_name') or '')):
+        return False
+    wanted = re.fullmatch(r'ultimate\s+(?:블랙|black)\s+(?:레드|red)\s+(.+)',
+                          str(a.order.option or '').strip(), re.IGNORECASE)
+    return bool(wanted) and paid_option_matches('Black ' + wanted[1], source.get('selected') or source.get('option'))
+
+
 class VerifierAgent(AgentBase):
     """대조만 한다. 주문·배송지는 바꾸지 않는다 — 쓰기 도구는 소싱처 상세 스크립트 AI 수리용 save_script 뿐이다."""
 
@@ -121,7 +164,7 @@ class VerifierAgent(AgentBase):
             missing.append('option')
         elif not paid_option_matches(a.order.option, actual) and not _single_color_buy(
             a.order.option, actual, a.handoff.get('option')
-        ):
+        ) and not _confirmed_product_color(a, source):
             mismatch.append('option')
         qty = source.get('qty')
         if qty is None:
@@ -148,8 +191,18 @@ class VerifierAgent(AgentBase):
             missing.append('shipping')
             return mismatch, missing
         applied = source.get('shipping')
+        # 지번·번지가 서로 다른 칸에 있으면 합친 뒤 같은 주소 표기로 바꾼다.
+        # 칸별 변환은 '원창동' + '488'을 한 주소로 인식하지 못한다.
+        joined_expected = join_jibun(expected)
+        expected_full = _identity_address_key(' '.join(
+            str(joined_expected.get(k) or '') for k in ('address', 'address_detail')
+        ))
         if isinstance(applied, dict) and all(applied.get(k) for k in ('name', 'address')):
             actual_full = '|'.join(_identity_address_key(applied.get(k)) for k in ('address', 'address_detail'))
+            combined_actual = _identity_address_key(' '.join(
+                str(applied.get(k) or '') for k in ('address', 'address_detail')
+            ))
+            full_address_matches = bool(expected_full) and _address_contains(combined_actual, expected_full)
             if str(expected['name']).replace(' ', '') != str(applied['name']).replace(' ', ''):
                 # 롯데온은 직배 받는 분도 가운데 글자를 'O' 로 가려 보여 준다 — 가린 자리만 건너뛰고 같으면 같은 사람이다
                 # (실기 2026-11-25 롯데온 20261124070856: 맞게 보냈는데 받는 분 불일치로 멈춤)
@@ -159,9 +212,12 @@ class VerifierAgent(AgentBase):
                     missing.append('recipient')
                 else:
                     mismatch.append('recipient')
+            road_confirmed = _purchase_road_key_matches(a.handoff, applied)
             for key in ('address', 'address_detail'):
                 value = _identity_address_key(expected.get(key))
-                if value and not _detail_found(actual_full, value, kind):
+                if value and not full_address_matches and not _detail_found(actual_full, value, kind):
+                    if key == 'address' and road_confirmed:
+                        continue  # 동·호수(address_detail)는 그대로 따로 대조한다
                     mismatch.append(key)
         else:
             # Some sites mask recipient names. Address text alone cannot prove the recipient.
@@ -171,6 +227,7 @@ class VerifierAgent(AgentBase):
             if kind == 'gift' and gift_name_only:
                 raw = f'{raw} {applied.get("name")}'
             flat = _identity_address_key(raw)
+            full_address_matches = bool(expected_full) and _address_contains(flat, expected_full)
             # SSG 선물주문 상세는 받는 분 이름만 보이고 주소는 없다(고객이 카톡으로 입력, 실기 2026-11-03 4085) — 이름만 대조
             name_only = kind == 'gift' and (source.get('gift_order') is True or bool(gift_name_only))
             keys = ('name',) if name_only else ('name', 'address', 'address_detail')
@@ -192,7 +249,7 @@ class VerifierAgent(AgentBase):
                 elif key == 'name':
                     if not re.search(r'(?<![가-힣A-Za-z])' + re.escape(value) + r'(?![가-힣A-Za-z])', raw):
                         missing.append('recipient')
-                elif not _detail_found(flat, _identity_address_key(value), kind):
+                elif not full_address_matches and not _detail_found(flat, _identity_address_key(value), kind):
                     missing.append(key)
         return mismatch, missing
 
@@ -293,7 +350,10 @@ class VerifierAgent(AgentBase):
         handoff_box = a.handoff.get('points_used')
         if isinstance(box, int | float) and not isinstance(box, bool):
             source = {**source, 'points_used': float(box)}
-        elif isinstance(handoff_box, int | float) and not isinstance(handoff_box, bool):
+        elif (
+            site_of(a).upper() not in ('ABCMART', 'GRANDSTAGE')
+            and isinstance(handoff_box, int | float) and not isinstance(handoff_box, bool)
+        ):
             source = {**source, 'points_used': float(handoff_box)}
         # 주문 상세에 적립이 안 나오는 사이트(ABC·그랜드스테이지)는 결제 전 견적의 적립으로 — 기록 단계와 같은 규칙
         # (실기 2026-09-26: 적립 없이 재계산해 결제액 39,900 과 기록 원가 38,701 이 어긋난다고 오탐)
@@ -307,7 +367,8 @@ class VerifierAgent(AgentBase):
             and quoted_reward > 0
         ):
             source = {**source, 'reward': float(quoted_reward)}
-        recomputed = actual_cost(with_pay_card(source, a.handoff))
+        source = with_art_site_reward(with_pay_card(source, a.handoff), a.handoff)
+        recomputed = actual_cost(source)
         if recomputed is not None and 'real_price' in expected:
             expected['real_price'] = recomputed
             source = {**source, 'real_price': recomputed}
