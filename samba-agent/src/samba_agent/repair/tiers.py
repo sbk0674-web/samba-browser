@@ -74,9 +74,11 @@ class TieredOperator:
         from samba_agent.operator.agent import OperatorAgent
 
         self.audit = TieredRepairer(root=root, timeout_s=timeout_s, claude_model=claude_model)
-        # operator 는 수리가 아니다 — 수리 정책(policy)을 받지 않고 기존 설정 모델·직접 API 경로를 그대로 쓴다
+        # operator 는 수리가 아니다 — 수리 정책(모델 고정)은 받지 않고 설정 모델을 그대로 쓴다.
+        # 1차는 직접 API('anthropic')가 아니라 Claude Code(claude_agent_sdk) 다 — API 키가 없어
+        # 'anthropic' 은 매번 credential_blocked 로 건너뛰고 2차 Codex 만 판단했다(2026-12-07, 202회).
         self.tiers = [
-            OperatorAgent(model=claude_model, timeout_s=timeout_s, api_provider='anthropic'),
+            OperatorAgent(model=claude_model, timeout_s=timeout_s, api_provider=CLAUDE_CODE),
             OperatorAgent(
                 model=env_value('SAMBA_REPAIR_CODEX_MODEL') or '',
                 timeout_s=timeout_s,

@@ -114,9 +114,27 @@ def test_operator_is_not_touched_by_repair_policy(monkeypatch, tmp_path):
     monkeypatch.setattr('samba_agent.repair.tiers.env_value', lambda name: 'gpt-6.1-sol')
     operator = TieredOperator(root=tmp_path, timeout_s=60, claude_model='claude-opus-5-5')
     assert [(t.api_provider, t.model) for t in operator.tiers] == [
-        ('anthropic', 'claude-opus-5-5'),
+        ('claude_code', 'claude-opus-5-5'),
         ('codex_sdk', 'gpt-6.1-sol'),
     ]
+
+
+def test_operator_first_tier_uses_claude_code_without_api_key(monkeypatch, tmp_path):
+    # API 키가 없어도 1차 Claude Code 판단이 건너뛰어지지 않아야 한다(2026-12-07 credential_blocked 202회)
+    from samba_agent.operator.agent import Verdict
+
+    monkeypatch.setattr('samba_agent.repair.tiers.env_value', lambda name: '')
+    monkeypatch.setattr('samba_agent.repair.api.env_value', lambda name: '')
+    operator = TieredOperator(root=tmp_path, timeout_s=60, claude_model='claude-opus-5-5')
+    seen = []
+    for tier in operator.tiers:
+        tier.judge = lambda _t=tier, **kw: (seen.append(_t.api_provider), Verdict('retry', 'ok'))[1]
+    verdict = operator.judge(call=None, ctx={})
+    assert verdict.action == 'retry'
+    assert seen == ['claude_code']
+    assert 'credential_blocked' not in (tmp_path / 'logs' / 'repair-tiers.jsonl').read_text(
+        encoding='utf-8'
+    )
 
 
 def test_gift_screen_repair_is_pinned():

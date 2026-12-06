@@ -150,12 +150,19 @@ class OperatorAgent:
             )
             return text('기록했다. 끝내라.')
 
-        if self.api_provider:
+        # claude_code 는 아래 Claude Code(claude_agent_sdk) 경로다 — 직접 API 호출이 아니다
+        if self.api_provider and self.api_provider != 'claude_code':
             from samba_agent.repair.api import run_api_loop
 
-            await run_api_loop(self.api_provider, self.model, prompt, SYSTEM_PROMPT,
-                               [run_js, decide], self.max_turns,
-                               lambda: state.verdict is not None)
+            await run_api_loop(
+                self.api_provider,
+                self.model,
+                prompt,
+                SYSTEM_PROMPT,
+                [run_js, decide],
+                self.max_turns,
+                lambda: state.verdict is not None,
+            )
             return
 
         server = create_sdk_mcp_server(name='operator', version='1.0.0', tools=[run_js, decide])
