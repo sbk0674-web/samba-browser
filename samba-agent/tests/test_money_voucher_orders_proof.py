@@ -57,6 +57,6 @@ def test_이상_응답은_None() -> None:
 
 
 def test_js_는_읽기만_하고_구매_프로필로_연다() -> None:
-    js = redeem._ORDERS_PROOF_JS
+    js = redeem.buy._js(redeem._ORDERS_PROOF_JS, URL=redeem.buy.VOUCHER_LIST_URL, BUYER=redeem.BUYER)
     assert json.dumps(redeem.BUYER) in js
     assert 'page.click' not in js and 'page.type' not in js

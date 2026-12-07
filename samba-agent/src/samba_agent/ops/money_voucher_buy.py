@@ -37,9 +37,12 @@ from typing import Any
 
 import httpx
 
+from samba_agent.agents.base import PAGE_DIALOGS_KEY, split_page_dialogs
 from samba_agent.agents.payer import _LOTTECARD_CODE_JS, _LOTTECARD_DONE_JS, DECLINED_MARKERS
 from samba_agent.bridge.client import BridgeClient, BridgeError
 from samba_agent.ops.masking import mask_text
+from samba_agent.ops.money_voucher_purchase_limit import is_purchase_limit_dialog
+from samba_agent.ops.money_voucher_selection import product_for
 from samba_agent.ops.source_audit import ordered_at
 
 log = logging.getLogger(__name__)
@@ -52,6 +55,13 @@ PRODUCT_URL = 'https://www.musinsa.com/products/4762611'
 PRODUCT_NAME = '무신사머니 7만원 상품권'
 PROFILE = 'edelvise06'
 AMOUNT_KRW = 70_000
+
+
+def selected_product(amount: int, buyer: str) -> tuple[str, str]:
+    product = product_for(amount)
+    if product is None or not isinstance(buyer, str) or not buyer.strip():
+        raise ValueError('상품권 금액 또는 구매 계정이 올바르지 않음')
+    return product
 WINDOW = 'money-topup'
 LANE = 'money-topup'
 SLACK_CHANNEL = 'samba-wave'
@@ -163,20 +173,22 @@ class OrderForm:
     card_pay_on: bool | None = None
 
 
-def parse_order_form(url: str, tree: str, text: str) -> OrderForm:
+def parse_order_form(
+    url: str, tree: str, text: str, *, product_name: str = PRODUCT_NAME, amount_krw: int = AMOUNT_KRW
+) -> OrderForm:
     """주문서 요소 목록(tree)·본문(text) → OrderForm."""
     f = OrderForm(url=url)
     flat = re.sub(r'\s+', ' ', text)
-    m = re.search(re.escape(PRODUCT_NAME) + r'\s*(?:[^\d원]{0,20}?)([\d,]{4,})\s*원', flat)
-    f.product_found = PRODUCT_NAME in flat
+    m = re.search(re.escape(product_name) + r'\s*(?:[^\d원]{0,20}?)([\d,]{4,})\s*원', flat)
+    f.product_found = product_name in flat
     f.amount = _won(m.group(1)) if m else None
-    q = re.search(re.escape(PRODUCT_NAME) + r'.{0,60}?(?:수량\s*:?\s*(\d+)|(\d+)\s*개)', flat)
+    q = re.search(re.escape(product_name) + r'.{0,60}?(?:수량\s*:?\s*(\d+)|(\d+)\s*개)', flat)
     if q:
         f.qty = int(q.group(1) or q.group(2))
         f.qty_basis = '주문서 수량 표시'
     b = re.search(r'button "([\d,]+)원 결제하기"', tree)
     f.pay_button_amount = _won(b.group(1)) if b else None
-    if f.qty is None and f.amount == AMOUNT_KRW and f.pay_button_amount == AMOUNT_KRW:
+    if f.qty is None and f.amount == amount_krw and f.pay_button_amount == amount_krw:
         # 주문서에 수량 칸이 없다 — 단가 = 결제 총액이면 1장
         f.qty = 1
         f.qty_basis = '수량 표시 없음 — 단가와 결제 총액이 같아 1장'
@@ -190,19 +202,21 @@ def parse_order_form(url: str, tree: str, text: str) -> OrderForm:
     return f
 
 
-def check_order_form(f: OrderForm, *, need_card: bool = True) -> list[str]:
+def check_order_form(
+    f: OrderForm, *, need_card: bool = True, amount_krw: int = AMOUNT_KRW, product_name: str = PRODUCT_NAME
+) -> list[str]:
     """주문서 검증 — 하나라도 다르면 사유 목록(비었으면 통과)."""
     bad: list[str] = []
     if not f.url.startswith('https://www.musinsa.com/'):
         bad.append(f'주문서 주소가 무신사가 아님({f.url[:60]})')
     if not f.product_found:
-        bad.append(f'상품명 "{PRODUCT_NAME}" 없음')
-    if f.amount != AMOUNT_KRW:
-        bad.append(f'상품 금액 {f.amount} ≠ {AMOUNT_KRW}')
+        bad.append(f'상품명 "{product_name}" 없음')
+    if f.amount != amount_krw:
+        bad.append(f'상품 금액 {f.amount} ≠ {amount_krw}')
     if f.qty != 1:
         bad.append(f'수량 {f.qty} ≠ 1')
-    if f.pay_button_amount != AMOUNT_KRW:
-        bad.append(f'결제하기 버튼 금액 {f.pay_button_amount} ≠ {AMOUNT_KRW}')
+    if f.pay_button_amount != amount_krw:
+        bad.append(f'결제하기 버튼 금액 {f.pay_button_amount} ≠ {amount_krw}')
     if need_card:
         if f.card_pay_on is not True:
             bad.append('카드 결제가 선택되지 않음')
@@ -320,7 +334,10 @@ def popup_refusals(popups: Iterable[dict[str, Any]], warn: Iterable[str]) -> lis
 _SAME_FIELDS = ('amount', 'qty', 'pay_button_amount', 'card', 'installment', 'send_via')
 
 
-def same_checkout_problems(validated: OrderForm, tab: str | None, snap: dict[str, Any]) -> list[str]:
+def same_checkout_problems(
+    validated: OrderForm, tab: str | None, snap: dict[str, Any], *,
+    product_name: str = PRODUCT_NAME, amount_krw: int = AMOUNT_KRW,
+) -> list[str]:
     """헥토 창을 닫은 뒤 같은 주문서 탭을 다시 읽은 결과(snap)가 처음 검증한 주문서와 같은가.
 
     비었으면 같은 탭으로 결제하기를 다시 눌러도 된다. 하나라도 있으면 상태가 불확실 — 다시 누르지 않는다.
@@ -335,10 +352,13 @@ def same_checkout_problems(validated: OrderForm, tab: str | None, snap: dict[str
     pops = [p for p in snap.get('popups') or [] if isinstance(p, dict)]
     if pops:
         bad.append(f'결제창 {len(pops)}개가 아직 열려 있음')
-    now = parse_order_form(str(snap.get('url') or ''), str(snap.get('tree') or ''), str(snap.get('text') or ''))
+    now = parse_order_form(
+        str(snap.get('url') or ''), str(snap.get('tree') or ''), str(snap.get('text') or ''),
+        product_name=product_name, amount_krw=amount_krw,
+    )
     if now.url != validated.url:
         bad.append('주문서 주소가 바뀜')
-    bad += check_order_form(now)
+    bad += check_order_form(now, product_name=product_name, amount_krw=amount_krw)
     bad += required_input_problems(now)
     for name in _SAME_FIELDS:
         old, new = getattr(validated, name), getattr(now, name)
@@ -483,16 +503,20 @@ def _settings() -> Any:
 
 
 def _json(raw: str) -> dict[str, Any]:
+    raw, dialogs = split_page_dialogs(raw)
     try:
         v = json.loads(raw)
-        return v if isinstance(v, dict) else {}
     except ValueError:
         m = re.search(r'\{.*\}', raw, re.DOTALL)
         try:
             v = json.loads(m.group(0)) if m else {}
-            return v if isinstance(v, dict) else {}
         except ValueError:
             return {}
+    if not isinstance(v, dict):
+        return {}
+    if dialogs:
+        v[PAGE_DIALOGS_KEY] = dialogs
+    return v
 
 
 def _json_list(raw: str) -> list[dict[str, Any]]:
@@ -686,6 +710,14 @@ const b = tr.match(/^\[(\d+)\] button "선물하기 \(회원 전용\)"/m)
 if (!b) return JSON.stringify({ok:false, tab:id, why:'선물하기 (회원 전용) 버튼 없음'})
 await page.click(parseInt(b[1]))
 for (let i = 0; i < 15; i++) { await sleep(1000); if (/\/order\/order-form/.test(String(await page.url()))) break }
+if (!/\/order\/order-form/.test(String(await page.url()))) {
+  let dialog = ''
+  try {
+    const raw = String((await page.get({selector:'[role="dialog"],[role="alertdialog"],[aria-modal="true"]'})).tree||'')
+    dialog = (raw.split('PAGE TEXT:')[1] || raw).replace(/\s+/g, ' ').slice(0, 500)
+  } catch(e) {}
+  return JSON.stringify({ok:false, tab:id, why:'주문서 미진입', product_dialog:dialog})
+}
 try { await page.waitFor('결제 수단', 8000) } catch(e) {}
 return JSON.stringify({ok:true, tab:id, url: String(await page.url())})
 '''
@@ -846,7 +878,7 @@ const url = String(await page.url())
 const tx = (String((await page.get({})).tree||'').split('PAGE TEXT:')[1]||'').replace(/\s+/g, ' ')
 const no = (url.match(/(20\d{16})/) || tx.match(/주문\s*번호\s*:?\s*(20\d{16})/) || [])[1] || null
 const done = /\/order\/(result|complete)/.test(url) || /주문(이)? ?완료|선물을 보냈어요|결제가 완료/.test(tx)
-return JSON.stringify({url, done, no, amount70: /70,000\s*원/.test(tx)})
+return JSON.stringify({url, done, no, amount70: tx.includes(__AMOUNT__ + '원')})
 '''
 
 _VOUCHER_LIST_JS = r'''
@@ -1099,6 +1131,10 @@ class Runner:
     notify: Notifier
     state_path: Path
     run: dict[str, Any]
+    product_url: str = PRODUCT_URL
+    product_name: str = PRODUCT_NAME
+    profile: str = PROFILE
+    amount_krw: int = AMOUNT_KRW
     tab: str | None = None
     summary: dict[str, Any] = field(default_factory=dict)
     recipient_name: str | None = None
@@ -1176,9 +1212,18 @@ class Runner:
 
     # ─ 2. 주문서 ─
     def open_checkout(self) -> OrderForm:
-        r = self.js(_js(_OPEN_JS, URL=PRODUCT_URL, PROFILE=PROFILE))
+        r = self.js(_js(_OPEN_JS, URL=self.product_url, PROFILE=self.profile))
         self.tab = r.get('tab') or self.tab
+        dialogs = r.get(PAGE_DIALOGS_KEY)
+        messages = list(dialogs) if isinstance(dialogs, list) else []
+        if r.get('ok') is False and isinstance(r.get('product_dialog'), str):
+            messages.append(r['product_dialog'])
+        if any(is_purchase_limit_dialog(message, source='product_dialog') for message in messages):
+            self.summary['product_purchase_limit'] = True
+            raise Abort('상품 구매 수량 한도 초과 — 결제 시작 전 중단')
         if not r.get('ok'):
+            if isinstance(r.get('product_dialog'), str) and r['product_dialog'].strip():
+                self.summary['product_dialog'] = mask_text(r['product_dialog'])[:200]
             raise Abort(f'상품 페이지: {r.get("why") or "알 수 없음"}')
         want = SEND_VIA[self.send_via] if self.send_via else None
         f = self.js(
@@ -1188,7 +1233,10 @@ class Runner:
             if f.get('seen'):
                 self.summary['form_seen'] = f.get('seen')
             raise Abort(f'주문서: {f.get("why") or "알 수 없음"}')
-        form = parse_order_form(str(f.get('url') or ''), str(f.get('tree') or ''), str(f.get('text') or ''))
+        form = parse_order_form(
+            str(f.get('url') or ''), str(f.get('tree') or ''), str(f.get('text') or ''),
+            product_name=self.product_name, amount_krw=self.amount_krw,
+        )
         self.summary.update(
             send_via=form.send_via,
             send_via_label=SEND_VIA.get(form.send_via or '', None),
@@ -1202,7 +1250,7 @@ class Runner:
             agree_text=bool(f.get('agree')),
             agree_clicked=f.get('notes') or [],
         )
-        bad = check_order_form(form)
+        bad = check_order_form(form, amount_krw=self.amount_krw, product_name=self.product_name)
         if bad:
             raise Abort('주문서 검증 실패: ' + '; '.join(bad))
         if self.send_via and form.send_via != self.send_via:
@@ -1214,7 +1262,7 @@ class Runner:
 
     # ─ 3. 결제하기 → 팝업 분류 ─
     def click_pay_and_classify(self) -> tuple[str, list[dict[str, Any]], list[str]]:
-        r = self.js(_js(_PAY_CLICK_JS, TAB=self.tab, AMOUNT=AMOUNT_KRW))
+        r = self.js(_js(_PAY_CLICK_JS, TAB=self.tab, AMOUNT=self.amount_krw))
         if not r.get('ok'):
             raise Abort(f'결제하기: {r.get("why")}')
         deadline = time.monotonic() + POPUP_WAIT_S
@@ -1248,7 +1296,9 @@ class Runner:
             snap = self.js(_js(_RECHECK_JS, TAB=self.tab))
         except BridgeError as e:
             raise Abort(f'주문서 다시 확인 실패(상태 모름): {type(e).__name__}') from e
-        bad = same_checkout_problems(validated, self.tab, snap)
+        bad = same_checkout_problems(
+            validated, self.tab, snap, product_name=self.product_name, amount_krw=self.amount_krw
+        )
         if bad:
             raise Abort('같은 주문서 재확인 실패 — 다시 누르지 않음: ' + mask_text('; '.join(bad))[:200])
 
@@ -1306,7 +1356,7 @@ class Runner:
     # ─ 결과 모를 때 ─
     def read_voucher_orders(self) -> list[str] | None:
         try:
-            r = self.js(_js(_VOUCHER_LIST_JS, URL=VOUCHER_LIST_URL, PROFILE=PROFILE))
+            r = self.js(_js(_VOUCHER_LIST_JS, URL=VOUCHER_LIST_URL, PROFILE=self.profile))
         except BridgeError:
             return None
         if not r.get('ok'):
@@ -1317,7 +1367,7 @@ class Runner:
         end = time.monotonic() + seconds
         while True:
             try:
-                d = self.js(_js(_DONE_CHECK_JS, TAB=self.tab))
+                d = self.js(_js(_DONE_CHECK_JS, TAB=self.tab, AMOUNT=f'{self.amount_krw:,}'))
             except BridgeError:
                 d = {}
             if d.get('done'):
@@ -1390,7 +1440,7 @@ class Runner:
         )
         args: dict[str, Any] = {
             'provider': 'lottecard',
-            'amountKrw': AMOUNT_KRW,
+            'amountKrw': self.amount_krw,
             'merchant': '무신사',
             'methodLabel': '카드 결제/롯데카드(로카페이)',
             'code': code,
@@ -1604,10 +1654,10 @@ class Runner:
                 return self.finish_by_history(
                     self.run.get('baseline'), self.run_since(), '완료 화면 번호 없음'
                 )
-        self.summary.update(order_no=no, amount_seen=bool(done.get('amount70')))
+        self.summary.update(order_no=no, amount_seen=bool(done.get('amount_seen', done.get('amount70'))))
         result = R_SUCCESS
         self.save(result=result, order_no=no, step='done')
-        self.notify.post(f'완료 ✅ 주문 {no or "번호 확인 못 함"} · 70,000원')
+        self.notify.post(f'완료 ✅ 주문 {no or "번호 확인 못 함"} · {self.amount_krw:,}원')
         return result
 
     def run_since(self) -> datetime:
@@ -1631,6 +1681,8 @@ def _new_run(stage: str) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description='무신사머니 7만원 상품권 1장 — edelvise06·롯데카드 로카페이')
     ap.add_argument('--stage', required=True, choices=('checkout', 'popup', 'pay'))
+    ap.add_argument('--amount', type=int, default=AMOUNT_KRW, help='상품권 액면 금액')
+    ap.add_argument('--buyer', default=PROFILE, help='상품권 구매 계정')
     ap.add_argument('--send-via', choices=tuple(SEND_VIA), default=None)
     ap.add_argument(
         '--recipient-name', default=None, help=f'받는 분 이름(세 방식 모두 필수, 없으면 환경변수 {ENV_RECIPIENT_NAME})'
@@ -1674,6 +1726,14 @@ def main(argv: list[str] | None = None) -> int:
         help='채우기 내부용: 승인 시작 전 요청 폰 연결 안 됨 거절이면 사람 입력 대기 없이 결제창을 닫고 주문내역으로 판정',
     )
     a = ap.parse_args(argv)
+    try:
+        product_name, product_url = selected_product(a.amount, a.buyer)
+    except ValueError as exc:
+        print(json.dumps({'result': R_ABORT, 'reason': str(exc)}, ensure_ascii=False))
+        return 2
+    if a.stage == 'pay' and (a.amount != AMOUNT_KRW or a.buyer != PROFILE) and not a.attempt_id:
+        print(json.dumps({'result': R_ABORT, 'reason': '다른 금액·구매 계정에는 결제 시도 장부가 필요함'}, ensure_ascii=False))
+        return 2
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
 
     state_path = Path(a.state)
@@ -1682,7 +1742,8 @@ def main(argv: list[str] | None = None) -> int:
         run['attempt_id'] = a.attempt_id
         run['target_account'] = a.target_account
         run['attempt_slot'] = a.attempt_slot
-        run['amount'] = AMOUNT_KRW
+        run['amount'] = a.amount
+        run['buyer'] = a.buyer
     run['send_via_opt'] = a.send_via
     run['card'] = a.card
     run['vault_provider'] = a.vault_provider
@@ -1693,6 +1754,8 @@ def main(argv: list[str] | None = None) -> int:
         'run_id': run['run_id'],
         'card': a.card,
         'vault_provider': a.vault_provider,
+        'amount': a.amount,
+        'buyer': a.buyer,
     }
     if a.dry_run_digits is not None:
         summary['dry_run_digits'] = a.dry_run_digits
@@ -1720,6 +1783,10 @@ def main(argv: list[str] | None = None) -> int:
         notify,
         state_path,
         run,
+        product_url=product_url,
+        product_name=product_name,
+        profile=a.buyer,
+        amount_krw=a.amount,
         summary=summary,
         recipient_name=(a.recipient_name or os.environ.get(ENV_RECIPIENT_NAME) or '').strip() or None,
         recipient_phone=re.sub(r'\D', '', a.recipient_phone or os.environ.get(ENV_RECIPIENT_PHONE) or '') or None,
@@ -1751,7 +1818,7 @@ def main(argv: list[str] | None = None) -> int:
             r.stop_lcac = force_stop_lcac
             r.resolve_transport = _make_transport_resolver(r)
         guard.open()
-        notify.post(f'시작 — 단계 {a.stage}, edelvise06, 최대 {r.max_retries}회')
+        notify.post(f'시작 — 단계 {a.stage}, {a.buyer}, 최대 {r.max_retries}회')
         if a.stage == 'checkout':
             r.save(attempts=1, step='checkout')
             r.open_checkout()

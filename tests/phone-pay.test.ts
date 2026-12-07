@@ -36,6 +36,7 @@ import {
 import { createPayTool, PAY_TOOL_NAME, PHONE_TOOL_NAMES } from '../src/main/agent/tools-phone'
 import { SAMBA_TOOL_NAMES } from '../src/main/agent/tools'
 import { keypadFromUiTree } from '../src/main/phone/pay-secret'
+import { runLotteArs } from '../src/main/phone/ars-flow'
 
 // 사용자가 설정에 적어 넣은 상한(테스트용 값). 기본값은 둘 다 없음(0)이다
 import type { PhoneElement, PhoneScreen } from '../src/shared/phone-snapshot'
@@ -514,6 +515,57 @@ describe('롯데카드 앱카드(lottecard)', () => {
     password,
     done
   ]
+
+  it('10만원 이상 무신사 결제에서 ARS를 처리하고 기존 승인 확인을 이어간다', async () => {
+    const ars = screen(LC.packageName, [el(31, 'ARS인증', { clickable: false }), el(32, 'ARS 전화요청')])
+    const h = harness({ screens: [lcHome(0), lcHome(1), codeIntro, codeKeypad, codeKeypad, password, ars, done, done] })
+    withCodeKeypad(h)
+    h.deps.handleLotteArs = vi.fn(async () => true)
+    const r = await runPayApproval(h.deps, request({ provider: 'lottecard', amountKrw: 300_000,
+      merchant: '무신사', siteHost: 'sps.lottecard.co.kr', code: '7826101', vaultProvider: 'other' }))
+    expect(h.deps.handleLotteArs).toHaveBeenCalledTimes(1)
+    expect(r).toEqual({ ok: true })
+  })
+
+  it('ARS 입력에 실패하면 성공 처리하지 않는다', async () => {
+    const ars = screen(LC.packageName, [el(31, 'ARS인증', { clickable: false }), el(32, 'ARS 전화요청')])
+    const h = harness({ screens: [lcHome(0), lcHome(1), codeIntro, codeKeypad, codeKeypad, password, ars, done] })
+    withCodeKeypad(h)
+    h.deps.handleLotteArs = vi.fn(async () => false)
+    const r = await runPayApproval(h.deps, request({ provider: 'lottecard', amountKrw: 300_000,
+      merchant: '무신사', code: '7826101', vaultProvider: 'other' }))
+    expect(r).toMatchObject({ ok: false, reason: 'verify-failed' })
+  })
+
+  it('전화 자막 처리기가 완료되면 기존 폰 승인 성공까지 이어진다', async () => {
+    const ars = screen(LC.packageName, [el(31, 'ARS인증', { clickable: false }), el(32, 'ARS 전화요청')])
+    const caller = el(40, '롯데카드', { clickable: false })
+    const h = harness({ screens: [lcHome(0), lcHome(1), codeIntro, codeKeypad, codeKeypad, password,
+      ars, ars,
+      screen('phone', [caller, el(41, '통화 어시스트')]),
+      screen('phone', [caller, el(42, '텍스트 통화, 버튼')]),
+      screen('phone', [caller, el(43, '2 7번호를 전화기에 입력해 주세요.', { clickable: false }), el(44, '키패드 열기')]),
+      screen('phone', [caller, el(45, '2\nA,B,C'), el(46, '7\nP,Q,R,S')]), done, done] })
+    withCodeKeypad(h)
+    h.deps.handleLotteArs = async (serial) => runLotteArs({
+      screen: () => h.deps.phones.screen(serial), tap: (point) => h.deps.phones.tap(serial, point.x, point.y),
+      ringing: async () => true, answer: async () => true, active: async () => true, sleep: async () => {}
+    })
+    const result = await runPayApproval(h.deps, request({ provider: 'lottecard', amountKrw: 300_000,
+      merchant: '무신사', code: '7826101', vaultProvider: 'other' }))
+    expect(result).toEqual({ ok: true })
+    expect(h.taps.slice(-2)).toEqual([[SERIAL, 100, 4530], [SERIAL, 100, 4630]])
+  })
+
+  it('7만원권 기존 결제는 ARS 처리기를 호출하지 않는다', async () => {
+    const h = harness({ screens: skypassScreens() })
+    withCodeKeypad(h)
+    h.deps.handleLotteArs = vi.fn(async () => true)
+    const result = await runPayApproval(h.deps, request({ provider: 'lottecard', amountKrw: 70_000,
+      merchant: '무신사', code: '7826101', vaultProvider: 'other' }))
+    expect(h.deps.handleLotteArs).not.toHaveBeenCalled()
+    expect(result).toEqual({ ok: true })
+  })
 
   it('a) vaultProvider=other 면 SKYPASS 로 쓸어 고르고 금고 결제 수단 other 로 비밀번호를 누른다', async () => {
     const h = harness({ screens: skypassScreens() })

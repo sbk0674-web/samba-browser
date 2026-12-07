@@ -793,6 +793,8 @@ export interface PayRunDeps {
       ms?: number
     ) => Promise<void>
   }
+  /** 무신사 고액권의 롯데카드 ARS 단계를 처리한다. 인증번호는 반환하지 않는다. */
+  handleLotteArs?: (serial: string) => Promise<boolean>
   /** 딥링크로 결제 앱을 앞으로 부른다(배선부가 am start 로 채운다) */
   launchApp: (serial: string, deepLink: string) => Promise<void>
   /**
@@ -1034,6 +1036,7 @@ export async function runPayApproval(deps: PayRunDeps, req: PayRequest): Promise
   let unlockTried = false
   let unlockedAt = -1
   let screen: PhoneScreen | null = null
+  let arsHandled = false
   // 누를 것이 없던 횟수. 몇 번 이어지면 알림창의 결제 요청 알림을 눌러 본다(실행당 한 번)
   let idlePolls = 0
   // 결제 앱 안에서 고를 카드(이름 일부). 지정이 없거나 그 앱이 카드 바꾸기를 지원하지 않으면 건드리지 않는다
@@ -1061,6 +1064,15 @@ export async function runPayApproval(deps: PayRunDeps, req: PayRequest): Promise
 
   for (let i = 0; i < MAX_PAY_STEPS && state !== 'done'; i++) {
     screen = await deps.phones.screen(req.serial)
+    if (req.provider === 'lottecard' && req.amountKrw >= 100_000 && req.merchant === '무신사' &&
+        passwordTried && !arsHandled && hasText(screen, /^ARS인증$/) &&
+        hasText(screen, /ARS\s*전화요청/)) {
+      if (!deps.handleLotteArs || !(await deps.handleLotteArs(req.serial))) return fail('verify-failed', screen)
+      arsHandled = true
+      i = -1 // ARS 뒤에 기존 완료 화면을 기다릴 기회를 다시 준다
+      await sleep(PAY_POLL_MS)
+      continue
+    }
     const next = nextPayState(state, screen, spec)
     state = next.state
     // 숫자코드 화면(롯데카드 로카페이): 자리 표시 동그라미(circle_password_btn)가 비밀 입력칸으로 잡혀 password 로

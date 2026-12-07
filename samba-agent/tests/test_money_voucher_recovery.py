@@ -237,6 +237,44 @@ def test_ledger_begin_writes_before_pay_and_blocks_second_open_attempt(tmp_path:
     assert b['attempt_id'] != a['attempt_id']
 
 
+def test_ledger_preserves_buyer_and_amount_for_recovery(tmp_path: Path):
+    ledger = Env(tmp_path).ledger()
+    attempt = ledger.begin(account='edelvise06', buyer='buyer-b', amount=500_000)
+    assert attempt['buyer'] == 'buyer-b' and attempt['amount'] == 500_000
+    assert ledger.get(attempt['attempt_id'])['buyer'] == 'buyer-b'
+
+
+def test_owned_requires_purchase_amount_and_buyer_to_match_attempt(tmp_path: Path):
+    env = Env(tmp_path)
+    recovery = env.recovery(FakeReg([HIST], BALS))
+    attempt = _att(amount=500_000, buyer='buyer-b')
+    run = _run('R1', amount=500_000, buyer='buyer-b', attempt_id='A1')
+    window = (datetime.fromisoformat(CREATED), datetime.fromisoformat(CLICK))
+    assert recovery._owned(run, attempt, {'runs': []}, {'attempts': []}, window)[0]
+    assert not recovery._owned({**run, 'amount': 70_000}, attempt, {'runs': []}, {'attempts': []}, window)[0]
+    assert not recovery._owned({**run, 'buyer': 'other'}, attempt, {'runs': []}, {'attempts': []}, window)[0]
+
+
+def test_attempt_context_must_use_recorded_buyer_and_amount(tmp_path: Path):
+    env = Env(tmp_path)
+    registrar = r.Registrar(None)
+    recovery = env.recovery(registrar)
+    assert recovery._set_attempt_context(_att(amount=500_000, buyer='buyer-b'))
+    assert registrar.buyer == 'buyer-b' and registrar.amount == 500_000
+    assert not recovery._set_attempt_context(_att(amount=55_000, buyer='buyer-b'))
+    assert not recovery._set_attempt_context(_att(amount=500_000, buyer=''))
+
+
+def test_recovery_does_not_accept_wrong_amount_or_buyer(tmp_path: Path):
+    env = Env(tmp_path)
+    registrar = r.Registrar(None, buyer='buyer-b', amount=500_000)
+    recovery = env.recovery(registrar)
+    entry = _red(NEW, 'edelvise06', after=1_500_000, amount=500_000, buyer='buyer-b', history_verified=True)
+    assert recovery._is_success(entry, NEW, 'edelvise06')
+    assert not recovery._is_success({**entry, 'amount': 70_000}, NEW, 'edelvise06')
+    assert not recovery._is_success({**entry, 'buyer': 'other'}, NEW, 'edelvise06')
+
+
 def test_ledger_corrupt_file_is_error_not_empty(tmp_path: Path):
     env = Env(tmp_path)
     env.led_path.write_text('{깨짐', encoding='utf-8')

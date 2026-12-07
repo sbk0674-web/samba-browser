@@ -253,7 +253,9 @@ class Ledger:
                 return a
         return None
 
-    def begin(self, *, account: str, slot: str | None = None, amount: int = AMOUNT_KRW) -> dict[str, Any]:
+    def begin(
+        self, *, account: str, slot: str | None = None, amount: int = AMOUNT_KRW, buyer: str = redeem.BUYER
+    ) -> dict[str, Any]:
         """결제하기 '전에' 시도를 먼저 남긴다. 닫히지 않은 시도가 있으면 LedgerBusy(복구가 먼저 닫아야 한다)."""
         with self.locked():
             st = self.load()
@@ -267,6 +269,7 @@ class Ledger:
                 'attempt_id': f'{self.now().strftime("%Y%m%d%H%M%S")}-{uuid.uuid4().hex[:8]}',
                 'slot': slot or slot_id(self.now()),
                 'account': account,
+                'buyer': buyer,
                 'amount': amount,
                 'state': A_INTENT,
                 'created_kst': t,
@@ -447,6 +450,20 @@ class Recovery:
     alive: Callable[[int], bool] = pid_alive
 
     # ─ 보조 ─
+    def _set_attempt_context(self, att: dict[str, Any]) -> bool:
+        from samba_agent.ops.money_voucher_selection import product_for
+
+        buyer = att.get('buyer', redeem.BUYER)
+        amount = att.get('amount', AMOUNT_KRW)
+        if not isinstance(buyer, str) or not buyer.strip() or type(amount) is not int or product_for(amount) is None:
+            return False
+        if isinstance(self.reg, redeem.Registrar):
+            self.reg.buyer = buyer
+            self.reg.amount = amount
+        elif buyer != redeem.BUYER or amount != AMOUNT_KRW:
+            return False
+        return True
+
     def _say(self, text: str) -> None:
         if self.notify is not None:
             with contextlib.suppress(Exception):
@@ -552,6 +569,7 @@ class Recovery:
             known=known,
             now=now,
             owned=owned,
+            buyer=getattr(self.reg, 'buyer', redeem.BUYER),
         )
         if v.kind == V_NOT_PAID and backed is not None:
             # 창 안에 결제 실행 기록 없이 등록 장부·진행 기록에만 있는 주문 — 이 시도의 것일 수 있어 '미결제'로 덮지 않는다
@@ -617,9 +635,14 @@ class Recovery:
             return False, '결제하기를 누른 시각 기록이 없음'
         if not isinstance(run.get('baseline'), list):
             return False, '결제 전 주문내역(기준 목록) 기록이 없음'
-        if run.get('amount') != AMOUNT_KRW:
-            return False, f'실행 기록의 금액({run.get("amount")})이 {AMOUNT_KRW:,}원이 아니거나 없음'
+        expected_amount = att.get('amount') if att is not None else AMOUNT_KRW
+        from samba_agent.ops.money_voucher_selection import product_for
+
+        if type(expected_amount) is not int or product_for(expected_amount) is None or run.get('amount') != expected_amount:
+            return False, '실행 기록과 시도 장부의 상품권 금액이 다르거나 없음'
         if att is not None:
+            if run.get('buyer', redeem.BUYER) != att.get('buyer', redeem.BUYER):
+                return False, '실행 기록과 시도 장부의 구매 계정이 다름'
             if run.get('attempt_id') != att.get('attempt_id'):
                 return False, '실행 기록의 attempt_id 가 시도와 다름'
             if att.get('run_id') and att.get('run_id') != run.get('run_id'):
@@ -746,12 +769,16 @@ class Recovery:
         acc = e.get('account')
         if str(e.get('order_no') or '') != order_no or acc not in self.accounts or (account is not None and acc != account):
             return False
+        amount = getattr(self.reg, 'amount', AMOUNT_KRW)
+        buyer = getattr(self.reg, 'buyer', redeem.BUYER)
+        if e.get('amount', AMOUNT_KRW) != amount or e.get('buyer', redeem.BUYER) != buyer:
+            return False
         b, a = e.get('before'), e.get('after')
         return bool(
             e.get('submitted')
             and e.get('result') == redeem.R_REDEEMED
             and _valid_balance(b)
-            and (e['history_verified'] is True if 'history_verified' in e else _valid_balance(a) and int(a) - int(b) == AMOUNT_KRW)
+            and (e['history_verified'] is True if 'history_verified' in e else _valid_balance(a) and int(a) - int(b) == amount)
         )
 
     def _ensure_registered(self, account: str, order_no: str, rep: Report) -> str:
@@ -776,6 +803,7 @@ class Recovery:
         return self._verify_unknown_submit(account, order_no, pressed, intent, rep)
 
     def _register_now(self, account: str, order_no: str, rep: Report) -> str:
+        amount = getattr(self.reg, 'amount', AMOUNT_KRW)
         try:
             bal = self.reg.balance(account)
         except Exception as e:  # noqa: BLE001
@@ -784,22 +812,28 @@ class Recovery:
         if not _valid_balance(bal):
             rep.block(f'주문 {order_no}: {account} 잔액을 못 읽어 등록하지 않음')
             return 'blocked'
-        if int(bal) + AMOUNT_KRW > self.target_krw:
+        if int(bal) + amount > self.target_krw:
             rep.block(
-                f'주문 {order_no}: {account} 잔액 {int(bal):,}원에 7만원을 더하면 한도 {self.target_krw:,}원 초과 — 등록하지 않음'
+                f'주문 {order_no}: {account} 잔액 {int(bal):,}원에 {amount:,}원을 더하면 한도 {self.target_krw:,}원 초과 — 등록하지 않음'
             )
             return 'blocked'
-        res = self.redeem_link_fn(self.reg, account, order_no, state_path=self.redeem_state_path, notify=None)
+        kwargs: dict[str, Any] = {'state_path': self.redeem_state_path, 'notify': None}
+        if amount != AMOUNT_KRW:
+            kwargs['amount'] = amount
+        res = self.redeem_link_fn(self.reg, account, order_no, **kwargs)
         ok = (
             res.ok
             and _valid_balance(res.before)
-            and (res.history_verified or (_valid_balance(res.after) and int(res.after) - int(res.before) == AMOUNT_KRW))  # type: ignore[arg-type]
+            and (res.history_verified or (_valid_balance(res.after) and int(res.after) - int(res.before) == amount))  # type: ignore[arg-type]
         )
         if not ok:
             rep.block(f'주문 {order_no} 결제됨 — {account} 등록 {res.result}: {res.reason}')
             return 'blocked'
-        rep.actions.append(f'주문 {order_no} → {account} 등록 완료(+{AMOUNT_KRW:,}원)')
-        rep.new_registered.append({'order_no': order_no, 'account': account})
+        rep.actions.append(f'주문 {order_no} → {account} 등록 완료(+{amount:,}원)')
+        item = {'order_no': order_no, 'account': account}
+        if amount != AMOUNT_KRW:
+            item['amount'] = amount
+        rep.new_registered.append(item)
         return 'registered'
 
     def _verify_unknown_submit(
@@ -924,6 +958,9 @@ class Recovery:
             led_state = self.ledger.load()
 
         # 2) 이전 배포 실행 — 결과가 안 나온 pay 실행(날짜 무관, 시도 장부에 안 묶인 것)
+        if not self._set_attempt_context({'buyer': redeem.BUYER, 'amount': AMOUNT_KRW}):
+            rep.block('이전 결제의 구매 계정 설정 실패')
+            return
         for run in pay_state['runs']:
             if run.get('stage') != 'pay' or str(run.get('run_id')) in linked_runs:
                 continue
@@ -948,11 +985,17 @@ class Recovery:
             if att_of is None:
                 self._check_paid_registered(str(last['order_no']), None, red_state, rep)
             elif att_of.get('state') != A_REDEEMED and not reviewed_payment(att_of, last):
+                if not self._set_attempt_context(att_of):
+                    rep.block('마지막 결제의 구매 계정 또는 금액을 확인할 수 없음')
+                    return
                 self._check_paid_registered(str(last['order_no']), str(att_of.get('account')), red_state, rep)
 
         # 4) 등록 장부의 열린 의도(시도 장부에 없는 것) — 눌렀는지 모름
         red_state = load_strict(self.redeem_state_path, 'redeemed')
         for no, e in redeem.open_intents(red_state).items():
+            if not self._set_attempt_context(e):
+                rep.block(f'주문 {no}: 열린 등록 의도의 구매 계정 또는 금액을 확인할 수 없음')
+                return
             acc = str(e.get('account') or '')
             if acc not in self.accounts:
                 rep.block(f'주문 {no}: 열린 등록 의도의 계정을 모름')
@@ -962,6 +1005,9 @@ class Recovery:
 
     def _recover_attempt(self, att: dict[str, Any], rep: Report) -> None:
         aid = str(att['attempt_id'])
+        if not self._set_attempt_context(att):
+            rep.block(f'시도 {aid}: 구매 계정 또는 상품권 금액을 확인할 수 없음')
+            return
         pay_state = load_strict(self.buy_state_path, 'runs')
         red_state = load_strict(self.redeem_state_path, 'redeemed')
         led_state = self.ledger.load()

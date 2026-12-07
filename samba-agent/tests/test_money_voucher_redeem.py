@@ -521,6 +521,25 @@ def _link_redeem(tmp_path: Path, b: LinkBridge, account: str = 'edelvise06', **k
     )
 
 
+def test_link_redeem_checks_chosen_amount_and_records_it(tmp_path):
+    bridge = LinkBridge([1_000_000, 1_500_000])
+    reg = r.Registrar(bridge, amount=500_000)
+    result = r.redeem_link_once(reg, 'edelvise06', ORDER, amount=500_000,
+                                state_path=tmp_path / 'st.json', sleep=lambda _: None)
+    assert result.ok
+    assert r.load_state(tmp_path / 'st.json')['redeemed'][-1]['amount'] == 500_000
+    assert '무신사머니 50만원 상품권' in bridge.codes('const LINK =')[0]
+
+
+def test_link_redeem_does_not_exceed_balance_target(tmp_path):
+    bridge = LinkBridge([1_600_000])
+    reg = r.Registrar(bridge, amount=500_000)
+    result = r.redeem_link_once(reg, 'edelvise06', ORDER, amount=500_000,
+                                state_path=tmp_path / 'st.json', sleep=lambda _: None)
+    assert not result.ok
+    assert not bridge.codes('const LINK =')
+
+
 def test_voucher_link_reads_api_in_buyer_tab_and_closes_it():
     b = LinkBridge([])
     v = r.Registrar(b).voucher_link(ORDER)  # type: ignore[arg-type]

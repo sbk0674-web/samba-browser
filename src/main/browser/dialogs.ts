@@ -189,7 +189,8 @@ export function installDialogHandler(wc: WebContents, deps: DialogHandlerDeps): 
       `페이지 대화상자 ${type} ${describeDecision(decision, automation, context)}: ${message.slice(0, 60)} @ ${pageWhere(wc)}`
     )
     if (!decision.handle) return
-    if (automation) deps.onMessage(message)
+    // 브리지 전용 백그라운드 창도 자동으로 닫힌 경고를 호출자에게 전달한다.
+    if (automation || !context.userFacing) deps.onMessage(message)
     // CDP 로 처리해도 Electron 네이티브 상자는 남는다 — 지금 한 번, 상자가 막 뜬 직후 한 번 닫는다
     closeNativeDialogs(wc)
     setImmediate(() => closeNativeDialogs(wc))

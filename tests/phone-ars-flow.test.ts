@@ -1,0 +1,55 @@
+import { describe, expect, it } from 'vitest'
+import { runLotteArs } from '../src/main/phone/ars-flow'
+import type { PhoneElement, PhoneScreen } from '../src/shared/phone-snapshot'
+
+function node(id: number, text: string, clickable = false): PhoneElement {
+  return { id, text, clickable, className: 'Button', isSecret: false,
+    bounds: { l: id, t: id, r: id + 1, b: id + 1 }, center: { x: id, y: id } }
+}
+function screen(...elements: PhoneElement[]): PhoneScreen {
+  return { serial: 'phone', app: 'phone', width: 100, height: 100, elements }
+}
+
+describe('롯데카드 ARS', () => {
+  it('ARS 요청부터 전화·텍스트 통화·번호 입력을 한 번씩 진행한다', async () => {
+    const snapshots = [
+      screen(node(1, 'ARS인증'), node(2, 'ARS 전화요청', true)),
+      screen(node(3, '롯데카드'), node(4, '통화 어시스트', true)),
+      screen(node(3, '롯데카드'), node(5, '텍스트 통화, 버튼', true)),
+      screen(node(3, '롯데카드'), node(6, '2 7번호를 전화기에 입력해 주세요.'), node(7, '키패드 열기', true)),
+      screen(node(3, '롯데카드'), node(8, '2\nA,B,C', true), node(9, '7\nP,Q,R,S', true))
+    ]
+    const taps: number[] = []
+    let idx = 0
+    const ok = await runLotteArs({ screen: async () => snapshots[Math.min(idx++, snapshots.length - 1)],
+      tap: async (p) => { taps.push(p.x) }, ringing: async () => true,
+      answer: async () => true, active: async () => true, sleep: async () => {} })
+    expect(ok).toBe(true)
+    expect(taps).toEqual([2, 4, 5, 7, 8, 9])
+  })
+  it('롯데카드 통화가 확인되지 않으면 번호를 입력하지 않는다', async () => {
+    const taps: number[] = []
+    const ok = await runLotteArs({ screen: async () => screen(node(1, '다른 발신자'), node(2, '2 7번호를 전화기에 입력해 주세요.')),
+      tap: async (p) => { taps.push(p.x) }, ringing: async () => false,
+      answer: async () => false, active: async () => false, sleep: async () => {}, maxSteps: 2 })
+    expect(ok).toBe(false)
+    expect(taps).toEqual([])
+  })
+
+  it('키패드를 연 뒤 통화가 끝나면 숫자를 누르지 않는다', async () => {
+    const snapshots = [
+      screen(node(1, 'ARS인증'), node(2, 'ARS 전화요청', true)),
+      screen(node(3, '롯데카드'), node(4, '통화 어시스트', true)),
+      screen(node(3, '롯데카드'), node(5, '텍스트 통화, 버튼', true)),
+      screen(node(3, '롯데카드'), node(6, '2 7번호를 전화기에 입력해 주세요.'), node(7, '키패드 열기', true)),
+      screen(node(3, '롯데카드'), node(8, '2\nA,B,C', true), node(9, '7\nP,Q,R,S', true))
+    ]
+    const taps: number[] = []
+    let idx = 0
+    const ok = await runLotteArs({ screen: async () => snapshots[Math.min(idx++, snapshots.length - 1)],
+      tap: async (p) => { taps.push(p.x) }, ringing: async () => true, answer: async () => true,
+      active: async () => false, sleep: async () => {}, maxSteps: 8 })
+    expect(ok).toBe(false)
+    expect(taps).toEqual([2, 4, 5, 7])
+  })
+})

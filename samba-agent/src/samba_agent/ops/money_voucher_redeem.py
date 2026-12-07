@@ -319,12 +319,14 @@ def judge_balance(
 # ─── 상태 파일(쓴 번호 끝 4자리) ───
 
 
-def registration_result(sub: dict, before: int, after: int | None) -> tuple[bool, str]:
+def registration_result(
+    sub: dict, before: int, after: int | None, *, amount: int = AMOUNT_KRW
+) -> tuple[bool, str]:
     if sub.get('clicked') is not True or sub.get('history_verified') is not True:
-        return False, '대상 계정의 상품권 등록내역에서 번호·충전 7만원을 확인하지 못함'
+        return False, f'대상 계정의 상품권 등록내역에서 번호·충전 {amount:,}원을 확인하지 못함'
     if after is None:
-        return True, '상품권 등록내역 70,000원 확인 · 현재 잔액 조회 실패'
-    return True, f'상품권 등록내역 70,000원 확인 · 잔액 {before:,} → {after:,}원'
+        return True, f'상품권 등록내역 {amount:,}원 확인 · 현재 잔액 조회 실패'
+    return True, f'상품권 등록내역 {amount:,}원 확인 · 잔액 {before:,} → {after:,}원'
 
 
 def load_state(path: Path) -> dict[str, Any]:
@@ -622,6 +624,15 @@ async function historyVerified(profile, number) {
 }
 """
 
+
+def history_script(amount: int) -> str:
+    """등록내역에서 확인할 상품명과 액면을 구매한 금액권과 일치시킨다."""
+    from samba_agent.ops.money_voucher_selection import product_for
+
+    if product_for(amount) is None:
+        raise ValueError('지원하지 않는 상품권 금액')
+    return _HISTORY_JS.replace('7만원', f'{amount // 10_000}만원').replace('70,000', f'{amount:,}')
+
 # 번호 입력(엔터 없이) → 되읽어 같은지 확인 → 등록 → 대상 프로필 등록/내역 대조
 _SUBMIT_JS = r"""
 const TAB = __TAB__, NUM = __NUM__
@@ -706,7 +717,7 @@ return JSON.stringify({ok:true, clicked:true, confirm, tab:id, last4, history_ve
 
 # 주문내역 증명 읽기 — 구매 프로필로 새 탭을 열어(캐시 아님) 로그인·목록 문구·프로필을 관측한다. 읽기만 한다.
 _ORDERS_PROOF_JS = r"""
-const id = (String(await tabs.open({url:__URL__, profile:""" + json.dumps(BUYER) + r"""})).match(/tab (\S+)/)||[])[1]
+const id = (String(await tabs.open({url:__URL__, profile:__BUYER__})).match(/tab (\S+)/)||[])[1]
 if (!id) return JSON.stringify({ok:false})
 try {
   await tabs.switch(id)
@@ -738,6 +749,8 @@ class Registrar:
     """전용 창·레인 브릿지로 잔액 읽기·등록 화면 열기·등록."""
 
     bridge: BridgeClient
+    buyer: str = BUYER
+    amount: int = AMOUNT_KRW
 
     def js(self, code: str) -> dict[str, Any]:
         return buy._json(self.bridge.call('run_js', code=code).result)
@@ -757,14 +770,14 @@ class Registrar:
         return self.js(buy._js(_OPEN_FORM_JS, URL=MYPAGE_URL, PROFILE=account))
 
     def submit(self, tab: str, number: str, account: str) -> dict[str, Any]:
-        return self.js(buy._js(_HISTORY_JS + _SUBMIT_JS, TAB=tab, NUM=normalize(number), PROFILE=account))
+        return self.js(buy._js(history_script(self.amount) + _SUBMIT_JS, TAB=tab, NUM=normalize(number), PROFILE=account))
 
     # ─ 링크로 보내기 ─
     def voucher_link(self, order_no: str) -> VoucherLink:
         """구매 계정 프로필로 주문 상세를 열고 그 탭에서 주문 상세 API 를 받아 선물 링크를 꺼낸다. 탭은 닫는다."""
         if not ORDER_NO_RE.match(order_no):
             raise RedeemError(f'주문번호 꼴이 다름: {order_no}')
-        r = self.js(buy._js(_DETAIL_OPEN_JS, URL=ORDER_DETAIL_URL.format(no=order_no), PROFILE=BUYER))
+        r = self.js(buy._js(_DETAIL_OPEN_JS, URL=ORDER_DETAIL_URL.format(no=order_no), PROFILE=self.buyer))
         tab = str(r.get('tab') or '')
         try:
             if not r.get('ok'):
@@ -778,12 +791,12 @@ class Registrar:
                     self.bridge.call('close_tab', id=tab)
 
     def submit_link(self, link: VoucherLink, account: str) -> dict[str, Any]:
-        return self.js(buy._js(_HISTORY_JS + _LINK_SUBMIT_JS, LINK=link.url, PROFILE=account))
+        return self.js(buy._js(history_script(self.amount) + _LINK_SUBMIT_JS, LINK=link.url, PROFILE=account))
 
     def voucher_orders(self) -> list[str] | None:
         """구매 계정의 상품권 주문내역 번호들(못 읽으면 None) — 결과 모름 재판정용."""
         try:
-            r = self.js(buy._js(buy._VOUCHER_LIST_JS, URL=buy.VOUCHER_LIST_URL, PROFILE=BUYER))
+            r = self.js(buy._js(buy._VOUCHER_LIST_JS, URL=buy.VOUCHER_LIST_URL, PROFILE=self.buyer))
         except BridgeError:
             return None
         if not r.get('ok'):
@@ -797,7 +810,7 @@ class Registrar:
         - fresh: 이 호출이 새로 연 탭이 주문내역 주소에서 '주문 상세/내역 없음' 문구와 로그아웃 링크까지 보였을 때만 True.
         """
         try:
-            r = self.js(buy._js(_ORDERS_PROOF_JS, URL=buy.VOUCHER_LIST_URL))
+            r = self.js(buy._js(_ORDERS_PROOF_JS, URL=buy.VOUCHER_LIST_URL, BUYER=self.buyer))
         except BridgeError:
             return None
         nos = r.get('nos')
@@ -806,7 +819,7 @@ class Registrar:
         seen = r.get('profile')
         return {
             'nos': list(dict.fromkeys(nos)),
-            'account': BUYER if isinstance(seen, str) and seen == BUYER else None,
+            'account': self.buyer if isinstance(seen, str) and seen == self.buyer else None,
             'fresh': r.get('fresh') is True,
         }
 
@@ -974,10 +987,13 @@ def redeem_link_once(
     notify: buy.Notifier | None = None,
     sleep: Callable[[float], None] = time.sleep,
     link_tries: int = LINK_TRIES,
+    amount: int = AMOUNT_KRW,
 ) -> RedeemResult:
     """선물 링크 → 대상 계정 잔액 → 등록 → 해당 상품권 충전내역 대조 → 현재 잔액."""
     if account not in ACCOUNTS:
         return RedeemResult(False, R_FAIL, f'모르는 계정 {account}')
+    if getattr(reg, 'amount', AMOUNT_KRW) != amount:
+        return RedeemResult(False, R_FAIL, '구매 금액과 등록 확인 금액이 다름')
     if order_no in orders_from_state(load_state(state_path)):
         return RedeemResult(False, R_FAIL, f'주문 {order_no} 는 이미 등록을 눌러 봄 — 다시 하지 않음')
     try:
@@ -991,8 +1007,8 @@ def redeem_link_once(
     before = reg.balance(account)
     if before is None:
         return RedeemResult(False, R_FAIL, '등록 전 잔액을 못 읽음 — 등록하지 않음')
-    if before + AMOUNT_KRW > TARGET_KRW:
-        return RedeemResult(False, R_FAIL, '현재 잔액에 7만원을 더하면 목표 초과 — 결제된 상품권 등록 보류', before=before)
+    if before + amount > TARGET_KRW:
+        return RedeemResult(False, R_FAIL, f'현재 잔액에 {amount:,}원을 더하면 목표 초과 — 등록 보류', before=before)
     # 누르기 '전에' 의도를 먼저 남긴다 — 누른 직후 프로세스가 죽어도 '눌렀을 수 있음'이 장부에 남아 다시 제출하지 않는다.
     # 의도를 못 남기면(디스크 오류 등) 누르지 않는다(fail closed)
     try:
@@ -1007,6 +1023,8 @@ def redeem_link_once(
                 'submitted': False,
                 'result': R_ATTEMPT,
                 'before': before,
+                'amount': amount,
+                'buyer': getattr(reg, 'buyer', BUYER),
             },
         )
     except OSError as e:
@@ -1034,7 +1052,7 @@ def redeem_link_once(
             before=before,
         )
     after = read_balance_after(reg, account, before, sleep)
-    ok, why = registration_result(sub, before, after)
+    ok, why = registration_result(sub, before, after, amount=amount)
     msg = scrub(str(sub.get('msg') or ''))[:120]
     res = RedeemResult(
         ok,
@@ -1057,6 +1075,8 @@ def redeem_link_once(
         'history_verified': res.history_verified,
         'before': before,
         'after': after,
+        'amount': amount,
+        'buyer': getattr(reg, 'buyer', BUYER),
     }
     if last4_seen:
         entry['last4'] = last4_seen

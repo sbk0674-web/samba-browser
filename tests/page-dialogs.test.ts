@@ -238,7 +238,7 @@ describe('installDialogHandler', () => {
     expect(messages).toEqual(['선택한 상품이 없습니다.'])
   })
 
-  it('작업이 없어도 보고 있지 않은 탭의 alert 는 닫고, 도구 결과 안내는 남기지 않는다', async () => {
+  it('작업이 없어도 보고 있지 않은 탭의 alert 는 닫고 문구를 전달한다', async () => {
     const f = fakeWebContents()
     const messages: string[] = []
     installDialogHandler(f.wc, {
@@ -256,7 +256,7 @@ describe('installDialogHandler', () => {
     await flush()
     expect(f.commands.some((c) => c.method === 'Page.handleJavaScriptDialog')).toBe(true)
     expect(f.cancels()).toBeGreaterThan(0)
-    expect(messages).toEqual([])
+    expect(messages).toEqual(['선택한 상품이 없습니다.'])
   })
 
   it('사람이 보는 탭은 첫 alert 를 두고, 같은 문구가 되풀이되면 닫는다', async () => {

@@ -668,6 +668,17 @@ def test_pin_entered():
     assert not m.pin_entered([])
 
 
+def test_ars_approved_phone_then_presses_pc_complete(tmp_path: Path):
+    """폰 인증 성공 뒤에만 기존 PC 결제 완료와 주문 확인이 이어진다."""
+    events: list = []
+    bridge = DoneBridge(events, [('ARS 인증 완료', True)], done_after=1)
+    bridge.approve_reply = 'ok'
+    runner, _, _ = _pin_runner(tmp_path, bridge, amount_krw=300_000)
+    assert runner.pay_lottecard([], _since()) == m.R_SUCCESS
+    assert bridge.approve_args['amountKrw'] == 300_000
+    assert events.index('approve') < events.index('done_click') < events.index('done_check')
+
+
 def test_refused_after_pin_presses_done_until_complete(tmp_path: Path):
     ev: list = []
     b = DoneBridge(ev, PIN_STEPS, done_after=3)

@@ -40,6 +40,7 @@ import io
 import json
 import logging
 import os
+import sqlite3
 import sys
 import time
 from collections.abc import Callable
@@ -91,6 +92,23 @@ TERMINAL_DECLINE_WORDS = ('한도', '거절', '거부', '거래정지', '거래 
 
 
 # ───────────────────────── 순수 함수 ─────────────────────────
+
+
+def registered_musinsa_buyers(path: Path) -> list[str]:
+    """삼바브라우저에 저장된 무신사 계정의 이름만 읽는다."""
+    with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) as conn:
+        rows = conn.execute(
+            'SELECT a.label FROM accounts a JOIN sites s ON s.id=a.site_id '
+            'WHERE s.host = ? AND a.deleted_at IS NULL ORDER BY a.id',
+            ('musinsa.com',),
+        ).fetchall()
+    labels = [row[0] for row in rows if isinstance(row[0], str) and row[0].strip()]
+    if len(labels) != len(set(labels)):
+        raise ValueError('무신사 계정 이름이 중복됨')
+    if redeem.BUYER in labels:
+        labels.remove(redeem.BUYER)
+        labels.insert(0, redeem.BUYER)
+    return labels
 
 
 def count_for(balance: int | None, target: int = TARGET_KRW, amount: int = AMOUNT_KRW) -> int:
@@ -184,6 +202,16 @@ def classify_pay(summary: dict[str, Any]) -> str:
             return P_UNKNOWN
         return P_NOT_PAID
     return P_UNKNOWN  # 확인불가·결과 없음·모르는 값
+
+
+def product_limit_before_payment(summary: dict[str, Any]) -> bool:
+    """상품 화면에서 구매 제한이 확인되고 결제를 시작하지 않은 경우만 전환한다."""
+    return (
+        summary.get('result') == buy.R_ABORT
+        and summary.get('product_purchase_limit') is True
+        and summary.get('last_step') == 'checkout'
+        and not summary.get('order_no')
+    )
 
 
 def failure_detail(summary: dict[str, Any]) -> dict[str, Any]:
@@ -288,6 +316,8 @@ def verify_slot_first_force(
     if not hits:
         return False, f'주문 {order_no} 의 상품권 등록 기록 없음'
     e = hits[-1]
+    if e.get('amount', AMOUNT_KRW) != last.get('amount', AMOUNT_KRW) or e.get('buyer', redeem.BUYER) != last.get('buyer', redeem.BUYER):
+        return False, f'주문 {order_no} 구매 금액 또는 구매 계정이 등록 기록과 다름'
     if e.get('result') == redeem.R_MISMATCH and e.get('account') == last.get('target_account') and any(
         rec.reviewed_payment(att, last) for att in attempts
     ):
@@ -299,8 +329,9 @@ def verify_slot_first_force(
             return True, f'주문 {order_no} 대상 계정 상품권 등록내역 확인'
         return False, f'주문 {order_no} 대상 계정 등록내역 대조 실패'
     b, a = e.get('before'), e.get('after')
-    if not (valid_balance(b) and valid_balance(a) and int(a) - int(b) == AMOUNT_KRW):  # type: ignore[arg-type]
-        return False, f'주문 {order_no} 등록 전후 잔액이 7만원 증가로 확인되지 않음'
+    amount = last.get('amount', AMOUNT_KRW)
+    if type(amount) is not int or not (valid_balance(b) and valid_balance(a) and int(a) - int(b) == amount):  # type: ignore[arg-type]
+        return False, f'주문 {order_no} 등록 전후 잔액 증가가 구매 금액과 다름'
     return True, f'오늘 마지막 결제 주문 {order_no} 등록 성공 확인'
 
 
@@ -346,6 +377,10 @@ def run_pay(
             '--attempt-slot',
             str(attempt.get('slot') or ''),
         ]
+        if 'amount' in attempt:
+            argv += ['--amount', str(attempt['amount'])]
+        if 'buyer' in attempt:
+            argv += ['--buyer', str(attempt['buyer'])]
         if no_phone_recover:
             # 시도 장부가 있는 신규 시도만 — 승인 시작 전 '폰 연결 안 됨'이면 사람 입력 대기 없이 닫고 판정(채우기가 입증 뒤 전환)
             argv.append('--no-phone-recover')
@@ -409,6 +444,12 @@ class Filler:
     _recovered: bool = False
     # --slack-card-limit(opt-in): SKYPASS 카드 한도 초과 미결제 경고 전용 알림(buy.Notifier). None 이면 꺼짐
     card_limit_notify: Any = None
+    buyers: list[str] | None = None
+    exhausted_products: set[tuple[str, int]] = field(default_factory=set)
+    current_buyer: str = redeem.BUYER
+    current_amount: int = AMOUNT_KRW
+    paid_amount: int = 0
+    min_voucher_amount: int = 10_000
     _limit_sent: dict[tuple[str, str], str] = field(default_factory=dict)  # (카드, 폰) → 보낸 종류(성공만)
     _limit_pending: dict[str, tuple[tuple[str, str], str]] = field(default_factory=dict)  # 종류 → (키, 문구) 미전송
 
@@ -496,6 +537,12 @@ class Filler:
         for item in rep.new_registered:
             # 이전 회차에서 결제됐고 이번에 등록한 것 — 이번 실행 결제 장수 상한(max_count)에도 센다
             self.paid += 1
+            if self.buyers is not None:
+                amount = item.get('amount', AMOUNT_KRW)
+                if type(amount) is not int or amount <= 0:
+                    self.stop('복구된 상품권 금액을 확인할 수 없음')
+                    return False
+                self.paid_amount += amount
             self.orders.append(str(item['order_no']))
         return True
 
@@ -505,7 +552,10 @@ class Filler:
         if self.ledger is None:
             return True
         try:
-            self.current_attempt = self.ledger.begin(account=acc)
+            kwargs: dict[str, Any] = {'account': acc}
+            if self.buyers is not None:
+                kwargs.update(buyer=self.current_buyer, amount=self.current_amount)
+            self.current_attempt = self.ledger.begin(**kwargs)
         except (rec.LedgerBusy, rec.LogCorrupt, OSError) as e:
             self.stop(f'결제 시도 장부 기록 실패({type(e).__name__}) — 결제하지 않음: {str(e)[:120]}')
             return False
@@ -652,8 +702,9 @@ class Filler:
 
     def _redeem(self, acc: str, order_no: str) -> redeem.RedeemResult:
         if self.send_via == 'link':
+            extra = {'amount': self.current_amount} if self.buyers is not None else {}
             return self.redeem_link_fn(
-                self.reg, acc, order_no, state_path=self.state_path, notify=None
+                self.reg, acc, order_no, state_path=self.state_path, notify=None, **extra
             )
         return self.redeem_fn(
             self.reg,
@@ -862,7 +913,9 @@ class Filler:
                     break
                 if self.paid != paid_before:
                     continue  # 방금 등록으로 잔액이 바뀌었다 — 처음부터 다시 읽는다
-            eligible = eligible_accounts(bals, self.accounts)
+            eligible = eligible_accounts(
+                bals, self.accounts, amount=10_000 if self.buyers is not None else AMOUNT_KRW
+            )
             if not eligible:
                 self.outcome = LIVE_GOAL
                 break
@@ -870,11 +923,14 @@ class Filler:
             if self.paid >= self.max_count:
                 self.outcome = LIVE_BUDGET
                 self.budget_reason = (
-                    f'결제 장수 상한 {self.max_count}장({self.max_count * AMOUNT_KRW:,}원) 소진(목표 미달)'
+                    f'결제 장수 상한 {self.max_count}장'
+                    + (f'({self.max_count * AMOUNT_KRW:,}원)' if self.buyers is None else f'(결제 {self.paid_amount:,}원)')
+                    + ' 소진(목표 미달)'
                 )
                 self.notify.post(f'{self.budget_reason} — 목표 미달 계정: {", ".join(eligible)}')
                 break
-            if self.attempts >= self.max_count * LIVE_ATTEMPT_FACTOR:
+            attempt_cap = self.max_count * LIVE_ATTEMPT_FACTOR + (len(self.buyers) * 9 if self.buyers else 0)
+            if self.attempts >= attempt_cap:
                 self.outcome = LIVE_BUDGET
                 self.budget_reason = (
                     f'결제 시도 안전 상한 {self.max_count * LIVE_ATTEMPT_FACTOR}번 소진(미결제 포함, 목표 미달)'
@@ -903,6 +959,24 @@ class Filler:
                     self.notify.post(f'결제 시작 전 폰 재점검 — {why} · 임성희폰으로 한 번 전환(결제 {self.paid}장 유지)')
                     break
             acc = eligible[0]
+            if self.buyers is not None:
+                from samba_agent.ops.money_voucher_selection import choose_voucher
+
+                choice = choose_voucher(
+                    balances=bals, targets=self.accounts, buyers=self.buyers, exhausted=self.exhausted_products,
+                    max_amount=4_000_000 - self.paid_amount,
+                    min_amount=self.min_voucher_amount,
+                )
+                if choice is None:
+                    if 4_000_000 - self.paid_amount < 10_000:
+                        self.outcome = LIVE_BUDGET
+                        self.budget_reason = '이번 회차 총 구매금액 4,000,000원 상한'
+                    else:
+                        self.stop('구매 가능한 상품권 또는 계정을 고르지 못함')
+                    break
+                acc, self.current_buyer, self.current_amount = choice
+                self.reg.buyer = self.current_buyer
+                self.reg.amount = self.current_amount
             bal = int(bals[acc])  # type: ignore[arg-type]
             self.attempts += 1
             n = self.attempts
@@ -912,6 +986,11 @@ class Filler:
             att = self.current_attempt
             ps = self.pay(confirmed_prev or self.force_first or self._slot_first_force())
             kind = classify_pay(ps)
+            if self.buyers is not None and product_limit_before_payment(ps):
+                self._ledger_close(att, rec.A_NOT_PAID, run_id=ps.get('run_id'), note='상품 구매 수량 한도')
+                self.exhausted_products.add((self.current_buyer, self.current_amount))
+                self.sleep(2.0)
+                continue
             self._record_decline(att, ps)  # 한도 거절 증거를 재시작 뒤에도 알 수 있게 시도 장부에 남긴다(재판정·복구가 본다)
             direct_not_paid = kind == P_NOT_PAID  # pay 가 직접 '미결제'로 끝낸 것만(재판정으로 바뀐 것은 한도 전환 근거에서 뺀다)
             np_ok = False  # 승인 시작 전 폰 연결 안 됨이 미결제로 입증됐는가(입증되면 임성희 1회 전환 근거)
@@ -1000,6 +1079,8 @@ class Filler:
             streak = 0
             self.orders.append(order_no)
             self.paid += 1
+            if self.buyers is not None:
+                self.paid_amount += self.current_amount
             confirmed_prev = False  # 이 장 등록·잔액까지 확인돼야 다음 장 --force
             res = self._redeem(acc, order_no)
             if self.send_via != 'link' and res.last4 and res.last4 in self.used:
@@ -1021,12 +1102,13 @@ class Filler:
             if not (
                 valid_balance(res.before)
                 and valid_balance(res.after)
-                and (res.history_verified or int(res.after) - int(res.before) == AMOUNT_KRW)  # type: ignore[arg-type]
+                and (res.history_verified or int(res.after) - int(res.before) == self.current_amount)  # type: ignore[arg-type]
             ):
                 self.progress(acc, order_no, '등록 확인 불충분', res.after)
                 self.stop(
                     f'{n}번째 주문 {order_no} — {acc} 등록 전후 잔액 '
-                    f'{self._won(res.before)} → {self._won(res.after)} 로 7만원 증가 확인 안 됨'
+                    f'{self._won(res.before)} → {self._won(res.after)} 로 '
+                    f'{"7만원" if self.buyers is None else f"{self.current_amount:,}원"} 증가 확인 안 됨'
                 )
                 break
             self.end_bal[acc] = int(res.after)  # type: ignore[arg-type]
@@ -1086,6 +1168,7 @@ class Filler:
             'start_balance': self.start_bal,
             'end_balance': self.end_bal,
             'paid': self.paid,
+            **({'multi_buyer': True, 'paid_amount': self.paid_amount} if self.buyers is not None else {}),
             'orders': self.orders,
             'failures': self.failures,
             **self._limit_fields(),
@@ -1226,6 +1309,8 @@ def main(argv: list[str] | None = None) -> int:
         help='매 결제 직전(등록 확인 뒤 포함) 두 계정 잔액을 다시 읽어 7만원이 들어가는 계정을 고른다',
     )
     ap.add_argument('--accounts', default=','.join(DEFAULT_ACCOUNTS), help='쉼표로(순서대로)')
+    ap.add_argument('--multi-buyer', action='store_true', help='등록된 구매 계정과 금액권을 순서대로 사용')
+    ap.add_argument('--min-voucher', type=int, default=10_000, help='선택할 가장 작은 상품권 금액')
     ap.add_argument('--plan', action='store_true', help='잔액만 읽어 계획 출력(결제 안 함)')
     ap.add_argument(
         '--send-via',
@@ -1280,6 +1365,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    buyers = None
+    if a.multi_buyer:
+        from samba_agent.ops.money_voucher_selection import DENOMINATIONS
+
+        if a.min_voucher not in DENOMINATIONS:
+            print(json.dumps({'result': '중단', 'reason': '최소 상품권 금액이 올바르지 않음'}, ensure_ascii=False))
+            return 2
+        if not (a.live_balance and a.slot_first_verify and a.send_via == 'link' and not a.plan):
+            print(json.dumps({'result': '중단', 'reason': '다계정 구매에는 실시간 잔액·복구·링크 방식이 필요함'}, ensure_ascii=False))
+            return 2
+        try:
+            buyers = registered_musinsa_buyers(Path(os.environ['APPDATA']) / 'SAMBA Browser' / 'data.db')
+        except (OSError, sqlite3.Error, KeyError, ValueError) as exc:
+            print(json.dumps({'result': '중단', 'reason': f'구매 계정 목록 확인 실패: {type(exc).__name__}'}, ensure_ascii=False))
+            return 2
+        if not buyers:
+            print(json.dumps({'result': '중단', 'reason': '구매 계정이 없음'}, ensure_ascii=False))
+            return 2
     if a.live_balance:
         # 결제 장수 상한(카드 총액 상한)이 반드시 사람이 준 값이어야 한다(기본값으로 돌지 않는다)
         if a.max_count is None or a.max_count < 1:
@@ -1398,6 +1501,8 @@ def main(argv: list[str] | None = None) -> int:
                 live_balance=a.live_balance,
                 ledger=ledger,
                 recovery=recovery,
+                buyers=buyers,
+                min_voucher_amount=a.min_voucher,
                 pay=lambda force: run_pay(
                     force,
                     a.send_via,

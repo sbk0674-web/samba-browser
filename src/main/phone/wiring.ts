@@ -23,6 +23,7 @@ import { execOutArgs, shellArgs, type AdbRunner } from './adb'
 import { ensureAwake } from './input'
 import { appLeaseOwner, arbiterConfig, createArbiterClient, type ArbiterClient } from './arbiter'
 import { runSmsAuth } from './auth-flow'
+import { runLotteArs } from './ars-flow'
 import { keypadFromUiTree } from './pay-secret'
 import type { PaySecretVault } from './pay-secret'
 import {
@@ -619,6 +620,29 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
         typeText: (s, text) => deps.ops.typeText(s, text),
         // 롯데카드 로카페이 카드 캐러셀 넘기기(카드 그림을 누르면 이용내역이 열린다) — 기존 adb swipe
         swipe: (s, from, to, ms) => deps.ops.swipe(s, from, to, ms)
+      },
+      handleLotteArs: async (serial) => {
+        const callStates = async (): Promise<string[]> => {
+          const result = await deps.adb.run(shellArgs(serial, ['dumpsys', 'telephony.registry']), 10000)
+          if (result.code !== 0) return []
+          return [...result.stdout.matchAll(/mCallState=(\d)/g)].map((m) => m[1])
+        }
+        return runLotteArs({
+          screen: () => screen(serial),
+          tap: (point) => deps.ops.tap(serial, point.x, point.y),
+          ringing: async () => (await callStates()).includes('1'),
+          active: async () => (await callStates()).includes('2'),
+          answer: async () => {
+            const result = await deps.adb.run(shellArgs(serial, ['input', 'keyevent', 'KEYCODE_HEADSETHOOK']), 10000)
+            if (result.code !== 0) return false
+            for (let i = 0; i < 8; i++) {
+              if ((await callStates()).includes('2')) return true
+              await sleep(250)
+            }
+            return false
+          },
+          sleep
+        })
       },
       // 폰이 잠들어 있으면 결제 앱 화면을 못 읽는다 — 앱을 부르기 전에 깨운다(실기 2026-09-30)
       launchApp: async (serial, link) => {
