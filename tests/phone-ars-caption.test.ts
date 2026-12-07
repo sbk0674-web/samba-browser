@@ -39,6 +39,11 @@ describe('ARS 안내 자막', () => {
 })
 
 describe('통화 키패드', () => {
+  it('삼성 통화의 키패드 열기 버튼 이름은 숨기지 않는다', () => {
+    const xml = '<hierarchy><node resource-id="com.samsung.android.incallui:id/bixby_text_call_keypad_button" text="" content-desc="키패드 열기" class="android.widget.Button" clickable="true" bounds="[0,0][20,20]"/></hierarchy>'
+    const button = parseUiXml(xml, 'phone', 'com.samsung.android.incallui').elements[0]
+    expect(button.contentDesc).toBe('키패드 열기')
+  })
   const button = (digit: string, x: number): PhoneElement => ({
     id: x, text: digit, className: 'Button', clickable: true, isSecret: false,
     bounds: { l: x, t: 1, r: x + 10, b: 11 }, center: { x: x + 5, y: 6 }

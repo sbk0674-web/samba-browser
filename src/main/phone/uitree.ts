@@ -74,8 +74,11 @@ export function parseUiXml(xml: string, serial: string, app: string): PhoneScree
       /(?:keypad|dialpad)/i.test(attrs['resource-id'] ?? '') &&
       !/(?:password|passwd|pwd|secure|pin)/i.test(attrs['resource-id'] ?? '') &&
       /^\d(?:\s+[A-Z,+]+)?$/.test(rawDesc.replace(/&#(?:10|13|x0*[ad]);/gi, ' ').trim())
+    const callKeypadButton = app === 'com.samsung.android.incallui' && !isInput && clickable &&
+      /:id\/bixby_text_call_keypad_button$/.test(attrs['resource-id'] ?? '') &&
+      /^키패드 (?:열기|닫기)(?:, 버튼)?$/.test(rawDesc)
     // 통화용 숫자 버튼의 라벨은 입력값이 아니다. 비밀번호 칸은 기존대로 가린다.
-    const desc = secret && !callKey ? '' : rawDesc
+    const desc = secret && !callKey && !callKeypadButton ? '' : rawDesc
     // 누를 수 있거나 읽을 거리가 있는 노드만 AI 에게 보인다
     if (!clickable && !text && !desc && !secret) continue
     if (bounds.r <= bounds.l || bounds.b <= bounds.t) continue
