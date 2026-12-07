@@ -44,9 +44,12 @@ BUYER_HANDOFF_FIELDS = (
 )
 
 
+VERIFIER_ONLY_HANDOFF_FIELDS = ('ship_key', 'ship_districts')
+
+
 def build_assignment(reg: Registry, spec: AgentSpec, state: RunState) -> Assignment:
     """에이전트에 넘길 입력. 허용 도구와 규칙 본문을 감독자가 쥐여 준다."""
-    handoff = _handoff(state)
+    handoff = _handoff(state, spec.name)
     account = handoff.get('account')
     return Assignment(
         order=state['order'],
@@ -62,7 +65,7 @@ def build_assignment(reg: Registry, spec: AgentSpec, state: RunState) -> Assignm
     )
 
 
-def _handoff(state: RunState) -> dict[str, object]:
+def _handoff(state: RunState, agent: str = '') -> dict[str, object]:
     """앞 단계 결과 → 다음 단계 인계값.
 
     계정은 마스킹을 거치지 않는다 — `sanitize_payload` 의 INTERNAL_ID_KEYS 가 내부 판매
@@ -72,6 +75,10 @@ def _handoff(state: RunState) -> dict[str, object]:
     for name, r in state.get('results', {}).items():
         if name.startswith('buyer.'):
             out.update({f: r.payload.get(f) for f in BUYER_HANDOFF_FIELDS})
+            if agent == 'verifier':
+                # 구매가 확정한 도로명 열쇠 — 결제 뒤 주문내역이 도로명이면 지번 고객 주소와 같은 곳인지 본다.
+                # 결제 단계에는 넘기지 않는다(지번 열쇠를 도로명 주문서와 맞대 잘못 멈출 수 있다). 실기 2026-12-07 762033167171603
+                out.update({f: r.payload.get(f) for f in VERIFIER_ONLY_HANDOFF_FIELDS})
         if name == 'payer':
             # 결제가 성공 화면에서 뽑은 소싱 주문번호 — 기록·검증이 이걸 쓴다
             out.update({f: r.payload.get(f) for f in ('card', 'source_order_no', 'arrival_memo', 'naver_payment', 'ship_mismatch')})
