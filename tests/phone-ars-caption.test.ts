@@ -67,4 +67,33 @@ describe('통화 키패드', () => {
       { x: 10, y: 10 }, { x: 30, y: 10 }
     ])
   })
+
+  it('통화 앱 키패드의 resource-id가 keypad여도 숫자 버튼을 읽는다', () => {
+    const xml = '<hierarchy><node resource-id="com.samsung.android.incallui:id/keypad_2" text="" content-desc="2&#10;A,B,C" class="android.widget.Button" clickable="true" bounds="[0,0][20,20]"/>' +
+      '<node resource-id="com.samsung.android.incallui:id/keypad_7" text="" content-desc="7&#10;P,Q,R,S" class="android.widget.Button" clickable="true" bounds="[20,0][40,20]"/></hierarchy>'
+    expect(planArsKeypad('27', parseUiXml(xml, 'phone', 'com.samsung.android.incallui').elements, true)).toEqual([
+      { x: 10, y: 10 }, { x: 30, y: 10 }
+    ])
+  })
+
+  it('영문 글자가 없는 통화 숫자 버튼의 끝 줄바꿈도 읽는다', () => {
+    const xml = '<hierarchy><node resource-id="com.samsung.android.incallui:id/keypad_1" text="" content-desc="1&#10;" class="android.widget.Button" clickable="true" bounds="[0,0][20,20]"/>' +
+      '<node resource-id="com.samsung.android.incallui:id/keypad_0" text="" content-desc="0&#10;+" class="android.widget.Button" clickable="true" bounds="[20,0][40,20]"/></hierarchy>'
+    expect(planArsKeypad('10', parseUiXml(xml, 'phone', 'com.samsung.android.incallui').elements, true)).toEqual([
+      { x: 10, y: 10 }, { x: 30, y: 10 }
+    ])
+  })
+
+  it('통화 앱이라도 비밀번호 입력칸의 값은 드러내지 않는다', () => {
+    const xml = '<hierarchy><node resource-id="com.samsung.android.incallui:id/secure_keypad" password="true" text="4" content-desc="4" class="android.widget.EditText" clickable="true" bounds="[0,0][20,20]"/></hierarchy>'
+    const field = parseUiXml(xml, 'phone', 'com.samsung.android.incallui').elements[0]
+    expect(field.text).toBe('')
+    expect(field.contentDesc).toBeUndefined()
+  })
+
+  it('다른 앱의 키패드는 기존처럼 숨긴다', () => {
+    const xml = '<hierarchy><node resource-id="com.example.bank:id/keypad_2" text="" content-desc="2&#10;A,B,C" class="android.widget.Button" clickable="true" bounds="[0,0][20,20]"/></hierarchy>'
+    const field = parseUiXml(xml, 'phone', 'com.example.bank').elements[0]
+    expect(field.contentDesc).toBeUndefined()
+  })
 })

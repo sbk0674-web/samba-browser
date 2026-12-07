@@ -68,8 +68,14 @@ export function parseUiXml(xml: string, serial: string, app: string): PhoneScree
     // 같은 이유로 안내 문구("앱을 켜려면 비밀번호를…")도 남긴다 — 입력칸(password·EditText)의 값만 버린다
     const isInput = attrs.password === 'true' || /EditText/.test(attrs.class ?? '')
     const text = secret && isInput && !keyLabel ? '' : rawText
-    const desc = secret ? '' : (attrs['content-desc'] ?? '').trim()
     const clickable = attrs.clickable === 'true'
+    const rawDesc = (attrs['content-desc'] ?? '').trim()
+    const callKey = app === 'com.samsung.android.incallui' && !isInput && clickable &&
+      /(?:keypad|dialpad)/i.test(attrs['resource-id'] ?? '') &&
+      !/(?:password|passwd|pwd|secure|pin)/i.test(attrs['resource-id'] ?? '') &&
+      /^\d(?:\s+[A-Z,+]+)?$/.test(rawDesc.replace(/&#(?:10|13|x0*[ad]);/gi, ' ').trim())
+    // 통화용 숫자 버튼의 라벨은 입력값이 아니다. 비밀번호 칸은 기존대로 가린다.
+    const desc = secret && !callKey ? '' : rawDesc
     // 누를 수 있거나 읽을 거리가 있는 노드만 AI 에게 보인다
     if (!clickable && !text && !desc && !secret) continue
     if (bounds.r <= bounds.l || bounds.b <= bounds.t) continue
