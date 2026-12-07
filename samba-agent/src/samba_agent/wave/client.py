@@ -14,6 +14,7 @@ import os
 import re
 from datetime import datetime
 from typing import Literal, Self
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
@@ -257,16 +258,26 @@ class WaveOrder(BaseModel):
         """소싱처 미등록 주문 — 상품명 뒤쪽 번호로 무신사·ABC마트·롯데온 상품을 찾는다(사용자 2026-09-25)."""
         if (self.source_site or '').strip():
             return self
+        # 연결된 원본 주소가 상품명 숫자 추정보다 우선한다.
+        source_url = (self.source_url or '').strip()
+        if source_url:
+            try:
+                parsed = urlsplit(source_url)
+                is_musinsa = (
+                    parsed.scheme in ('http', 'https')
+                    and parsed.hostname in ('musinsa.com', 'www.musinsa.com')
+                    and re.fullmatch(r'/(?:app/)?products/\d+/?', parsed.path)
+                )
+            except ValueError:
+                is_musinsa = False
+            if is_musinsa:
+                self.source_site = 'MUSINSA'
+            return self
         # 당근은 실제 무신사 원본 연결만 소싱으로 취급한다. 품번 숫자를 추측하면 보유재고를 잘못 구매·취소할 수 있다.
         if (self.order_number or '').strip().startswith('당근 ') or any(
             (value or '').strip().startswith('당근마켓')
             for value in (self.seller, self.channel_name)
         ):
-            # 소싱처 칸은 비었지만 무신사 상품 주소가 연결돼 있으면 그 연결 자체가 무신사 소싱이다(추정 아님).
-            # 이 모양의 당근 주문(상품주문번호 FMIB… · 판매자 당근마켓)이 소싱처 공란으로 접수 범위 밖이 돼 방치됐다
-            # (실기 2026-11-23 당근 나이키 카라 티셔츠 XL·아디다스 레드 삼선 후드 XL, 사용자 "당근은 항상 최우선")
-            if re.search(r'musinsa\.com/(?:app/)?products/\d+', self.source_url or ''):
-                self.source_site = 'MUSINSA'
             return self
         found = infer_source(self.product_name)
         if found:

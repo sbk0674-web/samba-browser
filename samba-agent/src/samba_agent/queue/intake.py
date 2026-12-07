@@ -285,6 +285,8 @@ class Intake:
             return False
         if (wave_order.source_site or '').strip() or wave_order.source_inferred:
             return False
+        if (wave_order.source_url or '').strip():
+            return False  # 원본 주소가 있으면 미연결이나 품절이라고 단정하지 않는다
         if wave_order.inferred_product_prefix:
             return False  # 접두어 연결이 아직 가능성이 있다
         if wave_order.inferred_unreliable:
