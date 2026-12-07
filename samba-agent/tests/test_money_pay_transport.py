@@ -8,7 +8,7 @@ import pytest
 
 from samba_agent.ops import money_pay_phone as pp
 from samba_agent.ops import money_voucher_buy as m
-from tests.test_money_voucher_buy import FakeBridge, _runner, _since
+from tests.test_money_voucher_buy import FakeBridge, FakeHarnessLock, FakeShared, _runner, _since
 
 SB = 'R3CRA05HY3R'  # 서병기(무선 연결만 — 이름에 시리얼 없음)
 SH = 'R5CR30LFATY'  # 임성희(USB + 무선 둘)
@@ -118,6 +118,43 @@ def test_request_carries_transport_summary_keeps_hardware(tmp_path: Path, monkey
     assert b.approve_args is not None and b.approve_args['phoneSerial'] == SB_IP
     assert r.summary['phone_serial'] == SB
     assert r.summary['phone_request_serial'] == SB_IP
+
+
+def test_releases_distinct_ip_lease_after_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _env(monkeypatch, SB)
+    ev: list = []
+    released: list[tuple[str, str]] = []
+
+    class Shared(FakeShared):
+        def release(self, serial: str, owner: str) -> None:
+            released.append((serial, owner))
+
+    lease = 'harness-phone:42:7'
+    locks = m.PhoneLocks(shared=Shared(ev), harness=FakeHarnessLock(ev, lease=lease), serial=SB, owner='outer')
+    bridge = FakeBridge(ev, approve_reply='refused: dry-run (typed 1 digits then cancelled)')
+    r = _runner(tmp_path, bridge, phone_locks=locks, dry_run_digits=1,
+                resolve_transport=lambda hw: pp.resolve_transport(_adb({SB_IP: SB}), hw))
+    r.pay_lottecard([], _since())
+    assert released == [(SB_IP, lease)]
+
+
+def test_does_not_release_shared_hardware_lease_for_mdns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _env(monkeypatch, SB)
+    ev: list = []
+    released: list[tuple[str, str]] = []
+
+    class Shared(FakeShared):
+        def release(self, serial: str, owner: str) -> None:
+            released.append((serial, owner))
+
+    locks = m.PhoneLocks(shared=Shared(ev), harness=FakeHarnessLock(ev, lease='harness-phone:42:7'),
+                         serial=SB, owner='outer')
+    bridge = FakeBridge(ev, approve_reply='refused: dry-run (typed 1 digits then cancelled)')
+    mdns = f'adb-{SB}-abcdef._adb-tls-connect._tcp'
+    r = _runner(tmp_path, bridge, phone_locks=locks, dry_run_digits=1,
+                resolve_transport=lambda hw: pp.resolve_transport(_adb({mdns: SB}), hw))
+    r.pay_lottecard([], _since())
+    assert released == []
 
 
 def test_usb_transport_same_as_hardware_has_no_extra_field(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

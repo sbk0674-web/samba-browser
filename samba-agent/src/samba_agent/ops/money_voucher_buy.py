@@ -1467,6 +1467,15 @@ class Runner:
         steps: list[tuple[str, bool]] = []
         try:
             _res = self.bridge.call('phone_approve_payment', **args)
+            # 무선 IP 연결은 앱이 하드웨어 시리얼과 별개의 관제탑 열쇠를 잡는다.
+            # 앱 응답이 끝난 뒤 그 IP 열쇠만 놓고, 바깥 하드웨어 열쇠는 기존 흐름이 유지한다.
+            if (self.phone_locks is not None and hardware == self.phone_locks.serial
+                    and request_serial and request_serial != hardware
+                    and re.fullmatch(r'[0-9.]+:\d+', request_serial)):
+                try:
+                    self.phone_locks.shared.release(request_serial, self.phone_locks.lease_owner())
+                except Exception:  # noqa: BLE001 — 승인 결과 확인은 계속한다
+                    log.warning('무선 연결의 폰 열쇠 해제 실패', exc_info=True)
             steps = [(str(lbl), bool(ok)) for lbl, ok in _res.steps]
             approved = _res.result
             # 거절 사유 진단용 — 도구 응답과 진행 로그(비밀값은 도구가 원래 주지 않는다). 숫자코드는 가린다
