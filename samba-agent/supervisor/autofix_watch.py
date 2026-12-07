@@ -646,8 +646,10 @@ def main() -> int:
         status()
         return 0
     if args and args[0] == '--candidates':
-        for order_no, _jid, agent, reason, category in list_candidates(state):
-            print(f'{order_no} | {category} | {agent} | {reason[:120]}')
+        for c in list_candidates(state):
+            order_no, _jid, agent, reason, category = c
+            hold = cause_reject(state, c)  # 같은 원인 중복·오늘 원인 한도 — 시키지 말 것
+            print(f'{order_no} | {category} | {agent} | {reason[:120]}' + (f' | 보류: {hold[4:]}' if hold else ''))
         return 0
     if args and args[0] == '--check':
         # 주문 1건만 대상인지 본다(읽기 전용) — autofix_run.py 가 접수 전에 쓴다. 대상일 때만 0 과 '<주문번호> | ...' 한 줄
@@ -661,6 +663,10 @@ def main() -> int:
             return 3
         if not c:
             print('거부: 이 주문은 자동 수리 대상이 아니다')
+            return 3
+        dup = cause_reject(load_state_strict(), c)
+        if dup:
+            print(dup)
             return 3
         print(f'{c[0]} | {c[4]} | {c[2]} | {c[3][:120]}')
         return 0
@@ -768,6 +774,7 @@ def run_order(order_no: str) -> tuple[int, str]:
         rec['attempts'] += 1
         rec['last_at'] = now_utc().isoformat()
         state['runs'] = state.get('runs', 0) + 1
+        record_cause(state, cand, 'running')  # 같은 원인의 다른 주문이 동시에·뒤이어 수리로 들어오지 않게
         STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
         log({'event': 'start', 'order_no': order_no, 'category': category, 'agent': agent, 'reason': reason[:200], 'attempt': rec['attempts']})
         rc, out = run_claude(order_no, agent, reason, category, rec['attempts'], ' / '.join(rec.get('history', [])[-3:]))
@@ -778,6 +785,7 @@ def run_order(order_no: str) -> tuple[int, str]:
         rec['result'] = result
         rec.setdefault('history', []).append(f'{rec["attempts"]}번째 {result}: {summary[:120]}')
         settle_attempt(rec, result)
+        record_cause(state, cand, result)
         STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
         log({'event': 'done', 'order_no': order_no, 'rc': rc, 'result': result, 'summary': summary[:300]})
         return 0, f'{order_no}: {result} {summary[:120]}'
@@ -800,6 +808,64 @@ def _today_kst() -> str:
     return (now_utc() + dt.timedelta(hours=9)).strftime('%Y-%m-%d')
 
 
+MAX_CAUSES_PER_DAY = 3  # 하루에 고치는 '서로 다른 원인' 수(사장님 2026-12-07) — 같은 원인 주문은 한 번만 고치고 나머지는 재큐로
+# 같은 원인으로 오늘 이미 끝난 수리 결과별 거부 문구 — runner_failed(명령을 하나도 못 돌림)는 시도로 치지 않아 다시 받는다
+_CAUSE_DONE_REJECT = {
+    'running': '같은 원인을 지금 고치는 중이다 — 끝나면 재큐로 처리',
+    'fixed_requeued': '같은 원인은 오늘 이미 고쳤다 — 수리 말고 재큐만 하면 된다',
+    'genuine_cancel': '같은 원인은 진짜 취소로 확인됐다 — 고칠 코드가 없다(수리 불필요)',
+    'needs_user': '같은 원인은 오늘 사람 판단이 필요하다고 나왔다 — 다시 고치지 않는다',
+    'not_fixed': '같은 원인은 오늘 고치지 못했다 — 같은 수리를 반복하지 않는다',
+}
+
+
+def cause_key(agent: str | None, category: str | None, reason: str | None) -> str:
+    """주문마다 다른 값(숫자·주소·주문번호)을 지운 사유로 '원인'을 만든다 — 같은 원인 주문을 한 번만 고치게."""
+    text = (reason or '').lower()
+    text = re.sub(r'https?://\S+', ' ', text)
+    text = re.sub(r'\d[\d,.:/_-]*', '#', text)
+    text = re.sub(r'\s+', ' ', text).strip()[:80]
+    return f'{category or ""}|{agent or ""}|{text}'
+
+
+def cause_reject(state: dict, cand: tuple) -> str | None:
+    """오늘 원인 한도·같은 원인 중복이면 거부 문구, 아니면 None. 상태의 날짜가 오늘이 아니면 오늘 원인은 없다."""
+    causes = state.get('causes', {}) if state.get('day') == _today_kst() else {}
+    if not isinstance(causes, dict):
+        return '거부: 상태 파일의 오늘 원인 목록이 깨졌다 — 한도를 확인할 수 없다'
+    _order_no, _jid, agent, reason, category = cand
+    prev = causes.get(cause_key(agent, category, reason))
+    if isinstance(prev, dict):
+        result = prev.get('result') or 'running'
+        if result == 'running' and _cause_running_stale(prev):
+            return None  # 수리 프로세스가 죽어 결과를 못 적은 기록 — 원인 하나를 하루 내내 막지 않는다
+        msg = _CAUSE_DONE_REJECT.get(result)
+        if msg:
+            return f'거부: {msg} (먼저 고친 주문 {prev.get("order", "?")})'
+        return None  # runner_failed 등 — 시도로 치지 않은 결과는 다시 받는다(원인 수는 이미 센 것)
+    if len(causes) >= MAX_CAUSES_PER_DAY:
+        return f'거부: 오늘 고칠 원인 {MAX_CAUSES_PER_DAY}가지를 다 썼다 — 새 원인은 내일 또는 사람이'
+    return None
+
+
+def _cause_running_stale(prev: dict) -> bool:
+    """'고치는 중' 기록이 실행 제한보다 훨씬 오래됐는가(수리 프로세스가 결과를 못 적고 죽은 경우)."""
+    try:
+        at = dt.datetime.fromisoformat(prev.get('at') or '')
+    except (TypeError, ValueError):
+        return True
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=dt.UTC)
+    return (now_utc() - at).total_seconds() > RUN_TIMEOUT_S + 900  # 실행 제한 + 15분 여유
+
+
+def record_cause(state: dict, cand: tuple, result: str) -> None:
+    """오늘 원인 목록에 이 주문의 원인과 결과를 적는다(day 는 _admit_locked 가 오늘로 맞춰 둔다)."""
+    order_no, _jid, agent, reason, category = cand
+    causes = state.setdefault('causes', {})
+    causes[cause_key(agent, category, reason)] = {'order': order_no, 'result': result, 'at': now_utc().isoformat()}
+
+
 def _admit_locked(order_no: str) -> tuple[dict, tuple] | str:
     """접수 판정 — 통과면 (오늘로 맞춘 상태, 후보), 아니면 거부 문구. 상태 파일은 매번 새로 읽는다. 오류는 전부 거부."""
     if OFF_FILE.exists():
@@ -809,7 +875,7 @@ def _admit_locked(order_no: str) -> tuple[dict, tuple] | str:
     except StateError as e:
         return f'거부: {e} — 한도를 확인할 수 없다'
     if state.get('day') != _today_kst():
-        state['day'], state['runs'] = _today_kst(), 0
+        state['day'], state['runs'], state['causes'] = _today_kst(), 0, {}
     try:
         runs = int(state.get('runs', 0) or 0)
     except (TypeError, ValueError):
@@ -823,6 +889,9 @@ def _admit_locked(order_no: str) -> tuple[dict, tuple] | str:
         return f'거부: 대상 판정 중 오류 — {type(e).__name__}: {str(e)[:200]}'
     if not cand:
         return '거부: 이 주문은 자동 수리 대상이 아니다(결제 후·결제 미확정·취소·일본·미발주 아님·이미 시도 등). --candidates 로 확인'
+    dup = cause_reject(state, cand)
+    if dup:
+        return dup
     return state, cand
 
 
