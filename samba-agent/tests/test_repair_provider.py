@@ -72,7 +72,8 @@ def test_quota_requires_complete_structured_refusal(case):
 
 @pytest.mark.parametrize(('case', 'expected'), [
     ('limit', ['probe', 'codex']), ('normal', ['probe', 'claude']),
-    ('actual_failed', ['probe', 'claude']), ('timeout', ['probe', 'claude']),
+    # Claude 가 결과 줄 없이 오류로 끝나면 Codex 가 이어서 고친다(사용자 2026-12-07). 시간 초과는 넘기지 않는다
+    ('actual_failed', ['probe', 'claude', 'codex']), ('timeout', ['probe', 'claude']),
     # 수리 순서는 1순위 Claude Code, 2순위 Codex(사용자 2026-12-05) — Codex 대행 기한이 걸려 있어도 Claude 부터
     ('lock_changed', ['probe']), ('off', ['probe']), ('override', ['probe', 'claude']),
 ])
@@ -84,7 +85,9 @@ def test_repair_sent_once_after_probe(monkeypatch, tmp_path, case, expected):
     from samba_agent.ops import repair_provider as provider
 
     source = Path(__file__).parents[1] / 'supervisor/autofix_watch.py'
-    function = next(n for n in ast.parse(source.read_text(encoding='utf-8')).body if getattr(n, 'name', '') == 'run_claude')
+    tree = ast.parse(source.read_text(encoding='utf-8')).body
+    function = next(n for n in tree if getattr(n, 'name', '') == 'run_claude')
+    helper = next(n for n in tree if getattr(n, 'name', '') == 'claude_needs_codex')
     calls = []
     lock = tmp_path / 'lock'
     own = f'{os.getpid()}|test'
@@ -118,7 +121,7 @@ def test_repair_sent_once_after_probe(monkeypatch, tmp_path, case, expected):
     ns = dict(os=os, subprocess=subprocess, PROMPT='real {order_no}', _lock_content=own, OFF_FILE=off,
               LOCK_FILE=lock, MAX_ATTEMPTS_PER_ORDER=1, ROOT=tmp_path, RUN_TIMEOUT_S=1,
               REPAIR_MODEL='same-model', REPAIR_EFFORT='high', REPAIR_FALLBACK_MODEL='same-model',
-              _run_codex_repair=codex)
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), 'exec'), ns)
+              _run_codex_repair=codex, re=__import__('re'))
+    exec(compile(ast.Module(body=[helper, function], type_ignores=[]), str(source), 'exec'), ns)
     ns['run_claude']('test', '', '', '', 1)
     assert calls == expected

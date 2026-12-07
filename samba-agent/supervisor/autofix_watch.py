@@ -588,7 +588,17 @@ def run_claude(order_no: str, agent: str, reason: str, category: str, attempt: i
         except subprocess.TimeoutExpired as e:
             out = e.stdout.decode('utf-8', 'replace') if isinstance(e.stdout, bytes) else (e.stdout or '')
             last = (124, out + '\n[시간 초과]')
+    # Claude 가 로그인·한도·실행 오류로 끝나 결과 줄(RESULT:)을 못 남기면 Codex CLI 가 이어서 고친다(사용자 2026-12-07).
+    # 시간 초과(124)는 Claude 하위 프로세스가 남아 있을 수 있어 넘기지 않는다(중복 수정 방지).
+    if claude_needs_codex(*last) and not OFF_FILE.exists():
+        rc, output = _run_codex_repair(prompt)
+        return rc, '[Claude 실행 실패 → Codex 수리]\n' + last[1][-1500:] + '\n---\n' + output
     return last
+
+
+def claude_needs_codex(rc: int, output: str) -> bool:
+    """Claude 수리가 결론 없이 오류로 끝났는지 — 그럴 때만 Codex 로 넘긴다."""
+    return rc not in (0, 124) and not re.search(r'^RESULT:\s*\S+', output or '', re.M)
 
 
 def _run_codex_repair(prompt: str) -> tuple[int, str]:
