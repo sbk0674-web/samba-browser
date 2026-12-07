@@ -72,6 +72,30 @@ def test_general_card_error_does_not_switch_product(tmp_path):
     assert f.exhausted_products == set()
 
 
+def test_small_remainder_is_filled_before_next_target():
+    reg, ledger = Reg(), Ledger()
+    reg.bals = {'edelvise06': 1_955_000, 'cannonfort': 1_990_000}
+    calls = []
+
+    def pay(_force):
+        calls.append((f.current_buyer, f.current_amount))
+        return {'result': buy.R_PAID, 'order_no': f'20261201165905000{len(calls)}'}
+
+    def register(_reg, account, _order_no, **kwargs):
+        before = reg.bals[account]
+        reg.bals[account] += kwargs['amount']
+        return redeem.RedeemResult(True, redeem.R_REDEEMED, 'ok', before=before,
+                                   after=reg.bals[account], history_verified=True)
+
+    f = fill.Filler(reg=reg, phone=None, notify=Note(), accounts=['edelvise06', 'cannonfort'],
+                    max_count=3, pay=pay, live_balance=True, send_via='link', ledger=ledger,
+                    buyers=['one'], redeem_link_fn=register, progress_path=None)
+    result = f.run()
+    assert calls == [('one', 30_000), ('one', 10_000), ('one', 10_000)]
+    assert reg.bals == {'edelvise06': 1_995_000, 'cannonfort': 2_000_000}
+    assert result['paid_amount'] == 50_000
+
+
 def test_registered_buyers_are_loaded_in_order(tmp_path):
     import sqlite3
     db = tmp_path / 'data.db'
