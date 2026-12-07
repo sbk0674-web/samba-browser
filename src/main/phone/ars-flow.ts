@@ -20,10 +20,12 @@ const find = (screen: PhoneScreen, text: RegExp): PhoneElement | null => {
 }
 
 export async function runLotteArs(deps: ArsDeps): Promise<boolean> {
-  let phase: 'request' | 'ring' | 'assist' | 'text' | 'caption' | 'keypad' = 'request'
+  let phase: 'request' | 'ring' | 'assist' | 'text' | 'caption' | 'keypad' | 'confirm' = 'request'
   let code: string | null = null
   let repeated = false
   let openedCaption = false
+  let timeoutLines: string[] = []
+  let entries = 0
   const deadline = Date.now() + 150_000
   for (let i = 0; i < (deps.maxSteps ?? 100) && Date.now() < deadline; i++) {
     if (phase === 'ring') {
@@ -31,7 +33,7 @@ export async function runLotteArs(deps: ArsDeps): Promise<boolean> {
       await deps.sleep(300)
       continue
     }
-    if (phase !== 'request' && !(await deps.active())) return false
+    if (phase !== 'request' && !(await deps.active())) return phase === 'confirm'
     const screen = await deps.screen()
     const texts = screen.elements.map(label)
     if (phase === 'request') {
@@ -63,15 +65,31 @@ export async function runLotteArs(deps: ArsDeps): Promise<boolean> {
       } else if (phase === 'keypad' && code) {
         const keys = planArsKeypad(code, screen.elements, true)
         if (keys) {
+          timeoutLines = texts.filter((t) => /입력\s*시간이\s*초과되었습니다/.test(t))
           for (const point of keys) {
             if (!(await deps.active())) return false
             await deps.tap(point)
           }
-          return true
+          entries++
+          phase = 'confirm'
+        }
+      } else if (phase === 'confirm' && code && entries < 2) {
+        const currentTimeouts = texts.filter((t) => /입력\s*시간이\s*초과되었습니다/.test(t))
+        const newTimeout = currentTimeouts.length > timeoutLines.length ||
+          currentTimeouts.some((t) => !timeoutLines.includes(t))
+        const keys = newTimeout && readArsChallenge([], texts) === code
+          ? planArsKeypad(code, screen.elements, true) : null
+        if (keys) {
+          timeoutLines = currentTimeouts
+          for (const point of keys) {
+            if (!(await deps.active())) return true
+            await deps.tap(point)
+          }
+          entries++
         }
       }
     }
     await deps.sleep(300)
   }
-  return false
+  return phase === 'confirm'
 }

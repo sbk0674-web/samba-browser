@@ -14,6 +14,11 @@ describe('ARS 안내 자막', () => {
     expect(readArsChallenge([], ['3 육번호를 전화기에 입력해 주세요.'])).toBe('36')
   })
 
+  it('시간 초과와 번호 안내가 한 자막으로 합쳐져도 번호를 읽는다', () => {
+    expect(readArsChallenge([], ['입력 시간이 초과되었습니다 18번호를 전화기에 입력해주세요'])).toBe('18')
+    expect(readArsChallenge([], ['입력 시간이 초과되었습니다 영 구 번호를 전화기에 입력해주세요'])).toBe('09')
+  })
+
   it('같은 문구가 통화 전에 이미 있었다면 무시한다', () => {
     const old = ['2 7번호를 전화기에 입력해 주세요.']
     expect(readArsChallenge(old, old)).toBeNull()

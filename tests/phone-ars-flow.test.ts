@@ -11,6 +11,27 @@ function screen(...elements: PhoneElement[]): PhoneScreen {
 }
 
 describe('롯데카드 ARS', () => {
+  it('첫 번호 입력 뒤 새 시간 초과 안내가 오면 같은 번호를 다시 입력한다', async () => {
+    let phase = 0
+    let pairs = 0
+    const taps: number[] = []
+    const ok = await runLotteArs({
+      screen: async () => {
+        if (phase === 0) return screen(node(1, 'ARS인증'), node(2, 'ARS 전화요청', true))
+        if (phase === 1) return screen(node(3, '롯데카드'), node(4, '통화 어시스트', true))
+        if (phase === 2) return screen(node(3, '롯데카드'), node(5, '텍스트 통화, 버튼', true))
+        if (phase === 3) return screen(node(3, '롯데카드'), node(6, '18번호를 전화기에 입력해 주세요.'), node(7, '키패드 열기', true))
+        return screen(node(3, '롯데카드'), node(6, '18번호를 전화기에 입력해 주세요.'),
+          ...(pairs ? [node(11, '입력 시간이 초과되었습니다 18번호를 전화기에 입력해주세요')] : []),
+          node(8, '1', true), node(9, '8\nT,U,V', true))
+      },
+      tap: async (p) => { taps.push(p.x); if ([2, 4, 5, 7].includes(p.x)) phase++; if (p.x === 9) pairs++ },
+      ringing: async () => true, answer: async () => true, active: async () => pairs < 2,
+      sleep: async () => {}, maxSteps: 15
+    })
+    expect(ok).toBe(true)
+    expect(taps).toEqual([2, 4, 5, 7, 8, 9, 8, 9])
+  })
   it('텍스트 통화가 켜진 뒤 통화 화면에서 자막 화면으로 넘긴다', async () => {
     let phase = 0
     let swiped = false
