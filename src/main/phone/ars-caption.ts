@@ -27,7 +27,10 @@ export function planArsKeypad(
   if (!verifiedCall || !/^[0-9]{2}$/.test(challenge)) return null
   const points: { x: number; y: number }[] = []
   for (const digit of challenge) {
-    const isKey = (value: string): boolean => new RegExp(`^${digit}(?:\\s+[A-Z,+]+)?$`).test(value.trim())
+    const isKey = (value: string): boolean => {
+      const text = value.replace(/&#(?:10|13|x0*[ad]);/gi, ' ').trim()
+      return new RegExp(`^${digit}(?:\\s+[A-Z,+]+)?$`).test(text)
+    }
     const matches = elements.filter((e) => e.clickable && (isKey(e.text) || isKey(e.contentDesc ?? '')))
     if (matches.length !== 1) return null
     points.push({ ...matches[0].center })

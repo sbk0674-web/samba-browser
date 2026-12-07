@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { planArsKeypad, readArsChallenge } from '../src/main/phone/ars-caption'
+import { parseUiXml } from '../src/main/phone/uitree'
 
 describe('ARS 안내 자막', () => {
   it('새 안내에서 입력 요청이 붙은 두 자리만 읽는다', () => {
@@ -55,6 +56,14 @@ describe('통화 키패드', () => {
     const seven = { ...button('7', 20), text: '', contentDesc: '7\nP,Q,R,S' }
     expect(planArsKeypad('27', [two, seven], true)).toEqual([
       { x: 15, y: 6 }, { x: 25, y: 6 }
+    ])
+  })
+
+  it('안드로이드 XML의 줄바꿈 코드가 포함된 키패드를 읽는다', () => {
+    const xml = '<hierarchy><node text="" content-desc="2&#10;A,B,C" class="android.widget.Button" clickable="true" bounds="[0,0][20,20]"/>' +
+      '<node text="" content-desc="7&#10;P,Q,R,S" class="android.widget.Button" clickable="true" bounds="[20,0][40,20]"/></hierarchy>'
+    expect(planArsKeypad('27', parseUiXml(xml, 'phone', 'incall').elements, true)).toEqual([
+      { x: 10, y: 10 }, { x: 30, y: 10 }
     ])
   })
 })
