@@ -1,4 +1,4 @@
-let B=e=>e.role=='button',X=e=>e.role=='textbox',J=(r,g)=>e=>e.role==r&&g.test(e.text);
+let B=e=>e.role=='button',K=e=>e.role=='checkbox',U=e=>B(e)&&e.text=='사용',T=(i,v,c)=>page.type(i,v,c),X=e=>e.role=='textbox',J=(r,g)=>e=>e.role==r&&g.test(e.text);
 function pe(t){let o=[];for(let l of t.split('\n')){let m=l.match(/^\[(\d+)\]\s+(\S+)(?:\s+"([^"]*)")?(?:\s+name=\S+)?(?:\s+value="([^"]*)")?/);if(m)o.push({id:+m[1],role:m[2],text:m[3]||'',value:m[4]??null})}return o.sort((a,b)=>a.id-b.id)}async function E(q){let er;for(let i=0;i<10;i++){try{return pe((await page.get({query:q})).tree)}catch(e){er=e;await S(800)}}throw er}async function C(id){try{await page.click(id)}catch{await S(1000)}}function L(a,f){return a.filter(f).pop()||null}
 let A=args||{},name0=(A.name||'').trim(),name=name0.replace(/\*/g,'O'),addr=(A.address||'').trim(),det0=(A.address_detail||A.detail||'').trim(),R={name:null,phone:null,address:null,saved:!1,gift:!1};if(!name||!addr)return{...R,error:'args'};
 let O=u=>/^https:\/\/www\.lotteon\.com\/p\/(?:order\/)?orderSheet(?:[/?#]|$)/i.test(u||"");let F=e=>({...R,error:e}),S=sleep;
@@ -10,7 +10,7 @@ let jb=cut?null:full.match(/^(.*?[가-힣](?:동|리|가)\s+\d+(?:-\d+)?)(?![\d-
 let query=(cut?cut[1]:(jb?jb[1]:addr.replace(/[,\s]+$/,''))).replace(/(번길)(\d)/,'$1 $2');let rest=(jb?jb[2]:'').trim();
 let detail=(det0&&!det0.startsWith(addr)&&!joined&&!detFull)?((rest&&!det0.includes(rest)?rest+' ':'')+det0):(cut?cut[2]:rest).trim();
 await page.waitFor(/받는 분 주소로 보내기|새 ?배송지 ?추가|변경|받는 분을 입력/,12000).catch(()=>0);
-let add=null,n0=L(await E('받는 분을 입력'),J('textbox',/받는 분/)),rr=n0?[]:(await E('받는 분 주소로 보내기')).filter(e=>e.role=='radio'&&/주소로/.test(e.text));
+let add=null,n0=L(await E('받는 분을 입력'),J('textbox',/받는 분/)),rr=n0?[]:(await E('받는 분 주소로 보내기')).filter(J('radio',/주소로/));
 if(n0){R.gift=!0}else if(rr.length){R.gift=!0;await C(rr[0].id);await S(1200);
 let gb=async t=>{let k='배송지 '+t+'하기';return L(await E(k),e=>B(e)&&e.text.includes(k))};let b=await gb('선택')||await gb('수정');
 if(!b)return F('gab');
@@ -30,7 +30,7 @@ let nameQ=R.gift?'받는 분':'받는 분을 입력';
 for(let i=0;i<6&&!n;i++){n=L(await E(nameQ),J('textbox',/받는 분/));if(!n)await S(700)}
 if(!n)return F('nm');
 if(A.expect&&String(n.value).replace(/\s/g,'')!=A.expect)return F('slot');
-await page.type(n.id,name,!0);
+await T(n.id,name,!0);
 let dl=await E('휴대폰');let p=L(dl,J('textbox',/휴대폰/))||L(await E('하이픈'),X);R.phone_field_id=p?.id??null;
 let z=L(dl,J('button',/우편번호/))||L(await E('우편번호 찾기'),e=>B(e));
 if(!z)return F('zp');
@@ -41,12 +41,12 @@ if(!si)return F('ai');
 let NS=s=>String(s).replace(/\s+/g,''),roadKey=((full.match(/[가-힣A-Za-z.]+로\s*\d+번길(?=\s*\d)/)||full.match(/[가-힣A-Za-z0-9.]+(?:로|길)(?=\s*\d)/)||full.match(/[가-힣]+(?:동|리|가)(?=\s+\d)/)||[''])[0]);
 let RN=s=>s.replace(/(서해|검단)구/g,'서구'),guKeys=(RN(full).match(/[가-힣]{1,6}(?:시|군|구)(?=\s)/g)||[]).filter(k=>!/(특별자치|광역|특별)시$/.test(k));
 let pz=String(A.postal_code||'').trim(),rb=roadKey?NS(roadKey+((full.split(roadKey)[1]||'').match(/^\s*\d+(-\d+)?/)||[''])[0]):'~';
-let okLine=t=>{let n=RN(NS(t));if(roadKey&&!n.includes(NS(roadKey)))return false;if(pz&&n.includes('['+pz+']'))return true;if(guKeys.length&&!guKeys.some(k=>n.includes(k))&&!n.endsWith(rb))return false;return true};
-async function search(q,po){await page.type(si.id,q,!0);
+let okLine=t=>{let n=RN(NS(t));if(roadKey&&!n.includes(NS(roadKey)))return!1;if(pz&&n.includes('['+pz+']'))return!0;if(guKeys.length&&!guKeys.some(k=>n.includes(k))&&!n.endsWith(rb))return!1;return!0};
+async function search(q,po){await T(si.id,q,!0);
 let sb=(await E('검색')).filter(e=>B(e)&&e.text=='검색'&&e.id>si.id)[0];if(sb)await C(sb.id);
 for(let i=0;i<6;i++){await S(400);let ls=(await E('[')).filter(J('link',/^\[\d{5}\]/));
 if(ls.length){let b=null,sc=-1;let exact=l=>NS(l.text).split(rb).slice(1).some(x=>!/^[\d-]/.test(x));for(let l of ls.filter(l=>okLine(l.text)&&(!po||pmz(l)))){let s=nums(l.text).filter(x=>want.includes(x)).length+(pmz(l)?100:0)+50*exact(l);if(s>sc){sc=s;b=l}}
-if(jb&&b&&exact(b)&&ls.filter(exact).length===1)b.pair=b.text;
+if(jb&&b&&exact(b)&&ls.filter(exact).length==1)b.pair=b.text;
 if(b||!po||i>=5)return b}}
 return null}
 let pmz=h=>!!(h&&pz&&h.text.includes('['+pz+']'));
@@ -58,14 +58,14 @@ for(let q of alts){if(hit)break;if(q&&q!=query)hit=await search(q)}
 if(!hit)return F('res-nf');
 await C(hit.id);await S(800);
 let lt=hit.text;R.zip=lt.slice(1,6);
-let dd=await E('상세주소');for(let i=0;i<8&&!L(dd,e=>X(e)&&e.id>hit.id);i++){await S(500);dd=await E('상세주소')}let d=L(dd,X);if(detail.length>20){if(NS(lt).includes(NS(rest)))detail=detail.replace(rest,'');detail=detail.replace(/\([^()]*\)/g,m=>m.match(/[^(),]+/g)?.every(t=>lt.split(/[(),\s]+/).includes(NS(t)))?'':m).trim()}if(detail.length>20)return F('detail-long');if(d)await page.type(d.id,detail,!1);if(R.edited){let en=String(A.entrance||'');let x=L(await E('예: #1234'),X);if(x)await page.type(x.id,en,!1);if(en)R.entrance=!!x;x=L(await E('공동현관 출입정보'),e=>e.role=='checkbox');if(x&&(x.value=='on')==!en)await C(x.id);x=L(await E('배송 요청사항'),X);if(x)await page.type(x.id,'',!1)}
+let dd=await E('상세주소');for(let i=0;i<8&&!L(dd,e=>X(e)&&e.id>hit.id);i++){await S(500);dd=await E('상세주소')}let d=L(dd,X);if(detail.length>20){if(NS(lt).includes(NS(rest)))detail=detail.replace(rest,'');let W=(' '+lt+' '+detail.replace(/\(.*?\)/g,'')).split(/[(),\s]+/);detail=detail.replace(/\([^()]*\)/g,m=>m.match(/[^(),]+/g)?.every(t=>W.includes(NS(t))||t.split(' ').every(p=>W.includes(p)))?'':m).trim()}if(detail.length>20)return F('detail-long');if(d)await T(d.id,detail,!1);if(R.edited){let en=String(A.entrance||'');let x=L(await E('예: #1234'),X);if(x)await T(x.id,en,!1);if(en)R.entrance=!!x;x=L(await E('공동현관 출입정보'),K);if(x&&(x.value=='on')==!en)await C(x.id);x=L(await E('배송 요청사항'),X);if(x)await T(x.id,'',!1)}
 R.address_detail=detail||null;
-let use=L(dd,e=>B(e)&&e.text=='사용')||L(await E('사용'),e=>B(e)&&e.text=='사용'&&e.id>hit.id);
+let use=L(dd,U)||L(await E('사용'),e=>U(e)&&e.id>hit.id);
 if(use){await C(use.id);await S(800)}
-if(!R.gift){let ag=L(await E('수취인정보'),e=>e.role=='checkbox');if(ag&&ag.value!='on')await C(ag.id)}
+if(!R.gift){let ag=L(await E('수취인정보'),K);if(ag&&ag.value!='on')await C(ag.id)}
 let ad=lt.replace(/^\[\d{5}\]\s*/,''),ri=ad.indexOf('도로명 ');
 let roadPart=ri>=0?ad.slice(ri+4).trim():ad,jibPart=ri>=0?ad.slice(0,ri).replace(/^지번\s*/,'').trim():'';
-let SI={'경북':'경상북도','경남':'경상남도','전북':'전북특별자치도','전남':'전라남도','충북':'충청북도','충남':'충청남도'};
+let SI={경북:'경상북도',경남:'경상남도',전북:'전북특별자치도',전남:'전라남도',충북:'충청북도',충남:'충청남도'};
 let full1=s=>s.replace(/^[가-힣]{2}(?=\s)/,m=>SI[m]||m);
 let sel=jb&&jibPart?jibPart:roadPart;
 let f1=full1(sel);R.address=SI[addr.slice(0,2)]?sel:f1.startsWith(addr.split(' ')[0])?f1:sel;

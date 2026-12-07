@@ -125,3 +125,33 @@ def test_building_name_is_kept_out_of_detail_only_when_official_line_has_it():
     out = run_script(args, {'경기도 예시시 예시구 예시동 683': [line]})
     assert out['result'].get('error') == 'detail-long'
     assert not any(x[0] == 90 for x in out['typed'])
+
+
+def test_jibun_hint_and_repeated_building_are_dropped():
+    """괄호 참고항목의 지번('불로동 308')은 공식 줄 낱말로, 건물명은 괄호 밖 상세주소에 이미 있으면 뗀다.
+
+    실기 2026-12-06 3486305926 2916005319: '월드아파트 101동1301호 (불로동 308, 월드아파트)' 32자 →
+    '불로동 308' 을 한 낱말로 비교하고 건물명이 공식 줄에 없어 괄호를 못 떼 detail-long 으로 멈췄다.
+    """
+    args = {
+        'name': '테스트',
+        'address': '인천 서구 예시로 836',
+        'address_detail': '예시아파트 101동1301호 (예시동 308, 예시아파트)',
+    }
+    line = '[23458] 인천 검단구 예시동 308 도로명 인천 검단구 예시로 836'
+    out = run_script(args, {args['address']: [line]})
+    assert out['result'].get('error') is None, out['result']
+    assert [90, '예시아파트 101동1301호'] in out['typed']
+
+
+def test_hint_building_absent_everywhere_still_blocks():
+    """괄호 속 건물명이 공식 줄에도 괄호 밖에도 없으면 예전처럼 멈춘다(배송 정보를 버리지 않는다)."""
+    args = {
+        'name': '테스트',
+        'address': '인천 서구 예시로 836',
+        'address_detail': '예시아파트 101동1301호 (예시동 308, 다른건물)',
+    }
+    line = '[23458] 인천 검단구 예시동 308 도로명 인천 검단구 예시로 836'
+    out = run_script(args, {args['address']: [line]})
+    assert out['result'].get('error') == 'detail-long'
+    assert not any(x[0] == 90 for x in out['typed'])
