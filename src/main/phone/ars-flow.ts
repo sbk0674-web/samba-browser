@@ -29,6 +29,7 @@ export async function runLotteArs(deps: ArsDeps): Promise<boolean> {
       await deps.sleep(300)
       continue
     }
+    if (phase !== 'request' && !(await deps.active())) return false
     const screen = await deps.screen()
     const texts = screen.elements.map(label)
     if (phase === 'request') {

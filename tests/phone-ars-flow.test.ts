@@ -46,10 +46,23 @@ describe('롯데카드 ARS', () => {
     ]
     const taps: number[] = []
     let idx = 0
+    let activeChecks = 0
     const ok = await runLotteArs({ screen: async () => snapshots[Math.min(idx++, snapshots.length - 1)],
       tap: async (p) => { taps.push(p.x) }, ringing: async () => true, answer: async () => true,
-      active: async () => false, sleep: async () => {}, maxSteps: 8 })
+      active: async () => ++activeChecks < 4, sleep: async () => {}, maxSteps: 8 })
     expect(ok).toBe(false)
     expect(taps).toEqual([2, 4, 5, 7])
+  })
+
+  it('전화가 끊기면 자막을 계속 기다리지 않고 종료한다', async () => {
+    const snapshots = [screen(node(1, 'ARS인증'), node(2, 'ARS 전화요청', true)),
+      screen(node(3, '롯데카드'), node(4, '통화 어시스트', true))]
+    let idx = 0
+    let reads = 0
+    const ok = await runLotteArs({ screen: async () => { reads++; return snapshots[Math.min(idx++, 1)] },
+      tap: async () => {}, ringing: async () => true, answer: async () => true,
+      active: async () => false, sleep: async () => {}, maxSteps: 20 })
+    expect(ok).toBe(false)
+    expect(reads).toBe(1)
   })
 })
