@@ -177,3 +177,15 @@ def test_prefer_search_line_that_contains_building_name_from_order():
     assert out['result'].get('error') is None
     assert out['picked'] == lines[1]
     assert [90, '113동1402호'] in out['typed']
+
+
+def test_empty_detail_gets_placeholder_so_lotteon_accepts_use_button():
+    """단독주택처럼 상세주소가 비어 오면 롯데온이 '상세주소를 입력해 주세요'로 사용을 막는다 —
+    빈 값 대신 '없음'을 넣는다(실기 2026-12-07 20261207B73031:1144251006 경북 봉화군 숲터길 35-9)."""
+    args = {'name': '테스트', 'address': '경북 봉화군 숲터길 35-9', 'address_detail': ''}
+    line = '[36267] 경북 봉화군 봉화읍 해저리 123 도로명 경북 봉화군 숲터길 35-9'
+    out = run_script(args, {args['address']: [line]})
+    assert out['result'].get('error') is None, out['result']
+    assert [90, '없음'] in out['typed']
+    assert [90, ''] not in out['typed']
+    assert out['result']['zip'] == '36267'
