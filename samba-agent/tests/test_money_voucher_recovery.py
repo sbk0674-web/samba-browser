@@ -1090,6 +1090,19 @@ def test_old_lock_of_dead_process_is_taken_over(tmp_path: Path):
 # ─── 미결제 입증 조건: 창 경과·검증된 계정·새로고침 ───
 
 
+@pytest.mark.parametrize('evidence', [
+    {'reason': '비밀번호 입력 뒤 폰 거절 — [결제 완료] 6회에도 완료 화면 없음'},
+    {'reason': '폰 승인 ok 뒤 주문 완료 화면 안 보임', 'phone_pin_entered': True},
+])
+def test_high_value_pin_entered_without_order_remains_unresolved(tmp_path: Path, evidence: dict):
+    run = _run('R1', buy.R_NOT_PAID, attempt_id='A1', amount=300_000,
+               **evidence)
+    env = Env(tmp_path, runs=[run], atts=[_att('A1', amount=300_000)])
+    verdict = env.recovery(FakeReg([HIST], BALS)).assess_attempt('A1')
+    assert verdict.kind == rec.V_UNKNOWN
+    assert env.atts()[0]['state'] == rec.A_INTENT
+
+
 def test_not_paid_not_proven_before_pay_window_has_passed(tmp_path: Path):
     env = _blocked_env(tmp_path)
     early = datetime(2026, 12, 1, 17, 18, 13, tzinfo=KST)  # 결제하기 후 20분 — 창(45분) 안

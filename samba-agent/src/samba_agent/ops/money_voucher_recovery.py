@@ -747,6 +747,10 @@ class Recovery:
             # 이 실행에서 카드 승인한도 거절 응답이 있었는데 주문내역에는 새 주문이 보인다 — 증거가 서로 충돌한다.
             # 명시적 주문·결제 식별자(위 '결제 기록')가 없으면 후보 1개만 보고 결제·등록으로 인정하지 않고 보류한다(기록도 바꾸지 않음).
             return Verdict(V_UNKNOWN, None, '승인한도 거절 기록과 주문내역의 새 주문이 충돌 — 명시적 주문 식별자 없이 후보만으로 결제 인정 불가')
+        if v.kind == V_NOT_PAID and run is not None and att.get('amount', AMOUNT_KRW) >= 100_000:
+            pin_entered = run.get('phone_pin_entered') is True or str(run.get('reason') or '').startswith('비밀번호 입력 뒤 폰 거절')
+            if pin_entered:
+                return Verdict(V_UNKNOWN, None, '비밀번호 입력 후 주문이 없어 카드 승인 상태를 확인할 수 없음')
         if v.kind == V_NOT_PAID:
             if run is not None and run.get('result') != buy.R_NOT_PAID:
                 self._rewrite_run(run, buy.R_NOT_PAID, None, v.why)

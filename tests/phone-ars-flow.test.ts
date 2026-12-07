@@ -11,6 +11,27 @@ function screen(...elements: PhoneElement[]): PhoneScreen {
 }
 
 describe('롯데카드 ARS', () => {
+  it('텍스트 통화가 켜진 뒤 통화 화면에서 자막 화면으로 넘긴다', async () => {
+    let phase = 0
+    let swiped = false
+    const taps: number[] = []
+    const ok = await runLotteArs({
+      screen: async () => {
+        if (phase === 0) return screen(node(1, 'ARS인증'), node(2, 'ARS 전화요청', true))
+        if (phase === 1) return screen(node(3, '롯데카드'), node(4, '통화 어시스트', true))
+        if (phase === 2) return screen(node(3, '롯데카드'), node(5, '텍스트 통화, 버튼', true))
+        if (!swiped) return screen(node(3, '롯데카드'), node(6, '키패드', true))
+        if (phase === 3) return screen(node(3, '롯데카드'), node(7, '09번호를 전화기에 입력해 주세요.'), node(8, '키패드 열기', true))
+        return screen(node(3, '롯데카드'), node(9, '0', true), node(10, '9\nW,X,Y,Z', true))
+      },
+      tap: async (p) => { taps.push(p.x); if ([2, 4, 5, 8].includes(p.x)) phase++ },
+      swipe: async () => { swiped = true },
+      ringing: async () => true, answer: async () => true, active: async () => true,
+      sleep: async () => {}, maxSteps: 12
+    })
+    expect(ok).toBe(true)
+    expect(taps).toEqual([2, 4, 5, 8, 9, 10])
+  })
   it('ARS 요청부터 전화·텍스트 통화·번호 입력을 한 번씩 진행한다', async () => {
     const snapshots = [
       screen(node(1, 'ARS인증'), node(2, 'ARS 전화요청', true)),

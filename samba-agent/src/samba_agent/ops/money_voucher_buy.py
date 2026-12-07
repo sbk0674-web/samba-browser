@@ -1532,6 +1532,8 @@ class Runner:
             verdict = self.close_for_no_phone(baseline, since, hardware)
             if verdict is not None:
                 return verdict
+        if not refused or pin_entered(steps):
+            self.save(phone_pin_entered=True)
         if not refused:
             with contextlib.suppress(BridgeError):
                 self.bridge.call('run_js', code=_LOTTECARD_DONE_JS)

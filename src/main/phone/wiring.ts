@@ -630,6 +630,7 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
         return runLotteArs({
           screen: () => screen(serial),
           tap: (point) => deps.ops.tap(serial, point.x, point.y),
+          swipe: (from, to) => deps.ops.swipe(serial, from, to, 220),
           ringing: async () => (await callStates()).includes('1'),
           active: async () => (await callStates()).includes('2'),
           answer: async () => {

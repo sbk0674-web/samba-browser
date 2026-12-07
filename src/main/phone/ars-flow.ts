@@ -5,6 +5,7 @@ import { planArsKeypad, readArsChallenge } from './ars-caption'
 interface ArsDeps {
   screen: () => Promise<PhoneScreen>
   tap: (point: { x: number; y: number }) => Promise<void>
+  swipe?: (from: { x: number; y: number }, to: { x: number; y: number }) => Promise<void>
   ringing: () => Promise<boolean>
   answer: () => Promise<boolean>
   active: () => Promise<boolean>
@@ -22,6 +23,7 @@ export async function runLotteArs(deps: ArsDeps): Promise<boolean> {
   let phase: 'request' | 'ring' | 'assist' | 'text' | 'caption' | 'keypad' = 'request'
   let code: string | null = null
   let repeated = false
+  let openedCaption = false
   const deadline = Date.now() + 150_000
   for (let i = 0; i < (deps.maxSteps ?? 100) && Date.now() < deadline; i++) {
     if (phase === 'ring') {
@@ -49,6 +51,11 @@ export async function runLotteArs(deps: ArsDeps): Promise<boolean> {
         code = readArsChallenge([], texts)
         const button = find(screen, /^키패드 열기(?:, 버튼)?$/)
         if (code && button) { await deps.tap(button.center); phase = 'keypad' }
+        else if (!openedCaption && deps.swipe && find(screen, /^키패드(?:, 버튼)?$/)) {
+          openedCaption = true
+          await deps.swipe({ x: Math.round(screen.width * 0.8), y: Math.round(screen.height * 0.47) },
+            { x: Math.round(screen.width * 0.15), y: Math.round(screen.height * 0.47) })
+        }
         else if (!code && !repeated) {
           const retry = screen.elements.find((e) => label(e) === '다시 말씀해 주세요')
           if (retry) { await deps.tap(retry.center); repeated = true }
