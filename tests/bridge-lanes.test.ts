@@ -70,6 +70,29 @@ describe('브릿지 레인', () => {
 })
 
 describe('레인 탭 보기', () => {
+  it('각 레인은 자기 작업 탭의 경고만 받고 다른 탭의 경고는 건드리지 않는다', () => {
+    const tabs = [{ id: 'visible' }, { id: 'a' }, { id: 'b' }]
+    const messages = new Map([['visible', '사람 경고'], ['a', '상품 한도'], ['b', '다른 레인 경고']])
+    const real = {
+      list: () => tabs,
+      listTargets: () => tabs.map((t) => ({ ...t, kind: 'tab', title: '', url: '', active: false })),
+      get: (id: string) => tabs.find((t) => t.id === id) ?? null,
+      takeDialogMessage: (id?: string) => {
+        const key = id ?? 'visible'
+        const value = messages.get(key) ?? null
+        messages.delete(key)
+        return value
+      }
+    } as unknown as TabManager
+    const stateA = newLaneState(); stateA.owned.add('a'); stateA.current = 'a'
+    const stateB = newLaneState(); stateB.owned.add('b'); stateB.current = 'b'
+    const a = laneTabs(real, stateA); const b = laneTabs(real, stateB)
+    expect(a.takeDialogMessage()).toBe('상품 한도')
+    expect(a.takeDialogMessage('b')).toBeNull()
+    expect(b.takeDialogMessage()).toBe('다른 레인 경고')
+    expect(real.takeDialogMessage()).toBe('사람 경고')
+  })
+
   it('작업 탭의 자식과 손자 탭을 추적하고 사용자 탭은 보존한다', () => {
     const tabs = [
       { id: 'root', openerId: undefined },

@@ -45,6 +45,12 @@ export function laneTabs(real: TabManager, state: LaneState): TabManager {
     (t.kind === 'popup' && typeof t.openerId === 'string' && owns(t.openerId))
   const alive = (id: string): boolean => real.listTargets().some((t) => t.id === id && mine(t))
   const overrides: Partial<Record<keyof TabManager, unknown>> = {
+    // 경고도 레인의 작업 탭에서만 꺼낸다 — 기본 창의 경고나 다른 레인의 경고와 섞지 않는다.
+    takeDialogMessage: (id?: string): string | null => {
+      const target = id ?? state.current
+      if (!target || !alive(target)) return null
+      return real.takeDialogMessage(target)
+    },
     list: () => real.list().filter((t) => owns(t.id)),
     listTargets: (): AgentTarget[] =>
       real
