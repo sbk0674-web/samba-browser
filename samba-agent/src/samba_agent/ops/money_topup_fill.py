@@ -886,6 +886,26 @@ class Filler:
         if self.max_count < 1:
             self.stop('--live-balance 는 --max-count 양수(결제 장수 상한)가 필요')
             return self._live_summary()
+        if self.buyers is not None and self.ledger is not None:
+            from datetime import date
+
+            try:
+                attempts = self.ledger.attempts()
+            except (rec.LogCorrupt, OSError) as e:
+                self.stop(f'상품 구매 한도 기록을 읽지 못함: {type(e).__name__}')
+                return self._live_summary()
+            today = buy.now_kst().date()
+            for item in attempts:
+                if item.get('state') != rec.A_NOT_PAID or item.get('note') != '상품 구매 수량 한도':
+                    continue
+                buyer, amount, available = item.get('buyer'), item.get('amount'), item.get('product_limit_available_on')
+                if buyer not in self.buyers or type(amount) is not int or not isinstance(available, str):
+                    continue
+                try:
+                    if today < date.fromisoformat(available):
+                        self.exhausted_products.add((buyer, amount))
+                except ValueError:
+                    continue
         baseline_done = self.send_via == 'link'
         self.switch_to = None
         self.outcome = None
@@ -987,7 +1007,10 @@ class Filler:
             ps = self.pay(confirmed_prev or self.force_first or self._slot_first_force())
             kind = classify_pay(ps)
             if self.buyers is not None and product_limit_before_payment(ps):
-                self._ledger_close(att, rec.A_NOT_PAID, run_id=ps.get('run_id'), note='상품 구매 수량 한도')
+                fields: dict[str, Any] = {'run_id': ps.get('run_id'), 'note': '상품 구매 수량 한도'}
+                if isinstance(ps.get('product_limit_available_on'), str):
+                    fields['product_limit_available_on'] = ps['product_limit_available_on']
+                self._ledger_close(att, rec.A_NOT_PAID, **fields)
                 self.exhausted_products.add((self.current_buyer, self.current_amount))
                 self.sleep(2.0)
                 continue

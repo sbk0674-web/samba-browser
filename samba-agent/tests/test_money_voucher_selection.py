@@ -5,6 +5,20 @@ def test_target_and_amount_priority():
     assert choose_voucher(
         balances={'first': 1_610_000, 'second': 0},
         targets=['first', 'second'], buyers=['a', 'b'], exhausted=set(),
+    ) == ('second', 'a', 500_000)
+
+
+def test_target_is_skipped_if_next_voucher_exceeds_room():
+    assert choose_voucher(
+        balances={'first': 1_510_000, 'second': 0}, targets=['first', 'second'],
+        buyers=['a'], exhausted=set(),
+    ) == ('second', 'a', 500_000)
+
+
+def test_smaller_voucher_is_used_only_after_higher_voucher_reaches_limit():
+    assert choose_voucher(
+        balances={'first': 1_510_000}, targets=['first'], buyers=['a'],
+        exhausted={('a', 500_000)},
     ) == ('first', 'a', 300_000)
 
 

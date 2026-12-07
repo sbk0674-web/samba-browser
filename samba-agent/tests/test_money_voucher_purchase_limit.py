@@ -1,6 +1,7 @@
 import pytest
 
 from samba_agent.ops import money_voucher_buy as buy
+from samba_agent.ops import money_voucher_purchase_limit as limit
 from samba_agent.ops.money_voucher_purchase_limit import is_purchase_limit_dialog
 
 
@@ -12,6 +13,16 @@ from samba_agent.ops.money_voucher_purchase_limit import is_purchase_limit_dialo
 ])
 def test_explicit_product_limit_dialog(message):
     assert is_purchase_limit_dialog(message, source='product_dialog')
+
+
+def test_purchase_available_date_requires_verified_product_limit():
+    alert = ('다음 상품의 최대 구매수량을 이미 구매하셨으므로 더 이상 구매하실 수 없습니다. '
+             '30일 동안 최대 2개까지 구매가능합니다. 구매가능일 : 2026-12-31')
+    assert hasattr(limit, 'purchase_available_date')
+    assert limit.purchase_available_date(alert, source='product_dialog') == '2026-12-31'
+    assert limit.purchase_available_date(alert, source='payment_popup') is None
+    assert limit.purchase_available_date('카드 한도를 초과했습니다. 구매가능일 : 2026-12-31', source='product_dialog') is None
+    assert limit.purchase_available_date(alert.replace('2026-12-31', '2026-02-31'), source='product_dialog') is None
 
 
 @pytest.mark.parametrize('message,source', [
@@ -44,12 +55,13 @@ def test_checkout_stops_on_confirmed_product_limit(tmp_path, monkeypatch):
     def fake_js(code):
         calls.append(code)
         return {'ok': True, 'tab': 't1', '_page_dialogs': [
-            '최대 구매수량을 이미 구매하셨으므로 더 이상 구매하실 수 없습니다.'
+            '최대 구매수량을 이미 구매하셨으므로 더 이상 구매하실 수 없습니다. 구매가능일 : 2026-12-31'
         ]}
     monkeypatch.setattr(runner, 'js', fake_js)
     with pytest.raises(buy.Abort, match='상품 구매 수량 한도'):
         runner.open_checkout()
     assert runner.summary['product_purchase_limit'] is True
+    assert runner.summary['product_limit_available_on'] == '2026-12-31'
     assert len(calls) == 1
 
 

@@ -1218,8 +1218,14 @@ class Runner:
         messages = list(dialogs) if isinstance(dialogs, list) else []
         if r.get('ok') is False and isinstance(r.get('product_dialog'), str):
             messages.append(r['product_dialog'])
-        if any(is_purchase_limit_dialog(message, source='product_dialog') for message in messages):
+        limit_message = next((message for message in messages if is_purchase_limit_dialog(message, source='product_dialog')), None)
+        if limit_message is not None:
+            from samba_agent.ops.money_voucher_purchase_limit import purchase_available_date
+
             self.summary['product_purchase_limit'] = True
+            available_on = purchase_available_date(limit_message, source='product_dialog')
+            if available_on:
+                self.summary['product_limit_available_on'] = available_on
             raise Abort('상품 구매 수량 한도 초과 — 결제 시작 전 중단')
         if not r.get('ok'):
             if isinstance(r.get('product_dialog'), str) and r['product_dialog'].strip():

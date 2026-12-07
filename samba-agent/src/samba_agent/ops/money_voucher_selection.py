@@ -31,18 +31,19 @@ def choose_voucher(
     """명시적 상품 구매 제한을 확인한 계정·금액만 제외한다."""
     if not buyers:
         return None
+    next_voucher = next(
+        ((buyer, amount) for buyer in buyers for amount in DENOMINATIONS
+         if min_amount <= amount <= max_amount and (buyer, amount) not in exhausted),
+        None,
+    )
+    if next_voucher is None:
+        return None
+    buyer, amount = next_voucher
     for target in targets:
         balance = balances.get(target)
         if type(balance) is not int or balance < 0:
             return None
         room = target_amount - balance
-        if room < DENOMINATIONS[-1]:
-            continue
-        for buyer in buyers:
-            for amount in DENOMINATIONS:
-                if amount > room or amount > max_amount or amount < min_amount:
-                    continue
-                if (buyer, amount) not in exhausted:
-                    return target, buyer, amount
-        return None
+        if room >= amount:
+            return target, buyer, amount
     return None
