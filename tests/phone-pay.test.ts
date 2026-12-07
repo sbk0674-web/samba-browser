@@ -544,7 +544,7 @@ describe('롯데카드 앱카드(lottecard)', () => {
       ars, ars,
       screen('phone', [caller, el(41, '통화 어시스트')]),
       screen('phone', [caller, el(42, '텍스트 통화, 버튼')]),
-      screen('phone', [caller, el(43, '2 7번호를 전화기에 입력해 주세요.', { clickable: false }), el(44, '키패드 열기')]),
+      screen('phone', [caller, el(43, '이 칠 번호를 전화기에 입력해 주세요.', { clickable: false }), el(44, '키패드 열기')]),
       screen('phone', [caller, el(45, '2\nA,B,C'), el(46, '7\nP,Q,R,S')]), done, done] })
     withCodeKeypad(h)
     h.deps.handleLotteArs = async (serial) => runLotteArs({

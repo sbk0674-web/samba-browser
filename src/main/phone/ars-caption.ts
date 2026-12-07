@@ -1,7 +1,10 @@
 // 통화 자막에서 확인된 형식만 읽는다. 인증번호와 통화 내용은 기록하지 않는다.
 import type { PhoneElement } from '../../shared/phone-snapshot'
 
-const CHALLENGE = /^\s*([0-9])\s*([0-9])\s*번호를\s*전화기에\s*입력해\s*주세요[.!]?\s*$/u
+const CHALLENGE = /^\s*([0-9영공일이삼사오육륙칠팔구])\s*([0-9영공일이삼사오육륙칠팔구])\s*번호를\s*전화기에\s*입력해\s*주세요[.!]?\s*$/u
+const KOREAN_DIGITS: Record<string, string> = {
+  영: '0', 공: '0', 일: '1', 이: '2', 삼: '3', 사: '4', 오: '5', 육: '6', 륙: '6', 칠: '7', 팔: '8', 구: '9'
+}
 
 /** 통화 시작 전에 없던 자막에서 서로 같은 한 개의 두 자리 안내만 허용한다. */
 export function readArsChallenge(before: readonly string[], current: readonly string[]): string | null {
@@ -10,7 +13,7 @@ export function readArsChallenge(before: readonly string[], current: readonly st
   for (const line of current) {
     if (old.has(line)) continue
     const match = CHALLENGE.exec(line)
-    if (match) found.add(match[1] + match[2])
+    if (match) found.add((KOREAN_DIGITS[match[1]] ?? match[1]) + (KOREAN_DIGITS[match[2]] ?? match[2]))
   }
   return found.size === 1 ? [...found][0] : null
 }

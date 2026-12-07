@@ -6,6 +6,12 @@ describe('ARS 안내 자막', () => {
     expect(readArsChallenge(['이전 안내'], ['이전 안내', '2 7번호를 전화기에 입력해 주세요.'])).toBe('27')
   })
 
+  it('실제 텍스트 통화의 한글 숫자와 숫자 혼합도 읽는다', () => {
+    expect(readArsChallenge([], ['오 사 번호를 전화기에 입력해 주세요.'])).toBe('54')
+    expect(readArsChallenge([], ['공 칠번호를 전화기에 입력해 주세요.'])).toBe('07')
+    expect(readArsChallenge([], ['3 육번호를 전화기에 입력해 주세요.'])).toBe('36')
+  })
+
   it('같은 문구가 통화 전에 이미 있었다면 무시한다', () => {
     const old = ['2 7번호를 전화기에 입력해 주세요.']
     expect(readArsChallenge(old, old)).toBeNull()

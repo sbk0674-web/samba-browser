@@ -16,7 +16,7 @@ describe('롯데카드 ARS', () => {
       screen(node(1, 'ARS인증'), node(2, 'ARS 전화요청', true)),
       screen(node(3, '롯데카드'), node(4, '통화 어시스트', true)),
       screen(node(3, '롯데카드'), node(5, '텍스트 통화, 버튼', true)),
-      screen(node(3, '롯데카드'), node(6, '2 7번호를 전화기에 입력해 주세요.'), node(7, '키패드 열기', true)),
+      screen(node(3, '롯데카드'), node(6, '이 칠 번호를 전화기에 입력해 주세요.'), node(7, '키패드 열기', true)),
       screen(node(3, '롯데카드'), node(8, '2\nA,B,C', true), node(9, '7\nP,Q,R,S', true))
     ]
     const taps: number[] = []
