@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { planArsKeypad, readArsChallenge } from '../src/main/phone/ars-caption'
 import { parseUiXml } from '../src/main/phone/uitree'
+import type { PhoneElement } from '../src/shared/phone-snapshot'
 
 describe('ARS 안내 자막', () => {
   it('새 안내에서 입력 요청이 붙은 두 자리만 읽는다', () => {
@@ -33,7 +34,7 @@ describe('ARS 안내 자막', () => {
 })
 
 describe('통화 키패드', () => {
-  const button = (digit: string, x: number) => ({
+  const button = (digit: string, x: number): PhoneElement => ({
     id: x, text: digit, className: 'Button', clickable: true, isSecret: false,
     bounds: { l: x, t: 1, r: x + 10, b: 11 }, center: { x: x + 5, y: 6 }
   })
