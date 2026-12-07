@@ -155,3 +155,25 @@ def test_hint_building_absent_everywhere_still_blocks():
     out = run_script(args, {args['address']: [line]})
     assert out['result'].get('error') == 'detail-long'
     assert not any(x[0] == 90 for x in out['typed'])
+
+
+def test_prefer_search_line_that_contains_building_name_from_order():
+    """같은 지번 줄이 둘이면(건물명만 다름) 주문의 건물명이 들어 있는 줄을 골라야 상세주소가 20자 안에 든다.
+
+    실기 2026-12-07 762033167171603: 첫 줄 '…2673-8 양산2차e-편한세상' 과 둘째 줄 '…2673-8 양산2차e편한세상아파트' 가
+    점수가 같아 첫 줄이 뽑혔고, 건물명이 안 겹쳐 '양산2차e편한세상아파트 113동1402호'(22자)가 detail-long 이 됐다.
+    """
+    args = {
+        'name': '테스트',
+        'address': '경상남도 양산시 물금읍 범어리 2673-8 양산2차e편한세상아파트',
+        'address_detail': '113동1402호',
+        'postal_code': '50605',
+    }
+    lines = [
+        '[50605] 경남 양산시 물금읍 범어리 2673-8 양산2차e-편한세상 도로명 경남 양산시 물금읍 신주로 35(물금읍, 양산2차e-편한세상)',
+        '[50605] 경남 양산시 물금읍 범어리 2673-8 양산2차e편한세상아파트 도로명 경남 양산시 물금읍 신주로 35-1(물금읍, 양산2차e-편한세상아파트)',
+    ]
+    out = run_script(args, {'경상남도 양산시 물금읍 범어리 2673-8': lines})
+    assert out['result'].get('error') is None
+    assert out['picked'] == lines[1]
+    assert [90, '113동1402호'] in out['typed']
