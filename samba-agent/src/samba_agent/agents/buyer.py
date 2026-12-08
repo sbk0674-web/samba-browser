@@ -1607,7 +1607,13 @@ def musinsa_color_en(option: str) -> str:
     if not found:
         return text
     m = found[-1]
-    return f'{text[: m.end()]} {_MUSINSA_COLOR_EN[m.group(0)]}{text[m.end():]}'
+    # 색 낱말 뒤에 한글이 이어지면(차콜+그레이) 그 낱말 끝까지가 한 색 이름이다 — 중간에 영문을 끼우면
+    # '차콜 CHARCOAL그레이' 가 돼 스크립트가 색 '차콜그레이' 를 못 골라 사이즈 목록이 비었다
+    # (실기 2026-12-08 무신사 셀렙샵에디션 니트 20261207102229: '차콜그레이 / 55' 가 '옵션 불일치 []' 로 3회 멈췄다)
+    end = m.end()
+    while end < len(text) and '가' <= text[end] <= '힣':
+        end += 1
+    return f'{text[:end]} {_MUSINSA_COLOR_EN[m.group(0)]}{text[end:]}'
 
 
 def lotteon_title_of_head(head: str) -> str:
