@@ -69,7 +69,8 @@ if (giftStates.size === 1) {
   R.gift_accepted = R.gift_status === '수락완료'
 } else if (giftStates.size > 1) R.gift_status = '확인필요'
 // 옵션·수량·받는분(실기 2026-11-03 4085): '… 상품명 S/블랙(Z1) 판매가격 …', '상품수량 1개', '받으시는 분 성함 …'
-R.option = ((t.match(/상품유닛 목록형\s*(.*?)\s*판매가격/) || [])[1] || '').split(' ').pop() || null
+// 옵션 칸 끝에 붙는 '옵션변경' 버튼 글자는 옵션이 아니다('235옵션변경' → '235', 실기 2026-12-08 SSG 직배)
+R.option = ((t.match(/상품유닛 목록형\s*(.*?)\s*판매가격/) || [])[1] || '').replace(/\s*옵션\s*변경\s*$/, '').split(' ').pop() || null
 const qm = t.match(/상품수량\s*([\d,]+)\s*개/)
 R.qty = qm ? num(qm[1]) : null
 const si = t.search(/받으시는 분/), ui = t.search(/상품유닛|주문상품/)

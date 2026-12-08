@@ -247,7 +247,14 @@ class VerifierAgent(AgentBase):
                     if head not in raw.replace(' ', '').lower() and not masked_ok:
                         missing.append('recipient')
                 elif key == 'name':
-                    if not re.search(r'(?<![가-힣A-Za-z])' + re.escape(value) + r'(?![가-힣A-Za-z])', raw):
+                    # 가려진 이름('김*수')은 SSG 배송지 입력에서 '*' 를 'ㅇ' 으로 넣어 주문 상세에도 '김ㅇ수' 로 보인다
+                    # (실기 2026-12-08 20261207046804 SSG 직배: 맞게 보냈는데 받는 분 미확인으로 멈춤)
+                    typed = re.sub(r'[^\w ]', '', value.replace('*', 'ㅇ')).strip()
+                    if not any(
+                        re.search(r'(?<![가-힣A-Za-z])' + re.escape(cand) + r'(?![가-힣A-Za-z])', raw)
+                        for cand in dict.fromkeys([value, typed])
+                        if cand
+                    ):
                         missing.append('recipient')
                 elif not full_address_matches and not _detail_found(flat, _identity_address_key(value), kind):
                     missing.append(key)
