@@ -738,6 +738,8 @@ def cheapest_quotes(
 
 # 포이즌 외 마켓의 까대기 건 배송비(삼바웨이브 기록, 원). 사무실 경유 재발송비 — poizon-sourcing 스킬 규칙
 ESTIMATED_KKADAEGI_SHIPPING_FEE = 2500
+# 번개장터 판매 주문의 까대기 배송비(사장님 2026-12-08: 번개장터 2,300원, 당근마켓 0원)
+BUNJANG_KKADAEGI_SHIPPING_FEE = 2300
 # 사무실 주소 표식 — 까대기의 기본 배송지가 이 주소여야 한다(경북 가상시 사무실길 58)
 OFFICE_ADDRESS_HINT = local_aliases.apply('사무실길 58')
 # 사무실 수령인 — 주소가 사무실이어도 이름이 다르면 사무실 배송지로 보지 않는다(사용자 2026-09-24)
@@ -1017,12 +1019,27 @@ def shipping_fee_for(order: OrderRef, order_type: str) -> float:
     return 0.0
 
 
+def is_bunjang_seller(seller: str | None) -> bool:
+    """번개장터 판매 주문인가 — 손님 주소 없이 전부 사무실(까대기)로 받는다(사장님 2026-12-08)."""
+    s = str(seller or '').strip()
+    return s.startswith('번개') or s.lower().startswith('bunjang')
+
+
+def ships_to_office_always(seller: str | None) -> bool:
+    """번개장터·당근마켓 판매 주문인가 — 손님 배송지와 상관없이 전부 사무실(까대기)로 받는다(사장님 2026-12-08)."""
+    s = str(seller or '').strip()
+    return is_bunjang_seller(s) or s.startswith('당근') or s.lower().startswith('daangn')
+
+
 def margin_shipping_fee_for(order: OrderRef, order_type: str) -> float:
-    """마진 검사에는 까대기 예상 배송비 2,500원만 한 번 반영한다. 장부에는 쓰지 않는다."""
+    """마진 검사에는 까대기 예상 배송비(번개장터 2,300원, 그 밖 2,500원)만 한 번 반영한다. 장부에는 쓰지 않는다."""
     seller = order.seller.strip()
     if seller.startswith('당근') or seller.lower() == 'daangn' or is_poison_seller(seller):
         return 0.0
-    return float(ESTIMATED_KKADAEGI_SHIPPING_FEE) if order_type == 'kkadaegi' else 0.0
+    if order_type != 'kkadaegi':
+        return 0.0
+    # 번개장터 까대기 배송비 2,300원(사장님 2026-12-08). 당근마켓은 위에서 0원
+    return float(BUNJANG_KKADAEGI_SHIPPING_FEE if is_bunjang_seller(seller) else ESTIMATED_KKADAEGI_SHIPPING_FEE)
 
 
 # 옵션이 아닌 추가 신청 칸(선물포장·쇼핑백)
@@ -5884,9 +5901,13 @@ try {
         """
         source = source_of(self.spec.name)
         forced = source.order_type
-        # 당근마켓 주문은 손님 주소가 삼바에 없다 — 태그가 비어 직배로 읽히면 '배송지를 받지 못했다'로 멈춘다.
-        # 주소 없는 당근 주문은 사무실로 받는 까대기다(실기 2026-11-25 FMIB261125061555PGJD7P, 앞 주문 FMIB…ET0C 도 까대기)
-        if not forced and order.order_type == 'direct' and self._daangn_without_address(order):
+        # 번개장터·당근마켓 판매 주문은 손님 배송지와 상관없이 전부 사무실로 받는다(사장님 2026-12-08 — 번개장터
+        # 105502467 이 무신사 직배로 읽혀 '배송지를 받지 못했다'로 멈춤). 소싱처 규칙·항상 직배 규칙보다 먼저 정해진다
+        # (예전 당근 '주소 없을 때만 까대기' 분기는 이 규칙에 흡수 — _daangn_without_address 함수만 남겨 둔다)
+        if ships_to_office_always(order.seller):
+            if self._order_type_noted != (order.order_no, 'kkadaegi'):
+                self._order_type_noted = (order.order_no, 'kkadaegi')
+                self.note('배송 종류', '까대기 — 번개장터·당근마켓 판매는 모두 사무실 배송')
             return 'kkadaegi'
         # 사용자 2026-11-29: 롯데온·무신사 주문과 포이즌 판매 주문은 사무실 까대기·선물하기 없이 해당 주소지로 직접 보낸다
         # (롯데온은 선물하기 흐름 없이 주문서에 배송지를 직접 넣는다). 아래 브랜드·정가·선물 규칙보다 먼저 정해진다

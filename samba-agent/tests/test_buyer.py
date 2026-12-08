@@ -2771,6 +2771,61 @@ def test_당근_주문은_손님_주소가_없으면_까대기로_본다():
     assert agent._daangn_without_address(other) is False
 
 
+def test_번개장터_주문은_주소_없이_사무실_까대기다():
+    # 실기 2026-12-07 105502467: 무신사 항상 직배 규칙에 걸려 '배송지를 받지 못했다' 로 멈췄다(사장님 12-08)
+    from samba_agent.agents.buyer import is_bunjang_seller, margin_shipping_fee_for
+
+    agent = object.__new__(BuyerAgent)
+    agent.spec = type('S', (), {'name': 'buyer.musinsa'})()
+    agent._shipping_fn = lambda key, kind: {'name': '', 'address': ''}
+    agent._order_type_noted = None
+    agent.evidence = []
+    order = OrderRef(order_no='105502467', source='무신사', seller='번개장터', sku='SKU 100', qty=1)
+    assert is_bunjang_seller('번개장터') is True
+    assert is_bunjang_seller('쿠팡') is False
+    assert agent.order_type_of(order, {}) == 'kkadaegi'
+    # 마진 예상 배송비: 번개장터 2,300원, 당근 0원, 그 밖 까대기 2,500원
+    assert margin_shipping_fee_for(order, 'kkadaegi') == 2300.0
+    daangn = OrderRef(order_no='FMIB2', source='무신사', seller='당근마켓', sku='SKU', qty=1)
+    assert margin_shipping_fee_for(daangn, 'kkadaegi') == 0.0
+    other = OrderRef(order_no='A3', source='무신사', seller='쿠팡', sku='SKU', qty=1)
+    assert margin_shipping_fee_for(other, 'kkadaegi') == 2500.0
+
+
+@pytest.mark.parametrize('seller', ['번개장터', 'Bunjang', '당근마켓', 'daangn'])
+@pytest.mark.parametrize('spec_name', ['buyer.musinsa', 'buyer.lotteon'])
+@pytest.mark.parametrize('address', ['', '서울시 강남구 1-1'])
+def test_번개장터_당근_주문은_소싱처와_주소에_상관없이_까대기다(seller, spec_name, address):
+    # 사장님 2026-12-08: 번개장터·당근마켓 판매는 손님 배송지와 상관없이 전부 사무실 배송
+    from samba_agent.agents.buyer import ships_to_office_always
+
+    agent = object.__new__(BuyerAgent)
+    agent.spec = type('S', (), {'name': spec_name})()
+    agent._shipping_fn = lambda key, kind: {'name': '김', 'address': address}
+    agent._order_type_noted = None
+    agent.evidence = []
+    order = OrderRef(order_no='X1', source='소싱', seller=seller, sku='SKU 100', qty=1, order_type='direct')
+    assert ships_to_office_always(seller) is True
+    assert agent.order_type_of(order, {}) == 'kkadaegi'
+
+
+def test_ships_to_office_always_그_밖_판매처는_아니다():
+    from samba_agent.agents.buyer import ships_to_office_always
+
+    assert ships_to_office_always('쿠팡') is False
+    assert ships_to_office_always('') is False
+    assert ships_to_office_always(None) is False
+
+
+def test_번개장터_당근_까대기_마진_배송비():
+    from samba_agent.agents.buyer import margin_shipping_fee_for
+
+    bunjang = OrderRef(order_no='B1', source='롯데온', seller='번개장터', sku='SKU', qty=1)
+    daangn = OrderRef(order_no='D1', source='롯데온', seller='당근마켓', sku='SKU', qty=1)
+    assert margin_shipping_fee_for(bunjang, 'kkadaegi') == 2300.0
+    assert margin_shipping_fee_for(daangn, 'kkadaegi') == 0.0
+
+
 def test_마린_블루_주문은_네이비_주문서와_같은_색이다():
     # 실기 2026-11-25 21315230657793299: 무신사 리복 패딩(네이비 단색)에 '마린 블루 S' 주문이 색 불일치로 멈췄다
     agent = object.__new__(BuyerAgent)
