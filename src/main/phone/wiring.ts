@@ -7,6 +7,7 @@
 //  - 비밀번호 화면인 동안에는 화면 프레임을 전송·저장하지 않는다(SecretScreenGate)
 //  - 인증번호·문자 본문은 진행 로그에도 남기지 않는다(자리수만 남긴다)
 
+import { createHash } from 'node:crypto'
 import { type PhoneAuthWaitingDto, type PhoneDto } from '../../shared/phone'
 import type { AuthEventDto } from '../../shared/phone'
 import type { PageSnapshot } from '../../shared/snapshot'
@@ -139,6 +140,41 @@ export function createLaunchApp(
     if (!spec) return
     await adb.run(monkeyArgs(serial, spec.packageName), 10000)
   }
+}
+
+// 모바일 카카오 결제 스크립트가 기록한, 한 폰의 한 인증 화면에만 대응하는 지문.
+export async function nativeLotteRequestFingerprint(adb: AdbRunner, serial: string): Promise<string | null> {
+  const auth = 'com.lcacApp/.common.views.SimpleNumberAuthActivity'
+  const request = 'com.lcacApp/.appcard.payment.request.views.PayRequestActivity'
+  const read = async (...args: string[]) => {
+    const result = await adb.run(shellArgs(serial, args), 8000)
+    return result.code === 0 ? result.stdout.trim() : ''
+  }
+  const activities = await read('dumpsys', 'activity', 'activities')
+  const resumed = [...activities.matchAll(
+    /^\s*(?:topResumedActivity|mResumedActivity)\s*[:=]\s*ActivityRecord\{(\w+) \S+ ([\w./$]+)/gm
+  )]
+  const keys = new Set(resumed.map((m) => `${m[1]}:${m[2]}`))
+  if (keys.size !== 1 || resumed[0]?.[2] !== auth) return null
+
+  const records = [...activities.matchAll(
+    /^\s*\* Hist\s+#(\d+):\s*ActivityRecord\{(\w+) \S+ ([\w./$]+)\}?\s+t(\d+)\b/gm
+  )]
+  const active = records.filter((m) => m[2] === resumed[0][1] && m[3] === auth)
+  if (active.length !== 1) return null
+  const [, index, authId, , task] = active[0]
+  const requests = records.filter((m) => m[3] === request && m[4] === task && Number(m[1]) === Number(index) - 1)
+  if (requests.length !== 1) return null
+
+  const hardware = await read('getprop', 'ro.serialno')
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(hardware) || hardware.toLowerCase() === 'unknown') return null
+  let boot = await read('cat', '/proc/sys/kernel/random/boot_id')
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(boot)) {
+    const count = await read('settings', 'get', 'global', 'boot_count')
+    if (!/^[1-9][0-9]{0,9}$/.test(count)) return null
+    boot = 'boot_count=' + count
+  }
+  return createHash('sha256').update([hardware, boot, task, requests[0][2], authId].join('\n')).digest('hex')
 }
 
 // --- 웹 결제창 성공 판정 ------------------------------------------------------
@@ -621,6 +657,8 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
         // 롯데카드 로카페이 카드 캐러셀 넘기기(카드 그림을 누르면 이용내역이 열린다) — 기존 adb swipe
         swipe: (s, from, to, ms) => deps.ops.swipe(s, from, to, ms)
       },
+      matchesNativeLotteRequest: async (s, fingerprint) =>
+        (await nativeLotteRequestFingerprint(deps.adb, s)) === fingerprint,
       handleLotteArs: async (serial) => {
         const callStates = async (): Promise<string[]> => {
           const result = await deps.adb.run(shellArgs(serial, ['dumpsys', 'telephony.registry']), 10000)
@@ -704,6 +742,7 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
         ...(vaultProvider === undefined ? {} : { vaultProvider }),
         ...(req.dryRunDigits === undefined ? {} : { dryRunDigits: req.dryRunDigits }),
         ...(req.code === undefined ? {} : { code: req.code }),
+        ...(req.nativeLotteRequest === undefined ? {} : { nativeLotteRequest: req.nativeLotteRequest }),
         phoneLabel: deps.phones.list().find((p) => p.serial === serial)?.label ?? serial,
         accountId: account.id,
         phoneId: phoneIdOf(serial),

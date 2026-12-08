@@ -2780,7 +2780,7 @@ ${submittedNote}`
     // 폰이 한 대도 붙어 있지 않으면 폰 도구를 아예 내보내지 않는다 —
     // 목록에 있으면 모델이 웹 작업 중에도 phone_tap 을 부른다(실기에서 관찰)
     ...(ctx.phone && hasConnectedPhone(ctx.phone) ? createPhoneTools(ctx.phone) : []),
-    ...(ctx.pay ? [createPayTool(ctx.pay)] : [])
+    ...(ctx.pay ? [createPayTool(ctx.pay), createPayTool(ctx.pay, true)] : [])
   ]
   // 서버 객체에 도구 배열을 그대로 얹어 둔다 — 브릿지 도구 세션(runner.ts 의 createToolSession)이
   // MCP 내부 필드에 기대지 않고 이 값을 그대로 읽는다.

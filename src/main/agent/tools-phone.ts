@@ -468,6 +468,8 @@ export interface PayToolRequest {
   payAccount?: string
   /** 웹 결제창이 보여 준 숫자코드(롯데카드 앱카드 7자리) — 앱의 코드 입력 화면에 친다 */
   code?: string
+  /** 모바일 카카오 결제에서 확인한 롯데카드 요청 지문. 금고 값은 포함하지 않는다. */
+  nativeLotteRequest?: string
   /**
    * 시험 입력(dry-run) 자리수. 주면 결제 비밀번호를 이 자리수만 누르고 취소한다 —
    * 실기에서 키패드 자동 입력이 되는지만 보고 결제는 하지 않는다
@@ -499,9 +501,9 @@ export interface PayToolContext {
 
 const PAY_PROVIDER_NAMES = Object.keys(PAY_PROVIDERS) as [PayProvider, ...PayProvider[]]
 
-export function createPayTool(ctx: PayToolContext): PhoneTool {
+export function createPayTool(ctx: PayToolContext, nativeOnly = false): PhoneTool {
   const payTool = tool(
-    PAY_TOOL_NAME,
+    nativeOnly ? 'phone_fill_kakao_lotte_password' : PAY_TOOL_NAME,
     'Approve a payment that the web checkout handed to a Korean pay app on the phone. ' +
       'In guard mode the app asks the user first; in auto mode it proceeds without asking - do not ask yourself either way. Never pass a payment password or PIN here - ' +
       'this tool fills it on the phone by itself and the value never reaches you.',
@@ -545,6 +547,8 @@ export function createPayTool(ctx: PayToolContext): PhoneTool {
           'lottecard only: the numeric code (7 digits) shown in the PC card window (sps.lottecard.co.kr) — ' +
             'the tool types it into the LOCA Pay code screen on the phone. Not a password.'
         ),
+      nativeLotteRequest: z.string().regex(/^[a-f0-9]{64}$/).optional()
+        .describe('Harness only: fingerprint of the current Kakao Gifts LOCA Pay password screen.'),
       leaseOwner: z
         .string()
         .max(120)
@@ -573,6 +577,10 @@ export function createPayTool(ctx: PayToolContext): PhoneTool {
       const over = ctx.tick()
       // 상한 도달은 실행기까지 가지 않는다(별도 step 은 폰 도구 쪽에서 이미 남는다)
       if (over) return text(over)
+      if (nativeOnly !== (args.nativeLotteRequest !== undefined)) {
+        ctx.onStep(label, false)
+        return text('refused: wrong payment route')
+      }
       if (ctx.requiredCard !== undefined && (args.card === undefined || args.card.trim() === '')) {
         ctx.onStep(tr('phone.payCardRequired', { card: ctx.requiredCard }), false)
         return text(
@@ -590,6 +598,7 @@ export function createPayTool(ctx: PayToolContext): PhoneTool {
           ...(args.dryRunDigits === undefined ? {} : { dryRunDigits: args.dryRunDigits }),
           ...(args.payAccount === undefined ? {} : { payAccount: args.payAccount }),
           ...(args.code === undefined ? {} : { code: args.code }),
+          ...(args.nativeLotteRequest === undefined ? {} : { nativeLotteRequest: args.nativeLotteRequest }),
           ...(args.leaseOwner === undefined ? {} : { leaseOwner: args.leaseOwner }),
           ...(args.phoneSerial === undefined ? {} : { phoneSerial: args.phoneSerial })
         })

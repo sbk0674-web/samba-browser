@@ -278,6 +278,25 @@ describe('롯데카드 앱카드(lottecard)', () => {
   /** 코드 입력 뒤 [입력완료]를 누르기까지: 코드 친 화면 + 남아 있는 화면 3번(3번째에 누름) */
   const codeThenDone = [codeKeypad, codeKeypad, codeKeypad, codeKeypad]
 
+  it.each([true, false])('rechecks a mobile LOCA request before KeyMaster input (%s)', async (same) => {
+    const h = harness({ screens: [password] })
+    const launch = vi.fn()
+    h.deps.launchApp = launch
+    h.deps.matchesNativeLotteRequest = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(same)
+    const result = await runPayApproval(h.deps, request({
+      provider: 'lottecard',
+      amountKrw: 50_000,
+      merchant: '카카오 선물하기',
+      cardHint: 'SKYPASS',
+      vaultProvider: 'other',
+      nativeLotteRequest: 'a'.repeat(64)
+    }))
+    expect(result.ok).toBe(same)
+    expect(launch).not.toHaveBeenCalled()
+    expect(h.tapPassword).toHaveBeenCalledTimes(same ? 1 : 0)
+    if (same) expect(h.tapPassword).toHaveBeenCalledWith(expect.objectContaining({ provider: 'other' }))
+  })
+
   it('LOCA 가 이미 선택돼 있으면 쓸지 않고 숫자 코드 → 키패드 뷰 → 코드 → 입력완료 → 결제 비밀번호 → 완료(appOnly)', async () => {
     const h = harness({ screens: [home, codeIntro, ...codeThenDone, password, done] })
     withCodeKeypad(h)

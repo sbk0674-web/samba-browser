@@ -22,6 +22,7 @@ import { createPhoneOps, createPhoneTools, createPayTool } from '../src/main/age
 import {
   AgentProgressRelay,
   createPhoneAgentBridge,
+  nativeLotteRequestFingerprint,
   SecretScreenGate,
   type PagePort,
   type PhoneRunContext,
@@ -927,4 +928,27 @@ describe('통합 ② 결제 도구 → 확인 카드 → 앱 승인 → 키패�
     expect(asked).toEqual([])
     expect(h.adb.calls.some((c) => c.join(' ').includes('com.lcacApp'))).toBe(false)
   })
+})
+
+
+
+it('requires the paired foreground LOCA authentication activity for a native request', async () => {
+  const request = 'com.lcacApp/.appcard.payment.request.views.PayRequestActivity'
+  const auth = 'com.lcacApp/.common.views.SimpleNumberAuthActivity'
+  const activities = [
+    'topResumedActivity=ActivityRecord{auth42 u0 ' + auth + ' t42}',
+    '* Hist #2: ActivityRecord{auth42 u0 ' + auth + ' t42}',
+    '* Hist #1: ActivityRecord{issuer42 u0 ' + request + ' t42}'
+  ].join('\n')
+  const run = vi.fn(async (args: string[]) => ({
+    code: 0,
+    stderr: '',
+    stdout: args.includes('dumpsys') ? activities :
+      args.includes('getprop') ? 'demo-device' : '01234567-89ab-cdef-0123-456789abcdef'
+  }))
+  expect(await nativeLotteRequestFingerprint({ run }, 'demo-transport')).toBe('60312d60801a5f0d234b5e1d798f38a0f4100b12a8925f030aaf6249e8467e87')
+  run.mockResolvedValueOnce({
+    code: 0, stderr: '', stdout: activities.replace('issuer42 u0 ' + request + ' t42', 'issuer42 u0 ' + request + ' t41')
+  })
+  expect(await nativeLotteRequestFingerprint({ run }, 'demo-transport')).toBeNull()
 })
