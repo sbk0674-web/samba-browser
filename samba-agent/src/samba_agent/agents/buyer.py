@@ -1132,6 +1132,27 @@ def nike_women_size_options(options: list[str], wanted: str | None, name: str) -
     return [o for o in options if not _sold_out(o) and re.match(rf'\s*{code}(?!\d)', o)]
 
 
+# 무신사 옵션 목록 줄에 붙는 배송 안내·재고 안내 — 사이즈 비교에서는 뜻이 없다
+_OPTION_NOISE_RE = re.compile(r'품절임박|무신사\s*직배송|브랜드\s*배송|[·,\s]')
+
+
+def collapse_same_option_candidates(candidates: list[str]) -> list[str]:
+    """같은 옵션이 중복으로 읽힌 후보를 하나로 줄인다.
+
+    무신사 옵션 목록 끝에 선택된 값이 한 번 더 읽혀 '30 브랜드 배송 ·' 이 두 번 오르면(실기 2026-12-08
+    20261207056314 아디다스 데님 30) 후보가 둘이라 모델에게 묻고, 모델이 후보 밖 답을 해 needs_ai 로 멈췄다.
+    글자가 같은 후보는 하나로, 배송·재고 안내를 뺀 알맹이가 같은 후보들은 가장 짧은 하나로 합친다.
+    '(품절)' 표시가 붙은 후보가 섞여 있으면 손대지 않는다.
+    """
+    unique = list(dict.fromkeys(candidates))
+    if len(unique) < 2 or any('품절' in re.sub(r'품절임박', '', o) for o in unique):
+        return unique
+    keys = {_OPTION_NOISE_RE.sub('', o).lower() for o in unique}
+    if len(keys) == 1 and next(iter(keys)):
+        return [min(unique, key=len)]
+    return unique
+
+
 def matching_options(options: list[str], wanted: str | None) -> list[str]:
     """주문 옵션과 맞는 후보들. 주문 옵션이 없으면 전부 후보다.
 
@@ -5603,7 +5624,7 @@ try {
 
         # 주문 옵션과 맞는 후보만 남긴다 — 모델이 "가장 가까운 220" 을 골라 230 주문에 220 을 넣을 뻔했다(실기).
         # 맞는 후보가 없으면 품절, 하나면 그대로, 여럿이면 그 안에서만 모델이 고른다
-        candidates = self._match_options(options, a.order.option)
+        candidates = collapse_same_option_candidates(self._match_options(options, a.order.option))
         if not candidates:
             if sold_out_option_listed(options, a.order.option):
                 raise AgentFailure(
