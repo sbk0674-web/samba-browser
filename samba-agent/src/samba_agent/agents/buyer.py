@@ -3630,13 +3630,22 @@ try {
                 FailReason.PERMISSION_DENIED,
             )
         if source_of(self.spec.name).order_prep and _as_float(snap.get('cost')) > 0:
-            if source_of(self.spec.name).key == 'musinsa' and self._own_order_form_tab(account) is None:
+            own_tab = (
+                self._own_order_form_tab(account)
+                if source_of(self.spec.name).key == 'musinsa'
+                else False
+            )
+            if own_tab is None:
                 # 구매하기가 이 계정의 주문서를 열지 못했다(옵션 품절·선택 실패 등). 정돈 스크립트가 다른 탭의 주문서
                 # (사람이 열어 둔 탭·다른 상품 주문서)를 읽어 '쿠폰 미적용 의심'으로 거짓 멈춤이 났다
                 # (실기 2026-12-08 20261207093024: 4계정 모두 남의 주문서 65,180원을 읽음)
                 snap['order_form_missing'] = True
                 self.note('주문서', f'{account}: 이 계정 주문서 탭이 없다 — 쿠폰 정돈을 건너뛰고 옵션부터 확인한다')
             else:
+                if isinstance(own_tab, str) and not snap.get('order_tab'):
+                    # 결제수단 견적·무신사페이 카드 견적·배송지 스크립트가 사람이 연 주문서 탭(65,180원)을 읽지 않게
+                    # 이 계정의 주문서 탭을 못 박는다(실기 2026-12-08: 가짜 마진 -86.5% 로 자동 취소중)
+                    snap['order_tab'] = own_tab
                 self._order_prep(account, snap)
         # 결제수단 견적은 계정을 고른 뒤 한 번만(_buy) — 계정 비교 중에는 쿠폰 반영 총액만 본다
         if source_of(self.spec.name).normal_price and snap.get('normal_price') is None:
