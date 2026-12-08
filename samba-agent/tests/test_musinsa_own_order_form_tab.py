@@ -51,3 +51,19 @@ def test_탭_목록을_못_읽으면_판단_보류() -> None:
 
     b.tool = boom  # type: ignore[method-assign]
     assert b._own_order_form_tab('hwangnol06') is False
+
+
+def test_상품_탭을_먼저_열어_작업_탭으로_못_박는다() -> None:
+    b = object.__new__(BuyerAgent)
+    calls: list[tuple[str, dict[str, object]]] = []
+    b.tool = lambda name, **kw: calls.append((name, kw)) or 'ok'  # type: ignore[method-assign]
+    b._pin_musinsa_product_tab('hwangnol06', 'https://www.musinsa.com/products/6788300?x=1')
+    assert calls == [
+        ('new_tab', {'url': 'https://www.musinsa.com/products/6788300', 'profile': 'hwangnol06'})
+    ]
+    calls.clear()
+    b._pin_musinsa_product_tab('hwangnol06', '6788300')
+    assert calls[0][1]['url'] == 'https://www.musinsa.com/products/6788300'
+    calls.clear()
+    b._pin_musinsa_product_tab('hwangnol06', 'not-a-product')
+    assert calls == []

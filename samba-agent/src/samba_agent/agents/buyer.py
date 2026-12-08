@@ -3322,6 +3322,8 @@ try {
         args: dict[str, object] = json.loads(
             snapshot_args(self.spec.name, a.order, account=account)
         )
+        if source.key == 'musinsa':
+            self._pin_musinsa_product_tab(account, str(args.get('sku') or ''))
         # 모델이 후보 중에서 고른 선택지(옵션 재선택)가 있으면 그 글자로 고르게 한다 — 주문 옵션 글자 그대로는
         # 스크립트가 못 골라 주문서까지 못 갔던 상품(실기 2026-10-04 롯데온 'SLT(SLATE) FREE NM2DR50B' → 'SLT(SLATE) ONE')
         picked_size = getattr(self, '_reselected', {}).get(str(a.order.option or ''))
@@ -4050,6 +4052,26 @@ try {
                 '정말 적용 불가면 화면 근거를 남겨라'
             )
         return None
+
+    def _pin_musinsa_product_tab(self, account: str, sku: str) -> None:
+        """무신사 스냅샷 전에 이 계정으로 상품 탭을 먼저 열어 '지금 작업 탭'으로 못 박는다.
+
+        스냅샷 스크립트는 지금 작업 탭이 주문서면 상품 화면을 건너뛰고 그 주문서를 읽는다. 앞 단계(로그인 탭 닫기·주문서
+        정리) 뒤에 작업 탭이 사람이 열어 둔 주문서 탭(lane 'user')으로 넘어가 있으면 남의 주문서에서 옵션(235MM)·금액을
+        읽어 '옵션 품절'·'쿠폰 미적용 의심'으로 거짓 멈춤이 났다(실기 2026-12-08 20261207093024).
+        탭을 못 열어도 옛 동작으로 이어 간다.
+        """
+        m = re.match(r'^(\d+)$', sku.strip()) or re.search(r'products/(\d+)', sku)
+        if not m:
+            return
+        try:
+            self.tool(
+                'new_tab',
+                url=f'https://www.musinsa.com/products/{m.group(1)}',
+                profile=account,
+            )
+        except AgentFailure as e:
+            self.note('상품 탭', mask_text(f'{account}: 상품 탭 미리 열기 실패(계속): {e.reason[:60]}'))
 
     def _own_order_form_tab(self, account: str) -> str | None | bool:
         """이 계정 프로필에 하네스가 연 무신사 주문서 탭의 id. 사람 탭(lane 'user')은 뺀다.
