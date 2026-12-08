@@ -1349,6 +1349,10 @@ def size_letters(text: str) -> set[str]:
     upper = re.sub(r'(?<![A-Z])(?:OSFM|O/S|ONE\s*SIZE|ONE)(?![A-Z])', ' FREE ', upper)
     # 29CM 주문서는 L 사이즈를 'LG' 로 적는다('화이트-LG')(실기 2026-11-25 29CM 21315230448703299 '화이트 L' 주문이 불일치로 멈춤)
     upper = re.sub(r'(?<![A-Z0-9])LG(?![A-Z0-9])', ' L ', upper)
+    # 29CM 는 S·M 도 'SM'·'MD' 로 적는다('Brown-SM'·'Brown-MD') — 안 읽으면 주문 'MD' 에 'LG' 가 담겨도 사이즈 대조를 못 한다
+    # (실기 2026-12-08 29CM 언더아머 21315235910273299 '블랙 페퍼콘스 MD' ↔ 'Brown-SM·MD·LG·XXL')
+    upper = re.sub(r'(?<![A-Z0-9])SM(?![A-Z0-9])', ' S ', upper)
+    upper = re.sub(r'(?<![A-Z0-9])MD(?![A-Z0-9])', ' M ', upper)
     # 같은 사이즈의 다른 표기 — XXL = 2XL, XXXL = 3XL(실기 2026-09-30 무신사: 주문 '그레이 XXL' ↔ 선택지 '2XL' 을 불일치로 멈췄다)
     return {_SIZE_LETTER_SAME.get(x, x) for x in _SIZE_LETTER_RE.findall(upper)}
 

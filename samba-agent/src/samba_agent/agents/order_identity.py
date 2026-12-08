@@ -286,6 +286,9 @@ def colors_in(text: object) -> set[str]:
     t = re.sub(r'화이트\s*라벨|white\s*label', ' ', str(text or '').casefold()).replace('gray', 'grey')
     # 마린 블루는 네이비를 달리 부르는 이름이다 — 무신사 상품이 '네이비' 하나뿐인데 주문이 '마린 블루'로 와 막혔다(실기 2026-11-25 21315230657793299)
     t = re.sub(r'마린\s*블루|marine\s*blue', ' 네이비 ', t)
+    # 블랙 페퍼콘스(Black Peppercorn)는 언더아머의 짙은 갈색 이름이다 — 블랙이 아니라 브라운이다
+    # (실기 2026-12-08 29CM 언더아머 크로스백 로우 21315235910273299: 색 칸이 'Brown' 하나뿐인 상품에 '블랙 페퍼콘스 MD' 주문이 색 불일치로 세 계정 모두 불가)
+    t = re.sub(r'블랙\s*페퍼콘스?|black\s*peppercorns?', ' 브라운 ', t)
     out = {c for ko, c in _KO_COLOR.items() if ko in t and c in _EN_COLORS}
     out |= {c for c in _EN_COLORS if re.search(r'(?<![a-z])' + c + r'(?![a-z])', t)}
     out |= {_COLOR_CODES[m] for m in re.findall(r'(?<![a-z])([a-z]{3})\d(?![a-z0-9])', t) if m in _COLOR_CODES}
