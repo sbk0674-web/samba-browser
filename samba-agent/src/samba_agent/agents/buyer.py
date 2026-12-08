@@ -2535,6 +2535,47 @@ class GiftBlockedRegion(AgentFailure):
     """롯데온이 이 받는 곳을 '선물 보내기 불가'로 거절했다 — 지역을 기억했으니 직배 주문서로 한 번 더 산다."""
 
 
+class SsgGiftUnavailable(GiftBlockedRegion):
+    """SSG 상품 화면에 '선물' 버튼이 없다 — 상품을 기억했으니 직배 주문서로 한 번 더 산다."""
+
+
+# 선물 버튼이 없는 SSG 상품(itemId) 기억 — 선물하기가 안 되는 상품은 직배로 산다
+# (실기 2026-12-08 20261207046804: 신세계몰 나이키 블레이저 롬 FQ9065-100 은 옵션을 골라도 '장바구니·바로구매'만 있다)
+SSG_NO_GIFT_FILE = Path(__file__).resolve().parents[3] / 'ssg_no_gift_items.json'
+
+
+def ssg_item_id(url: str | None) -> str | None:
+    m = re.search(r'[?&]itemId=(\d+)', str(url or ''))
+    return m.group(1) if m else None
+
+
+def _read_ssg_no_gift() -> list[str]:
+    try:
+        data = json.loads(SSG_NO_GIFT_FILE.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    return [str(x) for x in data if isinstance(x, str) and x]
+
+
+def learn_ssg_no_gift(url: str | None) -> str | None:
+    key = ssg_item_id(url)
+    if not key:
+        return None
+    known = _read_ssg_no_gift()
+    if key not in known:
+        known.append(key)
+        try:
+            SSG_NO_GIFT_FILE.write_text(json.dumps(known, ensure_ascii=False, indent=2), encoding='utf-8')
+        except OSError:
+            return None
+    return key
+
+
+def ssg_no_gift(*urls: str | None) -> bool:
+    known = set(_read_ssg_no_gift())
+    return any(k in known for k in (ssg_item_id(u) for u in urls) if k)
+
+
 class BuyerAgent(AgentBase):
     """등록부의 buyer.* 한 행에 대응한다."""
 
@@ -5957,6 +5998,13 @@ try {
             if forced == 'gift' and self._gift_blocked_region(order):
                 # 롯데온: '선물하기 주문은 제주/도서산간 지역은 배송이 불가'(실기 2026-09-30) — 그 주소는 직배로 산다
                 forced = 'direct'
+        if (
+            forced == 'gift'
+            and source.key == 'ssg'
+            and ssg_no_gift(order.product_url, str(snap.get('product_url') or '') if snap else '')
+        ):
+            # 상품 화면에 선물 버튼이 없다고 기억한 상품 — 직배로 산다
+            forced = 'direct'
         forwarder = not forced and self._is_forwarder(order)
         if (
             not source.normal_price
@@ -6231,6 +6279,14 @@ try {
             self.tool('login', accountLabel=account)
             self._close_product_tabs(account, url)
             entered = self.json_tool('run_script', name=SSG_GIFT_ENTER_SCRIPT, args=enter_args)
+        if entered.get('error') == 'no_gift_button':
+            # 상품 화면에 '선물' 버튼이 없다 — 이 상품은 선물하기가 안 된다. 기억해 두고 직배 주문서로 한 번 더 산다
+            key = learn_ssg_no_gift(url) or learn_ssg_no_gift(a.order.product_url)
+            raise SsgGiftUnavailable(
+                'needs_ai',
+                f'SSG 상품에 선물 버튼이 없음(상품 {key or "번호 미상"})',
+                FailReason.UNKNOWN,
+            )
         if not entered.get('ok'):
             reason = (
                 FailReason.OUT_OF_STOCK
