@@ -2501,6 +2501,7 @@ SHIPPING_ARG_FIELDS = ('name', 'address', 'address_detail', 'postal_code')
 PHONE_SECRET_ITEM = 'identity'
 # 기존 배송지 선택이 프레임 시간 초과로 실패했을 때 다시 고르기 전 기다리는 시간(ms)
 SELECT_SHIPPING_RETRY_MS = 3000
+SSG_AFTER_SELECT_WAIT_MS = 6000
 PHONE_SECRET_FIELD = 'identity.phone'
 # 앱 fill_secret 이 아는 전화 형식(src/main/agent/tools.ts FILL_FORMATS)
 PHONE_FILL_FORMATS = ('phone-first', 'phone-mid', 'phone-last', 'phone-rest', 'digits')
@@ -6466,6 +6467,10 @@ try {
                     f'기존 항목 선택 실패({str(out.get("note") or "")[:60]}) — 신규 입력으로'
                 ),
             )
+            if source.key == 'ssg':
+                # SSG 는 목록 팝업이 닫히는 중에 새 배송지 입력을 시작하면 폼·우편번호 팝업이 안 뜨거나 검색칸이 없다
+                # (실기 2026-12-08 20261207046804 '주소 검색칸 없음' — 2초 뒤 입력은 실패, 6초 뒤는 성공으로 재현)
+                self.tool('wait', ms=SSG_AFTER_SELECT_WAIT_MS)
             return False
         self.note('배송지', '목록의 기존 배송지를 골라 주문서에 반영')
         return True
