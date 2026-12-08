@@ -42,7 +42,10 @@ _KO_COLOR = {
     '민트': 'mint', '실버': 'silver', '골드': 'gold', 'gray': 'grey',
     '올리브': 'olive', '라임': 'lime', '라일락': 'lilac', '라벤더': 'lavender', '코랄': 'coral', '버건디': 'burgundy',
     '와인': 'wine', '카멜': 'camel', '머스타드': 'mustard', '틸': 'teal', '터쿼이즈': 'turquoise', '아쿠아': 'aqua',
-    '슬레이트': 'slate', '인디고': 'indigo', '데님': 'denim', '피치': 'peach', '살몬': 'salmon', '레몬': 'lemon', '마룬': 'maroon', '바이올렛': 'violet',
+    '슬레이트': 'slate', '인디고': 'indigo', '데님': 'denim', '피치': 'peach', '살몬': 'salmon', '레몬': 'lemon', '마룬': 'maroon',
+    # 바이올렛(VIOLET)은 퍼플을 달리 부르는 이름이다 — 마켓 상품명 '퍼플 …' 과 무신사 상품 'VIOLET'·옵션 '바이올렛 · FREE' 가 같은 색
+    # (실기 2026-12-08 무신사 로라로라 가디건 21315235880523299: 색이 하나뿐인 상품인데 퍼플↔바이올렛을 다른 색으로 봐 주문서 옵션 불일치로 멈춤)
+    '바이올렛': 'purple', 'violet': 'purple',
 }
 
 
