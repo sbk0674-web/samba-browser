@@ -538,7 +538,34 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
       pairProviders =
         choice.kind === 'pair' ? [choice.pair.vaultProvider] : pairs.map((p) => p.vaultProvider)
     }
-    const picked = payAccountFor(siteHost, req.provider, req.payAccount, page, pairProviders)
+    const wantedSerial = req.phoneSerial?.trim() || ''
+    const wantedPhone = wantedSerial
+      ? online().find((p) => p.serial === wantedSerial || p.serial.includes(wantedSerial))
+      : undefined
+    if (wantedSerial && !wantedPhone) {
+      ctx.onStep(
+        tr('phone.payRejected', { reason: tr('phone.gateAssignedOffline', { name: wantedSerial }) }),
+        false
+      )
+      return { ok: false, reason: 'no-phone', detail: `phone ${wantedSerial} not connected` }
+    }
+    const nativeKakao = req.nativeLotteRequest !== undefined
+    if (nativeKakao && !wantedPhone) return { ok: false, reason: 'no-phone' }
+    // 카카오 선물하기만 임성희폰에 연결된 무신사 계정의 기존 SKYPASS 비밀번호를 쓴다.
+    // 기존 PC 로카페이의 사이트·계정 선택에는 적용하지 않는다.
+    const nativeAccounts = nativeKakao
+      ? deps.vault.listAccounts('musinsa.com').filter((account) =>
+          account.agentAccess !== 'never' &&
+          deps.phones.assignForJob(account.id)?.id === wantedPhone?.id &&
+          deps.vault.hasPaymentItem?.(account.id, 'other')
+        )
+      : null
+    if (nativeAccounts && nativeAccounts.length > 1) {
+      return { ok: false, reason: 'pay-account-ambiguous' }
+    }
+    const picked: ReturnType<typeof payAccountFor> = nativeAccounts
+      ? { account: nativeAccounts[0] ?? null }
+      : payAccountFor(siteHost, req.provider, req.payAccount, page, pairProviders)
     const vaultProvider = requestedVaultProvider ?? picked.vaultProvider
     if (picked.ambiguous) {
       const list = picked.ambiguous.join(', ')
@@ -580,17 +607,6 @@ export function createPhoneAgentBridge(deps: PhoneWiringDeps): PhoneAgentBridge 
     // 결제 앱은 담당 폰에만 있다. 담당 폰이 끊겨 있으면 다른 폰으로 넘어가지 않는다 —
     // 남의 폰에서 결제 앱을 열고 한참 찾다가 stuck 으로 끝났다(실기)
     // 하네스가 폰을 골라 주면(무신사머니 상품권 채우기 --phone) 그 폰에서만 승인한다 — 없으면 다른 폰으로 넘어가지 않는다
-    const wantedSerial = req.phoneSerial?.trim() || ''
-    const wantedPhone = wantedSerial
-      ? online().find((p) => p.serial === wantedSerial || p.serial.includes(wantedSerial))
-      : undefined
-    if (wantedSerial && !wantedPhone) {
-      ctx.onStep(
-        tr('phone.payRejected', { reason: tr('phone.gateAssignedOffline', { name: wantedSerial }) }),
-        false
-      )
-      return { ok: false, reason: 'no-phone', detail: `phone ${wantedSerial} not connected` }
-    }
     const assigned = deps.phones.assignForJob(account.id)
     if (!wantedPhone && assigned && !online().some((p) => p.serial === assigned.serial)) {
       const name = assigned.label || assigned.model || assigned.serial

@@ -913,6 +913,55 @@ describe('통합 ② 결제 도구 → 확인 카드 → 앱 승인 → 키패�
     expect(asked.every((a) => a.provider === 'other')).toBe(true)
   })
 
+  it('uses the Musinsa SKYPASS item assigned to the verified Kakao payment phone', async () => {
+    const saved = { ...ACCOUNT, id: 12, host: 'musinsa.com' }
+    const unrelated = { ...saved, id: 13 }
+    const getPaymentSecretForFill = vi.fn(() => ({ value: SECRET }))
+    const h = harness(db, {
+      vault: {
+        listAccounts: (host) => host === 'musinsa.com' ? [unrelated, saved] : [],
+        hasPaymentItem: (_, provider) => provider === 'other',
+        getPaymentSecretForFill
+      }
+    })
+    h.deps.phones.assignForJob = (id) => id === saved.id ? phoneDto() : null
+    h.adb.pushScreen('com.lcacApp', keypadScreen())
+    const run = h.adb.run.bind(h.adb)
+    const auth = 'com.lcacApp/.common.views.SimpleNumberAuthActivity'
+    const activity = [
+      'topResumedActivity=ActivityRecord{auth42 u0 ' + auth + ' t42}',
+      '* Hist #2: ActivityRecord{auth42 u0 ' + auth + ' t42}',
+      '* Hist #1: ActivityRecord{issuer42 u0 com.lcacApp/.appcard.payment.request.views.PayRequestActivity t42}'
+    ].join('\n')
+    vi.spyOn(h.adb, 'run').mockImplementation(async (args) => {
+      const stdout = args.includes('activities') ? activity :
+        args.includes('getprop') ? 'demo-device' :
+        args.includes('/proc/sys/kernel/random/boot_id') ? '01234567-89ab-cdef-0123-456789abcdef' : null
+      return stdout === null ? run(args) : { code: 0, stdout, stderr: '' }
+    })
+    const req = {
+      ...lotteReq,
+      amountKrw: 50_000,
+      merchant: '카카오 선물하기',
+      card: 'SKYPASS',
+      vaultProvider: 'other',
+      nativeLotteRequest: '60312d60801a5f0d234b5e1d798f38a0f4100b12a8925f030aaf6249e8467e87',
+      phoneSerial: SERIAL
+    } as const
+    expect(await createPhoneAgentBridge(h.deps).approvePayment(h.ctx, req)).toEqual({ ok: true })
+    expect(getPaymentSecretForFill).toHaveBeenCalledTimes(1)
+    expect(getPaymentSecretForFill).toHaveBeenCalledWith(expect.objectContaining({
+      accountId: saved.id,
+      provider: 'other'
+    }))
+
+    h.deps.phones.assignForJob = () => null
+    expect(await createPhoneAgentBridge(h.deps).approvePayment(h.ctx, req)).toMatchObject({
+      ok: false, reason: 'no-account'
+    })
+    expect(getPaymentSecretForFill).toHaveBeenCalledTimes(1)
+  })
+
   it('d) vaultProvider 와 card 가 다른 짝이면 계정도 찾지 않고 card-not-found', async () => {
     const asked: Array<{ accountId: number; provider?: string }> = []
     const h = lotteHarness(['lottecard', 'other'], asked)
