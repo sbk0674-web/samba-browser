@@ -3628,7 +3628,14 @@ try {
                 FailReason.PERMISSION_DENIED,
             )
         if source_of(self.spec.name).order_prep and _as_float(snap.get('cost')) > 0:
-            self._order_prep(account, snap)
+            if source_of(self.spec.name).key == 'musinsa' and self._own_order_form_tab(account) is None:
+                # 구매하기가 이 계정의 주문서를 열지 못했다(옵션 품절·선택 실패 등). 정돈 스크립트가 다른 탭의 주문서
+                # (사람이 열어 둔 탭·다른 상품 주문서)를 읽어 '쿠폰 미적용 의심'으로 거짓 멈춤이 났다
+                # (실기 2026-12-08 20261207093024: 4계정 모두 남의 주문서 65,180원을 읽음)
+                snap['order_form_missing'] = True
+                self.note('주문서', f'{account}: 이 계정 주문서 탭이 없다 — 쿠폰 정돈을 건너뛰고 옵션부터 확인한다')
+            else:
+                self._order_prep(account, snap)
         # 결제수단 견적은 계정을 고른 뒤 한 번만(_buy) — 계정 비교 중에는 쿠폰 반영 총액만 본다
         if source_of(self.spec.name).normal_price and snap.get('normal_price') is None:
             self._apply_normal_price(a, account, snap)
@@ -4044,11 +4051,41 @@ try {
             )
         return None
 
+    def _own_order_form_tab(self, account: str) -> str | None | bool:
+        """이 계정 프로필에 하네스가 연 무신사 주문서 탭의 id. 사람 탭(lane 'user')은 뺀다.
+
+        탭 목록을 읽었는데 없으면 None, 목록을 못 읽어 판단할 수 없으면 False(옛 동작대로 스크립트에 맡긴다).
+        여러 개면 활성 탭, 없으면 마지막 탭.
+        """
+        try:
+            tabs = json.loads(self.tool('list_tabs'))
+        except Exception:  # noqa: BLE001 — 탭 목록 실패는 판단 보류(옛 동작)로 넘긴다
+            return False
+        if not isinstance(tabs, list):
+            return False
+        rows = [
+            t
+            for t in tabs
+            if isinstance(t, dict)
+            and '/order/order-form' in str(t.get('url') or '')
+            and str(t.get('profile') or '') in (str(account), '')
+            and str(t.get('lane') or '') != 'user'
+        ]
+        if not rows:
+            return None
+        chosen = next((t for t in rows if t.get('active')), rows[-1])
+        return str(chosen.get('id'))
+
     def _order_prep(self, account: str, snap: dict[str, object]) -> None:
         """주문서 정돈(`<key>_order_prep`): 적립금 규칙(5만 미만 0원·이상 최대)·선할인. 규칙대로 못 맞추면 사람에게."""
         self.step(f'{self.spec.name}: 주문서 정돈({account})')
         source = source_of(self.spec.name)
         prep_args: dict[str, object] = {'profile': account}
+        if source.key == 'musinsa':
+            # 사람 탭·다른 계정 탭의 주문서를 읽지 않게 이 계정의 하네스 주문서 탭을 못 박는다
+            own_tab = self._own_order_form_tab(account)
+            if isinstance(own_tab, str):
+                prep_args['tab'] = own_tab
         if source.direct_card:
             # 카드 직접 결제 소싱처(H몰): 포인트는 그 카드 즉시할인 기준금액(5만원)이 유지되는 선까지만(사용자 2026-09-27)
             prep_args.update({'points': 'keep_card_discount', 'card': source.direct_card})
@@ -4546,6 +4583,12 @@ try {
                 )
             else:
                 self._quote_skips.append(f'{account}: 옵션 불일치 {options[:6]}')
+            return None
+        if snap.get('order_form_missing'):
+            # 옵션 글자는 맞는데 구매하기가 주문서를 열지 못했다 — 쿠폰·원가를 읽을 수 없으니 이 계정은 견적 불가
+            why = '구매하기가 주문서를 열지 못함(주문서 탭 없음)'
+            self.note('계정 견적', mask_text(f'{account}: 불가({why})'))
+            self._quote_skips.append(f'{account}: {why}')
             return None
         selected = str(snap.get('selected') or '').strip()
         # 29CM 스크립트는 못 골랐을 때 note 를 '옵션 불일치'로 준다 — 같은 경우다(실기 2026-11-13 21315225592033299·21315225499693299)
