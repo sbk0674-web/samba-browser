@@ -1022,7 +1022,7 @@ export async function runPayApproval(deps: PayRunDeps, req: PayRequest): Promise
     if (!(await sameRequest())) return finish(false, 'verify-failed')
 
     const current = await deps.phones.screen(req.serial)
-    if (!isSpecApp(current.app, spec) || !hasText(current, spec.passwordHint) ||
+    if (!isSpecApp(current.app, spec) || !current.elements.some((element) => element.isSecret) ||
         (spec.codeHint && hasText(current, spec.codeHint))) {
       return finish(false, 'verify-failed')
     }

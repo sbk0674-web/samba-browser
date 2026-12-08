@@ -278,8 +278,8 @@ describe('롯데카드 앱카드(lottecard)', () => {
   /** 코드 입력 뒤 [입력완료]를 누르기까지: 코드 친 화면 + 남아 있는 화면 3번(3번째에 누름) */
   const codeThenDone = [codeKeypad, codeKeypad, codeKeypad, codeKeypad]
 
-  it.each([true, false])('rechecks a mobile LOCA request before KeyMaster input (%s)', async (same) => {
-    const h = harness({ screens: [password] })
+  it.each([true, false])('rechecks the mobile LOCA request even when the keypad has no password title (%s)', async (same) => {
+    const h = harness({ screens: [screen(APP, [el(9, '', { isSecret: true })])] })
     const launch = vi.fn()
     h.deps.launchApp = launch
     h.deps.matchesNativeLotteRequest = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(same)
