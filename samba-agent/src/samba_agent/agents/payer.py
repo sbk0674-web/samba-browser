@@ -896,6 +896,18 @@ def single_order_tab(list_tabs_output: str, profile: str | None = None) -> str |
     return str(forms[0]['id']) if len(forms) == 1 else None
 
 
+def payco_page_host(page: str) -> str | None:
+    """get_page 출력의 URL 줄이 페이코 호스트(id.payco.com 등)면 그 호스트, 아니면 None(순수 함수).
+
+    무신사 구매는 주문서 탭 id 를 안 넘겨 활성 탭을 주문서로 읽는다 — 앞 시도의 페이코 인증·오류 탭이 활성이면
+    주문서가 아닌 페이코 오류 화면을 상품명 대조해 '주문서가 다르다'로 틀리게 멈췄다(실기 2026-12-08 21315235765213299)."""
+    m = re.search(r'^URL:\s*(\S+)', page, re.M)
+    if not m:
+        return None
+    host = _host_of(m.group(1))
+    return host if host and re.search(r'(^|\.)payco\.com$', host) else None
+
+
 def _pay_provider_from_host(url: str) -> str | None:
     """팝업 URL 호스트로 결제 앱을 고른다. 앱의 payProviderOfUrl(tools.ts)과 같은 표를 쓴다."""
     try:
@@ -1662,6 +1674,26 @@ class PayerAgent(AgentBase):
         if order_tab:
             self.tool('switch_tab', id=str(order_tab))
         page = self.tool('get_page')
+        if not order_tab and payco_page_host(page):
+            # 활성 탭이 페이코 화면(앞 시도의 인증·오류 탭)이면 이 계정의 주문서 탭이 하나일 때 그 탭으로 돌아가 대조한다
+            try:
+                profile = str(a.handoff.get('account') or a.order.account or '')
+                found = single_order_tab(self.tool('list_tabs'), profile or None)
+                if found:
+                    self.tool('switch_tab', id=found)
+                    page = self.tool('get_page')
+            except AgentFailure:
+                pass
+        blocked_host = payco_page_host(page)
+        if blocked_host:
+            # 주문서가 아니라 페이코 인증·오류 화면이다 — 상품 대조 이전의 문제이니 사유를 정확히 남긴다(결제 안 됨)
+            raise AgentFailure(
+                'needs_ai',
+                f'결제 앱 화면이 열려 있어 주문서를 읽지 못했다({blocked_host}) — 프로필 '
+                f'{a.handoff.get("account") or a.order.account or "-"} 의 페이코 휴대폰 인증·로그인을 사람이 한 번 해야 한다. '
+                '결제 비밀번호는 넣지 않았다(결제 안 됨)',
+                FailReason.PERMISSION_DENIED,
+            )
         # 도착예정일이 3일을 넘으면 기록 단계가 삼바웨이브 메모·샵마인 추가메모에 남긴다(사용자 2026-09-30)
         self._arrival_memo = arrival_memo(page, datetime.now(_KST).date())
         if self._arrival_memo:

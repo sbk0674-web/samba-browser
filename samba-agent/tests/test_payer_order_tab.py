@@ -77,3 +77,13 @@ def test_multiple_checkout_tabs_narrowed_by_profile() -> None:
     assert single_order_tab(out) is None
     assert single_order_tab(out, 'b') == 't2'
     assert single_order_tab(out, 'c') is None
+
+
+def test_페이코_오류_화면은_주문서로_읽지_않는다():
+    """활성 탭이 id.payco.com 오류 화면이면 주문서 상품 대조 대신 페이코 인증 문제로 본다(실기 2026-12-08 무신사 커버낫)."""
+    from samba_agent.agents.payer import payco_page_host
+
+    page = 'URL: https://id.payco.com/\nTITLE: 오류\n\nPAGE TEXT:\n오류 페이지를 표시할 수 없어요.'
+    assert payco_page_host(page) == 'id.payco.com'
+    assert payco_page_host('URL: https://www.musinsa.com/order/order-form\nTITLE: 주문서') is None
+    assert payco_page_host('주소 줄 없음') is None
