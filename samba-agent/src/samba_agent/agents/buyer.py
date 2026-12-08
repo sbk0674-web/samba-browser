@@ -3654,7 +3654,33 @@ try {
         # 결제수단 견적은 계정을 고른 뒤 한 번만(_buy) — 계정 비교 중에는 쿠폰 반영 총액만 본다
         if source_of(self.spec.name).normal_price and snap.get('normal_price') is None:
             self._apply_normal_price(a, account, snap)
+        if source.key == 'musinsa':
+            self._add_selected_to_options(a, snap)
         return snap
+
+    def _add_selected_to_options(self, a: Assignment, snap: dict[str, object]) -> None:
+        """2단 옵션(색상 → 사이즈) 상품은 선택지 목록에 첫 단계(색상 'Black')만 읽힌다 — 주문서에 실제로 담긴 옵션이
+        주문 옵션과 맞으면 그 글자를 선택지에 더한다.
+
+        안 그러면 '블랙/BLK L/XL' 주문이 선택지 ['Black'] 에 사이즈 글자가 없다는 이유로 '옵션 불일치' 가 되어,
+        스크립트가 이미 'BLK Black · L/XL' 을 주문서에 맞게 담았는데도 모든 계정이 불가로 멈췄다
+        (실기 2026-12-09 무신사 룰루레몬 패스트 앤 프리 러닝 벨트 21315236097623299).
+        주문서 옵션과 주문 옵션의 대조(_selected_matches)는 그대로 통과해야 하므로 다른 옵션을 받아들이지는 않는다.
+        """
+        wanted = a.order.option
+        selected = str(snap.get('selected') or '').strip()
+        if not wanted or not selected or snap.get('order_form_missing') or snap.get('error'):
+            return
+        options = [str(o) for o in (snap.get('options') or [])]  # type: ignore[union-attr]
+        if not options or matching_options(options, wanted):
+            return
+        if not self._selected_matches(selected, wanted):
+            return
+        self.note(
+            '옵션 목록',
+            mask_text(f'선택지 {options[:4]} 에는 없지만 주문서에 맞게 담긴 옵션 [{selected}] 을 후보에 더한다'),
+        )
+        snap['options'] = [*options, selected]
 
     def _mall_route_snapshot(self, a: Assignment, account: str) -> dict[str, object]:
         """지정 몰 상품(mall_item)·진입 경로(route_compare) 스냅샷 — SSG(사용자 2026-09-27).
