@@ -361,6 +361,21 @@ export function registerIpc(
       if (!daangnInspectSale) throw new Error('당근 채팅 서비스 준비 전')
       return daangnInspectSale(accountId, roomId)
     },
+    // 프로필의 사이트 쿠키 한 줄 — 이미 열린 프로필 세션만(새 프로필 폴더를 만들지 않는다)
+    siteCookies: async (profile, host) => {
+      const ses = windows
+        .all()
+        .map((e) => e.tabs.existingSessionForProfile(profile))
+        .find((s) => s !== null)
+      if (!ses) return null
+      const all = await ses.cookies.get({})
+      const seen = new Map<string, string>()
+      for (const c of all) {
+        const d = String(c.domain ?? '').replace(/^\./, '').toLowerCase()
+        if ((d === host || d.endsWith(`.${host}`)) && c.value) seen.set(c.name, c.value)
+      }
+      return [...seen].map(([k, v]) => `${k}=${v}`).join('; ')
+    },
     windows: () => windows.all().map(bridgeWindowInfo),
     createWindow: (name) => {
       const entry =

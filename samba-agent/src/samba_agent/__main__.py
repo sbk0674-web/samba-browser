@@ -479,6 +479,23 @@ def main() -> None:
         if lotteon_keepalive is not None:
             log.info('롯데온 로그인 세션 유지를 켠다 — 작업 사이 90분마다 홈 1회')
 
+    # 29CM 로그인 쿠키를 30분마다 서버로 옮긴다 — 오토튠 29CM 원가 갱신용(접근 토큰 수명 1시간, 2026-12-09).
+    # 끄려면 SAMBA_29CM_COOKIE=0
+    cm29_cookie = None
+    if not office_scoped and os.environ.get('SAMBA_29CM_COOKIE') != '0':
+        from samba_agent.ops.cm29_cookie import make_cm29_cookie_keeper
+
+        cm29_cookie = make_cm29_cookie_keeper(
+            settings.bridge_url, settings.bridge_token.get_secret_value(), wave
+        )
+        if cm29_cookie is not None:
+            log.info('29CM 쿠키 옮기기를 켠다 — 작업 사이 30분마다')
+    between_hooks = [h for h in (lotteon_keepalive, cm29_cookie) if h is not None]
+
+    def _between_jobs() -> None:
+        for hook in between_hooks:
+            hook()
+
     worker = Worker(
         WorkerDeps(
             queue=queue,
@@ -510,7 +527,7 @@ def main() -> None:
             ),
             # 앱 채팅이 도는 동안(409 busy)·앱이 꺼진 동안은 큐를 집지 않는다
             ready=lambda: _bridge_ready(bridge),
-            between_jobs=lotteon_keepalive,
+            between_jobs=_between_jobs if between_hooks else None,
             flag_order=flagger.mark if flagger is not None and not office_scoped else None,
             cancel_confirmed=flagger.confirmed if flagger is not None else None,
             add_memo=wave.add_memo if wave is not None else None,

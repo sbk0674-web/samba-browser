@@ -32,6 +32,10 @@ export class BridgeWindowNotFound extends Error {
 }
 
 /** X-Samba-Window 값 — 창 번호(숫자) 또는 별칭(글자로 시작, 32자까지) */
+/** 쿠키를 밖으로 내줄 수 있는 사이트(등록 도메인). 결제·카드사 등은 넣지 않는다 */
+export const COOKIE_EXPORT_HOSTS: ReadonlySet<string> = new Set(['29cm.co.kr'])
+/** 프로필 이름 — 탭 파티션 이름에 쓰는 글자만 */
+export const COOKIE_PROFILE_RE = /^[A-Za-z0-9_.@-]{1,64}$/
 export const WINDOW_REF_RE = /^(?:[0-9]{1,6}|[A-Za-z][A-Za-z0-9_.-]{0,31})$/
 
 export interface BridgeDeps {
@@ -57,6 +61,12 @@ export interface BridgeDeps {
   /** 로그인된 당근 계정에서 최근 상품 채팅을 찾아 본문 확인 대상으로 전달한다. */
   daangnOrderCandidates?: () => DaangnOrderCandidate[]
   daangnInspectSale?: (accountId: number, roomId: string) => Promise<DaangnSaleSignal>
+  /**
+   * 프로필 하나의 사이트 로그인 쿠키를 `이름=값; …` 한 줄로 돌려준다(POST /cookies/site {profile, host}).
+   * 하네스가 소싱처 로그인 쿠키를 삼바 서버에 옮길 때 쓴다(29CM 원가 갱신 — 접근 토큰 수명 1시간).
+   * 그 프로필 세션이 아직 없으면 null(새 프로필을 만들지 않는다). 없으면 404
+   */
+  siteCookies?: (profile: string, host: string) => Promise<string | null>
   toolTimeoutMs?: number
   /** 폰을 기다리는 긴 도구(결제 승인·인증번호)의 제한 시간. 없으면 LONG_TOOL_TIMEOUT_MS */
   longToolTimeoutMs?: number
@@ -179,6 +189,18 @@ export class BridgeServer {
       } catch {
         return json(res, 503, { error: 'chat unavailable' })
       } finally { this.inspectingDaangn = false }
+    }
+    if (req.method === 'POST' && url.pathname === '/cookies/site') {
+      if (!this.deps.siteCookies) return json(res, 404, { error: 'not available' })
+      let input: { profile?: unknown; host?: unknown }
+      try { input = JSON.parse(await readBody(req)) as typeof input } catch { return json(res, 400, { error: 'invalid json' }) }
+      const host = typeof input.host === 'string' ? input.host.trim().toLowerCase().replace(/^www\./, '') : ''
+      if (!COOKIE_EXPORT_HOSTS.has(host)) return json(res, 403, { error: 'host not allowed' })
+      if (typeof input.profile !== 'string' || !COOKIE_PROFILE_RE.test(input.profile))
+        return json(res, 400, { error: 'invalid profile' })
+      const cookie = await this.deps.siteCookies(input.profile, host)
+      if (cookie === null) return json(res, 404, { error: 'profile not open' })
+      return json(res, 200, { ok: true, cookie })
     }
     // 자기 별칭 창 닫기 — 전용 창을 쓴 작업(무신사머니 인출 등)이 끝나면 창을 남기지 않게
     if (req.method === 'POST' && url.pathname === '/windows/close') {

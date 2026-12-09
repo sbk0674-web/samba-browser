@@ -59,6 +59,29 @@ describe('BridgeServer', () => {
     const ok = await fetch(`${base}/daangn/inspect-sale`, { method: 'POST', headers: H, body })
     expect(await ok.json()).toEqual({ ok: true, signal: { ready: true, payment: true, cancelled: false, productMatches: true, salePrice: 69000, systemNotice: true } })
   })
+  it('사이트 쿠키는 인증·허용 사이트·열린 프로필일 때만 내준다', async () => {
+    const calls: string[] = []
+    const base = await up({
+      siteCookies: async (profile, host) => {
+        calls.push(`${profile}|${host}`)
+        return profile === 'edelvise06' ? 'access_token=a; refresh_token=r' : null
+      }
+    })
+    const post = (body: unknown, headers: Record<string, string> = H) =>
+      fetch(`${base}/cookies/site`, { method: 'POST', headers, body: JSON.stringify(body) })
+    expect((await post({ profile: 'edelvise06', host: '29cm.co.kr' }, {})).status).toBe(401)
+    expect((await post({ profile: 'edelvise06', host: 'card.example.com' })).status).toBe(403)
+    expect((await post({ profile: '../x', host: '29cm.co.kr' })).status).toBe(400)
+    expect((await post({ profile: 'nobody', host: 'www.29cm.co.kr' })).status).toBe(404)
+    const ok = await post({ profile: 'edelvise06', host: 'www.29cm.co.kr' })
+    expect(await ok.json()).toEqual({ ok: true, cookie: 'access_token=a; refresh_token=r' })
+    expect(calls).toEqual(['nobody|29cm.co.kr', 'edelvise06|29cm.co.kr'])
+  })
+  it('쿠키 의존성이 없으면 404', async () => {
+    const base = await up()
+    const res = await fetch(`${base}/cookies/site`, { method: 'POST', headers: H, body: '{}' })
+    expect(res.status).toBe(404)
+  })
   it('토큰이 없거나 틀리면 401', async () => {
     const base = await up()
     expect((await fetch(`${base}/health`)).status).toBe(401)
