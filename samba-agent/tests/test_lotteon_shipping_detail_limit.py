@@ -189,3 +189,24 @@ def test_empty_detail_gets_placeholder_so_lotteon_accepts_use_button():
     assert [90, '없음'] in out['typed']
     assert [90, ''] not in out['typed']
     assert out['result']['zip'] == '36267'
+
+
+def test_administrative_dong_with_digit_matches_legal_dong_in_official_line():
+    """주문 괄호의 행정동(휘경2동)은 공식 줄에는 법정동(휘경동)으로 적힌다 — 같은 동으로 보고 괄호를 뗀다.
+
+    실기 2026-12-10 3487020532: 상세주소 '동일하이빌102동401호 (휘경2동 365, 동일하이빌)' 가 32자라
+    괄호가 안 떼져 detail-long 으로 멈췄다. 공식 줄의 건물명은 '휘경동일하이빌' 이라 주문의 '동일하이빌'
+    은 줄에 없지만 앞쪽 상세주소에 이미 들어 있어 괄호를 떼도 정보가 남는다.
+    """
+    args = {
+        'name': '테스트',
+        'address': '서울 동대문구 장안벚꽃로5길 10',
+        'address_detail': '동일하이빌102동401호 (휘경2동 365, 동일하이빌)',
+    }
+    line = (
+        '[02513] 지번 서울 동대문구 휘경동 365 '
+        '도로명 서울 동대문구 장안벚꽃로5길 10 (휘경동, 휘경동일하이빌)'
+    )
+    out = run_script(args, {args['address']: [line]})
+    assert out['result'].get('error') is None, out['result']
+    assert [90, '동일하이빌102동401호'] in out['typed']
