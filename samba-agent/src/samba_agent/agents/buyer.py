@@ -2494,8 +2494,30 @@ ALREADY_SIGNED_IN = 'already signed in'
 LOGIN_SUBMITTED = 'submitted'
 # 페이지 이동·로그인 제출 뒤 화면이 안정되길 기다리는 시간
 _LOGIN_SETTLE_MS = 2500
-# 앱이 바빠 탭이 덜 떴을 때 login 도구가 돌려주는 일시 오류 — 다시 열어 재시도한다
-_LOGIN_BUSY_WORDS = ('host unknown', 'page did not respond')
+# 앱이 바빠 탭이 덜 떴을 때 login 도구가 돌려주는 일시 오류 — 다시 열어 재시도한다.
+# 뒤 두 개는 사이트 JS 가 첫 호출 도중 페이지를 옮길 때(패션플러스 비밀번호 변경 안내로의 리다이렉트, 실기 2026-12-09)
+# 앱이 돌려주는 응답 — 결과 대신 'ok: page navigated' 를 받아 스키마 검증이 깨진다. 덜 떴다고 보고 다시 본다
+_LOGIN_BUSY_WORDS = (
+    'host unknown',
+    'page did not respond',
+    'unexpected page result for __samba.findLoginFields()',
+    'page navigated',
+)
+# '비밀번호 변경 안내' 화면의 주소 경로 — 이 화면의 '현재 비밀번호' 칸을 로그인 칸으로 오인해 키마스터 비밀번호를 넣고
+# 제출하는 사고를 막으려 login 을 부르기 전에 본다(패션플러스 /auth/update-password, 실기 2026-12-09)
+_PASSWORD_CHANGE_PATH_RE = re.compile(
+    r'(?:update|change|modify)[-_]?(?:password|passwd|pwd|pw)(?![a-z])|'
+    r'(?:password|passwd|pwd)[-_/]?(?:change|update|modify)',
+    re.IGNORECASE,
+)
+# 패션플러스만 '다음에 변경'(1개월간 안내 건너뛰기)을 눌러 넘긴다. '변경하기'는 누르지 않는다
+_FASHIONPLUS_NOTICE_PATH_RE = re.compile(r'/auth/update-password(?:[/]|$)', re.IGNORECASE)
+_FASHIONPLUS_HOST_RE = re.compile(r'(?:[a-z0-9-]+\.)*fashionplus\.co\.kr', re.IGNORECASE)
+# 안내 화면에서 '다음에 변경'을 누른 뒤 화면이 넘어가길 기다리는 시간(ms)과 횟수
+_NOTICE_SKIP_WAIT_MS = 1500
+_NOTICE_SKIP_CHECKS = 3
+# 패션플러스는 페이지가 뜬 1~2초 뒤 JS 로 안내 화면으로 넘기므로, 홈에 머무는 것으로 보여도 한 번 더 본다(ms)
+_NOTICE_LATE_REDIRECT_MS = 1000
 # 앱 로그인 도구가 로그인 상태도 입력칸도 못 찾았을 때의 응답 머리
 LOGIN_FIELDS_NOT_FOUND = 'fields not found'
 # 앱 로그인 도구가 평문(http) 페이지라 비밀번호를 채우지 않겠다고 거절할 때의 문구(앱 tools.ts INSECURE_PAGE).
@@ -2634,6 +2656,8 @@ class BuyerAgent(AgentBase):
     _overseas_seen: dict[str, bool] | None = None
     # 해외 주소 까대기 근거를 남긴 주문번호(주문당 한 번만 남긴다)
     _overseas_noted: str | None = None
+    # 비밀번호 변경 안내 화면에서 '다음에 변경' 을 이미 누른 계정(한 실행에 계정당 한 번)
+    _password_notice_clicked: set[str] | None = None
 
     def __call__(self, assignment: Assignment) -> AgentResult:
         self._dry_run = assignment.dry_run
@@ -2731,20 +2755,128 @@ class BuyerAgent(AgentBase):
         if m:
             opened.append(m.group(1))
 
-    def _landed_page(self, opened: list[str]) -> str:
-        """방금 연 로그인 확인 탭이 실제로 내려선 주소(? 뒤는 뺀다)와 제목 — 근거용. 못 읽으면 빈 문자열."""
+    def _tab_row(self, opened: list[str]) -> dict[str, object] | None:
+        """방금 연 로그인 확인 탭(opened[-1])의 list_tabs 한 줄. 탭이 없거나 못 읽으면 None."""
         if not opened:
-            return ''
+            return None
         try:
             tabs = json.loads(self.tool('list_tabs'))
         except (AgentFailure, ValueError):
-            return ''
+            return None
         for t in tabs if isinstance(tabs, list) else []:
             if isinstance(t, dict) and str(t.get('id') or '') == opened[-1]:
-                url = re.sub(r'[?#].*$', '', str(t.get('url') or ''))[:100]
-                title = str(t.get('title') or '').strip()[:40]
-                return f'{url} "{title}"' if title else url
-        return ''
+                return t
+        return None
+
+    def _landed_page(self, opened: list[str]) -> str:
+        """방금 연 로그인 확인 탭이 실제로 내려선 주소(? 뒤는 뺀다)와 제목 — 근거용. 못 읽으면 빈 문자열."""
+        t = self._tab_row(opened)
+        if t is None:
+            return ''
+        url = re.sub(r'[?#].*$', '', str(t.get('url') or ''))[:100]
+        title = str(t.get('title') or '').strip()[:40]
+        return f'{url} "{title}"' if title else url
+
+    @staticmethod
+    def _password_notice_kind(url: str) -> str | None:
+        """탭 주소가 '비밀번호 변경 안내' 화면이면 'fashionplus'(넘길 수 있는 곳) 또는 'other', 아니면 None."""
+        parsed = urlparse(url)
+        path = parsed.path or ''
+        if not _PASSWORD_CHANGE_PATH_RE.search(path):
+            return None
+        host = parsed.hostname or ''
+        if (
+            parsed.scheme == 'https'
+            and _FASHIONPLUS_HOST_RE.fullmatch(host)
+            and _FASHIONPLUS_NOTICE_PATH_RE.match(path)
+        ):
+            return 'fashionplus'
+        return 'other'
+
+    def _notice_probe(self, opened: list[str]) -> tuple[str | None, str, bool]:
+        """(안내 화면 종류, 가린 주소, 패션플러스 호스트인가) — 탭 주소를 못 읽으면 (None, '', False)."""
+        t = self._tab_row(opened)
+        if t is None:
+            return None, '', False
+        url = str(t.get('url') or '')
+        on_fashionplus = bool(_FASHIONPLUS_HOST_RE.fullmatch(urlparse(url).hostname or ''))
+        return self._password_notice_kind(url), mask_text(re.sub(r'[?#].*$', '', url)[:100]), on_fashionplus
+
+    def _skip_fashionplus_notice(self, opened: list[str]) -> str:
+        """패션플러스 안내 화면에서 '다음에 변경' 버튼만 한 번 누른다. 결과: 'clicked' 또는 못 누른 사유.
+
+        그 탭으로 옮겨 가 주소·라벨을 한 번 더 확인한 뒤 누르고, 끝나면 이전 활성 탭을 되돌린다. 탭은 닫지 않는다
+        (확인 탭은 _login_as 가 닫는다). 입력칸에는 아무 값도 넣지 않는다.
+        """
+        code = r"""
+const tabId=__TAB__;
+const before=await tabs.list();
+const previous=before.find(t=>t.active);
+try {
+  if(!String(await tabs.switch(tabId)).startsWith('ok:'))return {clicked:false,reason:'탭 이동 실패'};
+  const u=String(await page.url());
+  if(!/^https:\/\/(?:[a-z0-9-]+\.)*fashionplus\.co\.kr\/auth\/update-password(?:[/?#]|$)/i.test(u))return {clicked:false,reason:'주소가 안내 화면이 아님'};
+  const id=await page.idOf('다음에 변경');
+  if(typeof id!=='number'||id<0)return {clicked:false,reason:'다음에 변경 버튼 없음'};
+  const label=String(await page.text(id)).replace(/\s+/g,'');
+  if(!label.includes('다음에변경')||label.length>8)return {clicked:false,reason:'버튼 글자가 다음에 변경이 아님'};
+  await page.click(id);
+  return {clicked:true};
+}finally{if(previous&&previous.id!==tabId)await tabs.switch(previous.id).catch(()=>{});}
+""".replace('__TAB__', json.dumps(opened[-1]), 1)
+        try:
+            result = self.json_tool('run_js', code=code, safety='no_pay')
+        except AgentFailure as e:
+            return f'버튼 누르기 실패: {mask_text(e.reason[:80])}'
+        if result.get('clicked') is True:
+            return 'clicked'
+        return str(result.get('reason') or '버튼을 누르지 못함')[:60]
+
+    def _guard_password_notice(self, account: str, opened: list[str]) -> None:
+        """login 을 부르기 직전, 확인 탭이 '비밀번호 변경 안내' 화면이면 login 을 부르지 않는다.
+
+        앱 login 은 이 화면의 '현재 비밀번호' 칸을 로그인 칸으로 보고 키마스터 비밀번호를 넣은 뒤 제출 버튼
+        (정규식에 '다음' 이 있어 '다음에 변경' 도 후보)을 누를 수 있다(실기 2026-12-09 패션플러스, 1회차 submitted).
+        - 패션플러스: 같은 탭에서 '다음에 변경' 만 계정당 한 번 누르고, 화면을 벗어났으면 평소대로 login 을 부른다.
+          '변경하기' 는 누르지 않고 입력칸에는 값을 넣지 않는다.
+        - 눌러도 그대로이거나 버튼이 없거나 다른 사이트의 변경 화면이면 로그인은 유지된 채로 사람에게 넘긴다.
+        탭 주소를 못 읽으면(list_tabs 실패) 건너뛴다 — 평소와 같다.
+        """
+        kind, shown, on_fashionplus = self._notice_probe(opened)
+        if kind is None and on_fashionplus:
+            # 패션플러스는 페이지가 뜬 1~2초 뒤 JS 로 안내 화면으로 넘긴다 — 홈으로 보여도 한 번 더 본다
+            self.tool('wait', ms=_NOTICE_LATE_REDIRECT_MS)
+            kind, shown, _ = self._notice_probe(opened)
+        if kind is None:
+            return
+        label = source_of(self.spec.name).label
+        clicked_set = self._password_notice_clicked
+        if clicked_set is None:
+            clicked_set = self._password_notice_clicked = set()
+
+        def stop(why: str) -> AgentFailure:
+            return AgentFailure(
+                'needs_ai',
+                f'{label} 비밀번호 변경 안내 화면({shown})에서 멈춤 — 로그인은 유지, 비밀번호 입력 안 함 ({why})',
+                FailReason.PERMISSION_DENIED,
+            )
+
+        if kind != 'fashionplus':
+            raise stop('이 사이트는 안내 화면을 자동으로 넘기지 않음')
+        if account in clicked_set:
+            raise stop('이번 실행에서 다음에 변경을 이미 한 번 눌렀음')
+        # 앱 호출 전에 표시한다 — 호출이 실패·예외로 끝나도 같은 실행에서 다시 누르지 않는다
+        clicked_set.add(account)
+        self.note('로그인', f'{account}: 비밀번호 변경 안내 화면({shown}) — 다음에 변경 1회')
+        result = self._skip_fashionplus_notice(opened)
+        if result != 'clicked':
+            raise stop(result)
+        for _ in range(_NOTICE_SKIP_CHECKS):
+            self.tool('wait', ms=_NOTICE_SKIP_WAIT_MS)
+            if self._notice_probe(opened)[0] is None:
+                self.note('로그인', f'{account}: 다음에 변경 뒤 안내 화면을 벗어남 — 로그인 확인을 이어 간다')
+                return
+        raise stop('다음에 변경을 눌렀지만 화면이 그대로')
 
     def _login_on_home(self, account: str, opened: list[str]) -> str:
         """앱 login 도구 1번. 홈이 평문(http)으로 열려 앱이 거절하면 https 홈을 다시 열어 두 번까지 다시 본다.
@@ -2755,6 +2887,8 @@ class BuyerAgent(AgentBase):
         끝까지 평문이면 내려선 주소·제목을 사유에 남긴다 — 확인 탭은 닫히고 실패 화면 캡처는 엉뚱한 탭을 찍는다.
         """
         for retry in (1, 2, 3):
+            # 비밀번호 변경 안내 화면이면 login 을 부르지 않는다(재시도 직전에도 매번 본다)
+            self._guard_password_notice(account, opened)
             try:
                 return self.tool('login', accountLabel=account).strip()
             except AgentFailure as e:
@@ -2983,9 +3117,11 @@ try {
         if source_of(self.spec.name).signed_in_check and self._site_signed_in(account):
             self.note('로그인', f'{account} — 사이트 로그인 확인 스크립트로 로그인됨 확인')
             return
+        # 확인 탭은 곧 닫히고 실패 화면 캡처는 엉뚱한 탭을 찍는다 — 확인 탭이 실제로 내려선 주소를 사유에 남긴다
+        landed = mask_text(self._landed_page(opened))
         raise AgentFailure(
             'needs_ai',
-            f'로그인 실패({account}): {mask_text(out[:120])}',
+            f'로그인 실패({account}): {mask_text(out[:120])}' + (f' — 확인 탭: {landed}' if landed else ''),
             FailReason.PERMISSION_DENIED,
         )
 

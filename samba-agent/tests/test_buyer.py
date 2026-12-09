@@ -2958,3 +2958,225 @@ def test_바지_허리_기장_표기는_허리_숫자_후보로_좁힌다():
     assert waist_length_options(opts, '블루 28/30', '아디다스 운동화') == []
     assert waist_length_options(opts, '블루 28', name) == []
     assert waist_length_options(opts, '블루 30/30', name) == []
+
+
+# ---- 비밀번호 변경 안내 화면(패션플러스 /auth/update-password, 실기 2026-12-09) — 전부 mock, 실제 로그인·결제 없음 ----
+FP_HOME = 'https://www.fashionplus.co.kr/'
+FP_NOTICE = 'https://www.fashionplus.co.kr/auth/update-password?redirect_to=https%3A%2F%2Fwww.fashionplus.co.kr%2F'
+FP_TAB = 'aaaaaaaa-0001'
+FP_NOTICE_TITLE = '비밀번호 변경 - 패션플러스'
+
+
+class NoticeApp:
+    """앱 도구 흉내 — 확인 탭 주소를 들고 있다가 run_js 의 '다음에 변경' 클릭이 오면 홈으로 옮긴다."""
+
+    def __init__(self, url, logins, *, click_moves=True, click_result=None, title='패션플러스'):
+        self.url = url
+        self.title = title
+        self.logins = list(logins)
+        self.click_moves = click_moves
+        self.click_result = click_result if click_result is not None else {'clicked': True}
+        self.calls: list[tuple[str, dict]] = []
+        self.codes: list[str] = []
+        self.opened: list[str] = []
+
+    def tool(self, name, **kwargs):
+        self.calls.append((name, kwargs))
+        if name == 'new_tab':
+            tab_id = f'aaaaaaaa-{len(self.opened) + 1:04d}'
+            self.opened.append(tab_id)
+            return f'ok: tab {tab_id}'
+        if name == 'list_tabs':
+            return json.dumps(
+                [{'id': t, 'kind': 'tab', 'url': self.url, 'title': self.title} for t in self.opened]
+            )
+        if name == 'run_js':
+            assert kwargs['safety'] == 'no_pay'
+            self.codes.append(str(kwargs['code']))
+            if self.click_moves and self.click_result.get('clicked') is True:
+                self.url = FP_HOME
+            return json.dumps(self.click_result)
+        if name == 'login':
+            assert kwargs == {'accountLabel': 'edelvise06'}  # 라벨만 — 비밀번호는 앱이 키마스터에서
+            out = self.logins.pop(0)
+            if isinstance(out, Exception):
+                raise out
+            return str(out)
+        if name in ('wait', 'close_tab'):
+            return 'ok'
+        raise AssertionError(f'예상치 못한 도구: {name}')
+
+    def names(self):
+        return [n for n, _ in self.calls]
+
+
+def notice_agent(reg, monkeypatch, app, key='buyer.fashionplus'):
+    spec = reg[key]
+    b = BuyerAgent(spec, BridgeClient(URL, 'a' * 64, allowed=spec.tools), lambda *_: None)
+    notes: list[str] = []
+    monkeypatch.setattr(b, 'step', lambda *_: None)
+    monkeypatch.setattr(b, 'note', lambda label, detail: notes.append(f'[{label}] {detail}'))
+    monkeypatch.setattr(b, 'tool', app.tool)
+    return b, notes
+
+
+def test_패션플러스_비밀번호_변경_안내면_다음에_변경만_누르고_로그인한다(reg, monkeypatch):
+    app = NoticeApp(FP_NOTICE, ['already signed in (로그아웃)'], title=FP_NOTICE_TITLE)
+    b, notes = notice_agent(reg, monkeypatch, app)
+
+    b._login_as('edelvise06')
+
+    assert app.names().count('run_js') == 1
+    assert app.names().count('login') == 1
+    # login 은 안내 화면을 넘긴 뒤에만 불린다
+    assert app.names().index('run_js') < app.names().index('login')
+    code = app.codes[0]
+    assert "page.idOf('다음에 변경')" in code
+    assert code.count('page.click(') == 1
+    assert '변경하기' not in code  # 변경하기는 누르지 않는다
+    assert 'page.type' not in code and 'fill' not in code.lower()  # 입력칸에 값을 넣지 않는다
+    assert 'tabs.close' not in code  # 탭은 닫지 않는다(확인 탭은 _login_as 가 닫는다)
+    assert json.dumps(FP_TAB) in code  # 방금 연 확인 탭으로 옮겨 누른다
+    assert any('다음에 변경 1회' in n for n in notes)
+    assert not any('redirect_to' in n for n in notes)  # 근거에는 주소의 ? 뒤를 남기지 않는다
+    assert ('close_tab', {'id': FP_TAB}) in app.calls
+
+
+def test_다음에_변경_뒤에도_안내_화면이면_login_없이_멈춘다(reg, monkeypatch):
+    app = NoticeApp(FP_NOTICE, [], click_moves=False, title=FP_NOTICE_TITLE)
+    b, _ = notice_agent(reg, monkeypatch, app)
+
+    with pytest.raises(AgentFailure) as e:
+        b._login_as('edelvise06')
+
+    assert e.value.status == 'needs_ai'
+    assert e.value.fail_reason is FailReason.PERMISSION_DENIED
+    assert '비밀번호 변경 안내' in e.value.reason
+    assert '비밀번호 입력 안 함' in e.value.reason
+    assert 'redirect_to' not in e.value.reason
+    assert 'login' not in app.names()
+    assert app.names().count('run_js') == 1
+    assert ('close_tab', {'id': FP_TAB}) in app.calls
+
+
+def test_다음에_변경_버튼을_못_찾으면_login_없이_멈춘다(reg, monkeypatch):
+    app = NoticeApp(FP_NOTICE, [], click_result={'clicked': False, 'reason': '다음에 변경 버튼 없음'})
+    b, _ = notice_agent(reg, monkeypatch, app)
+
+    with pytest.raises(AgentFailure) as e:
+        b._login_as('edelvise06')
+
+    assert e.value.status == 'needs_ai'
+    assert '비밀번호 변경 안내' in e.value.reason
+    assert '버튼 없음' in e.value.reason
+    assert 'login' not in app.names()
+
+
+def test_다음에_변경은_계정당_한_번만_누른다(reg, monkeypatch):
+    app = NoticeApp(FP_NOTICE, ['already signed in (로그아웃)'])
+    b, _ = notice_agent(reg, monkeypatch, app)
+    b._login_as('edelvise06')
+    assert app.names().count('run_js') == 1
+
+    app.url = FP_NOTICE  # 같은 실행에서 안내 화면이 또 떴다
+    with pytest.raises(AgentFailure) as e:
+        b._login_as('edelvise06')
+
+    assert '이미 한 번' in e.value.reason
+    assert app.names().count('run_js') == 1
+    assert app.names().count('login') == 1
+
+
+@pytest.mark.parametrize(
+    'url',
+    [
+        'https://www.musinsa.com/auth/update-password?redirect_to=%2F',
+        'https://www.musinsa.com/member/change-password',
+        'https://www.musinsa.com/mypage/password/change',
+    ],
+)
+def test_다른_사이트의_비밀번호_변경_화면은_클릭_없이_바로_멈춘다(reg, monkeypatch, url):
+    app = NoticeApp(url, [], title='비밀번호 변경')
+    b, _ = notice_agent(reg, monkeypatch, app, key='buyer.musinsa')
+
+    with pytest.raises(AgentFailure) as e:
+        b._login_as('edelvise06')
+
+    assert e.value.status == 'needs_ai'
+    assert e.value.fail_reason is FailReason.PERMISSION_DENIED
+    assert '비밀번호 변경 안내' in e.value.reason
+    assert '?' not in e.value.reason  # 가린 주소 — ? 뒤는 남기지 않는다
+    assert 'run_js' not in app.names()
+    assert 'login' not in app.names()
+
+
+@pytest.mark.parametrize(
+    'busy',
+    [
+        'error: unexpected page result for __samba.findLoginFields()',
+        'ok: page navigated',
+    ],
+)
+def test_앱이_리다이렉트_중이라_돌려준_오류는_덜_뜬_것으로_보고_다시_본다(reg, monkeypatch, busy):
+    app = NoticeApp(FP_HOME, [busy, 'already signed in (로그아웃)'])
+    b, _ = notice_agent(reg, monkeypatch, app)
+
+    b._login_as('edelvise06')
+
+    assert app.names().count('login') == 2
+    assert app.names().count('new_tab') == 2  # 홈을 다시 열어 본다
+    assert 'run_js' not in app.names()
+    # 재시도 직전에도 안내 화면 검사(list_tabs)가 login 앞에 다시 돈다
+    first = app.names().index('login')
+    second = app.names().index('login', first + 1)
+    assert 'list_tabs' in app.names()[first + 1 : second]
+
+
+def test_재시도_직전에_안내_화면으로_넘어갔으면_그때도_login을_부르지_않는다(reg, monkeypatch):
+    app = NoticeApp(FP_HOME, ['ok: page navigated'], click_moves=False)
+    b, _ = notice_agent(reg, monkeypatch, app)
+    real_tool = app.tool
+
+    def tool(name, **kwargs):
+        out = real_tool(name, **kwargs)
+        if name == 'login':
+            app.url = FP_NOTICE  # 첫 login 도중 사이트가 안내 화면으로 넘겼다
+        return out
+
+    monkeypatch.setattr(b, 'tool', tool)
+
+    with pytest.raises(AgentFailure) as e:
+        b._login_as('edelvise06')
+
+    assert '비밀번호 변경 안내' in e.value.reason
+    assert app.names().count('login') == 1  # 안내 화면에서는 두 번째 login 이 없다
+
+
+def test_최종_로그인_실패_사유에_확인_탭이_내려선_주소가_붙는다(reg, monkeypatch):
+    fail = 'fields not found: navigate to the login page first'
+    app = NoticeApp('https://www.fashionplus.co.kr/main/index?x=1', [fail, fail, fail])
+    b, _ = notice_agent(reg, monkeypatch, app)
+
+    with pytest.raises(AgentFailure) as e:
+        b._login_as('edelvise06')
+
+    assert e.value.status == 'needs_ai'
+    assert e.value.fail_reason is FailReason.PERMISSION_DENIED
+    assert e.value.reason.startswith('로그인 실패(edelvise06): fields not found')
+    assert e.value.reason.endswith(' — 확인 탭: https://www.fashionplus.co.kr/main/index "패션플러스"')
+    assert 'x=1' not in e.value.reason
+
+
+@pytest.mark.parametrize(
+    'key,home', [('buyer.fashionplus', FP_HOME), ('buyer.musinsa', 'https://www.musinsa.com/')]
+)
+def test_정상_홈에서는_run_js_없이_login만_부른다(reg, monkeypatch, key, home):
+    app = NoticeApp(home, ['already signed in (로그아웃)'])
+    b, _ = notice_agent(reg, monkeypatch, app, key=key)
+
+    b._login_as('edelvise06')
+
+    assert 'run_js' not in app.names()
+    # 안내 검사용 list_tabs·wait 를 빼면 기존과 같은 순서: 홈 열기 → login → 확인 탭 닫기
+    assert [n for n in app.names() if n not in ('list_tabs', 'wait')] == ['new_tab', 'login', 'close_tab']
+    assert app.names().count('login') == 1
