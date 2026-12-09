@@ -26,7 +26,7 @@ from samba_agent.agents.source_detail import (
 from samba_agent.failures import FailReason
 from samba_agent.ops.crosscheck import note_recorded
 from samba_agent.ops.masking import mask_text
-from samba_agent.wave.client import WaveClient, WaveError, wave_fields
+from samba_agent.wave.client import WaveClient, WaveError, is_transient, wave_fields
 
 SAVE_SCRIPT = 'samba_save_order'
 READ_SCRIPT = 'samba_read_order'
@@ -247,7 +247,11 @@ class RecorderAgent(AgentBase):
             and (bought != (a.order.account or '') or not a.order.account_id or other_site)
             and self._wave is not None
         ):
-            found = self._wave.sourcing_account_id(_source_site(buy_source), bought)
+            # 서버가 잠깐 안 되면 WaveError 를 올려 기입 재시도(20초×9)에 태운다 — 예전엔 '없음'으로 보고
+            # 주문계정을 빈칸으로 적었다(실기 2026-12-08 롯데온 502, 2026-12-09 12:11 10초 시간 초과)
+            found = self._wave.sourcing_account_id(
+                _source_site(buy_source), bought, raise_transient=True
+            )
             if found:
                 self.note('주문계정', f'실제 구매 계정 {bought} 로 기록')
                 return found
@@ -526,7 +530,7 @@ class RecorderAgent(AgentBase):
                 )
                 break
             except WaveError as e:
-                transient = e.reason is FailReason.BRIDGE_DOWN or getattr(e, 'status', None) in (502, 503, 504)
+                transient = is_transient(e)
                 if transient and _try < 8:
                     self.note('삼바웨이브 대기', f'응답 없음({_try + 1}/9) — 20초 뒤 다시')
                     time.sleep(RECORD_RETRY_WAIT_S)

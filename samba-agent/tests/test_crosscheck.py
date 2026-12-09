@@ -48,7 +48,7 @@ class _Wave:
     def get_order(self, order_no, order_type=None, sourcing_order_number=None):
         return self.order
 
-    def sourcing_account_id(self, site, username):
+    def sourcing_account_id(self, site, username, **_kw):
         return f'sa_{username}'
 
     def record_sourcing(self, order_no, **kw):

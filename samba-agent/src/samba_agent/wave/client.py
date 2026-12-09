@@ -70,6 +70,11 @@ class WaveError(Exception):
         self.status = status
 
 
+def is_transient(e: 'WaveError') -> bool:
+    """서버가 잠깐 안 되는 오류인가(연결 실패·시간 초과·502/503/504). 다시 물으면 될 수 있다."""
+    return e.reason is FailReason.BRIDGE_DOWN or getattr(e, 'status', None) in (502, 503, 504)
+
+
 class WaveShipping(BaseModel):
     """배송지. 개인정보라 받는 즉시 쓰고 버린다 — 절대 state·payload·로그에 담지 않는다.
 
@@ -460,17 +465,24 @@ class WaveClient:
         numbers = body.get('numbers') if isinstance(body, dict) else None
         return {str(n) for n in numbers} if isinstance(numbers, list) else set()
 
-    def sourcing_account_id(self, source_site: str, username: str) -> str | None:
+    def sourcing_account_id(
+        self, source_site: str, username: str, *, raise_transient: bool = False
+    ) -> str | None:
         """(소싱처, 로그인 아이디) → 삼바웨이브 소싱 계정 id. 못 찾으면 None.
 
         실제로 산 계정으로 주문계정을 기록하려고 쓴다(주문에 미리 잡힌 계정과 다를 수 있다).
+        raise_transient=True 면 서버가 잠깐 안 될 때(연결 실패·시간 초과·502/503/504) None 대신
+        WaveError 를 그대로 올린다 — '없음'과 '물어보지 못함'을 가르려고(실기 2026-12-08·09: 502·10초
+        시간 초과를 '계정 없음'으로 보고 주문계정이 빈칸으로 남았다).
         """
         # 삼바웨이브는 H몰을 내부적으로 THEHYUNDAI 로 저장한다(표시 이름만 HMALL, 2026-09-27)
         if source_site.strip().upper() in ('HMALL', 'H몰', '현대H몰'):
             source_site = 'TheHyundai'
         try:
             body = self._request('GET', '/sourcing-accounts', params={'source_site': source_site})
-        except WaveError:
+        except WaveError as e:
+            if raise_transient and is_transient(e):
+                raise
             return None
         items = body.get('items') if isinstance(body, dict) else body
         if not isinstance(items, list):

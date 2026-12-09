@@ -573,6 +573,91 @@ def test_주문_계정과_같은_계정으로_사도_id_가_비어_있으면_조
     assert json.loads(put.calls[0].request.content)['sourcing_account_id'] == 'sa-edel'
 
 
+@respx.mock
+def test_계정_조회가_502_면_빈칸으로_적지_않고_다시_물어_채운다(reg, monkeypatch):
+    # 실기 2026-12-08 15:15 롯데온 edelvise06: 계정 조회 502 를 '없음'으로 보고 주문계정을 빈칸으로 적었다
+    import samba_agent.agents.recorder as rec
+
+    monkeypatch.setattr(rec, 'RECORD_RETRY_WAIT_S', 0)
+    put = respx.put(f'{WAVE_API}/orders/A1/sourcing').mock(
+        return_value=httpx.Response(200, json={'ok': True, 'order': WAVE_ORDER})
+    )
+    respx.get(f'{WAVE_API}/orders/A1').mock(return_value=httpx.Response(200, json=WAVE_ORDER))
+    respx.get(f'{WAVE_API}/sourcing-accounts').mock(
+        side_effect=[
+            httpx.Response(502),
+            httpx.Response(
+                200,
+                json={
+                    'items': [{'id': 'sa-edel', 'source_site': 'MUSINSA', 'username': 'buyer01'}]
+                },
+            ),
+        ]
+    )
+    respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
+    a = assignment(reg, dry_run=False)
+    a = a.model_copy(
+        update={
+            'order': ORDER.model_copy(
+                update={'account': 'buyer01', 'account_id': None, 'source': 'MUSINSA'}
+            ),
+            'handoff': {**a.handoff, 'account': 'buyer01'},
+        }
+    )
+    out = recorder_with_wave(reg)(a)
+    assert out.status == 'ok'
+    assert len(put.calls) == 1  # 502 동안은 기입하지 않았다
+    assert json.loads(put.calls[0].request.content)['sourcing_account_id'] == 'sa-edel'
+
+
+@respx.mock
+def test_계정_조회가_계속_502_면_빈칸으로_적지_않고_사람에게_넘긴다(reg, monkeypatch):
+    import samba_agent.agents.recorder as rec
+
+    monkeypatch.setattr(rec, 'RECORD_RETRY_WAIT_S', 0)
+    put = respx.put(f'{WAVE_API}/orders/A1/sourcing').mock(
+        return_value=httpx.Response(200, json={'ok': True, 'order': WAVE_ORDER})
+    )
+    respx.get(f'{WAVE_API}/sourcing-accounts').mock(return_value=httpx.Response(502))
+    respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
+    a = assignment(reg, dry_run=False)
+    a = a.model_copy(
+        update={
+            'order': ORDER.model_copy(
+                update={'account': 'buyer01', 'account_id': None, 'source': 'MUSINSA'}
+            ),
+            'handoff': {**a.handoff, 'account': 'buyer01'},
+        }
+    )
+    out = recorder_with_wave(reg)(a)
+    assert out.status == 'needs_ai'
+    assert not put.calls  # 빈칸으로 기입하지 않았다
+
+
+@respx.mock
+def test_계정이_정말_없으면_예전처럼_주문_값으로_기입한다(reg):
+    put = respx.put(f'{WAVE_API}/orders/A1/sourcing').mock(
+        return_value=httpx.Response(200, json={'ok': True, 'order': WAVE_ORDER})
+    )
+    respx.get(f'{WAVE_API}/orders/A1').mock(return_value=httpx.Response(200, json=WAVE_ORDER))
+    respx.get(f'{WAVE_API}/sourcing-accounts').mock(
+        return_value=httpx.Response(200, json={'items': []})
+    )
+    respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
+    a = assignment(reg, dry_run=False)
+    a = a.model_copy(
+        update={
+            'order': ORDER.model_copy(
+                update={'account': 'buyer01', 'account_id': 'sa-order', 'source': 'MUSINSA'}
+            ),
+            'handoff': {**a.handoff, 'account': 'buyer02'},
+        }
+    )
+    out = recorder_with_wave(reg)(a)
+    assert out.status == 'ok'
+    assert json.loads(put.calls[0].request.content)['sourcing_account_id'] == 'sa-order'
+
+
 def test_상세에_카드사가_없으면_구매때_고른_카드사로_청구할인을_곱한다():
     from samba_agent.agents.source_detail import actual_cost, with_pay_card
 
