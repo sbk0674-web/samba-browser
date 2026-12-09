@@ -160,6 +160,22 @@ def _norm(text: str) -> str:
 _ADDR_DROP = re.compile(r'\([^)]*\)|특별자치도|특별자치시|특별시|광역시|자치|,|\s+')
 
 
+def _digit_tokens(*parts: object) -> list[str]:
+    """주소 조각들의 숫자 덩어리 목록. 조각마다 따로 뽑고 쉼표·공백은 경계로 둔다.
+
+    _norm_address 는 쉼표·공백을 지워 '19, 304-1405' 가 '19304-1405'(숫자 덩어리 19304·1405)로 붙는다 —
+    사이트가 건물번호 '19' 를 주소 줄에, '304-1405' 를 상세 칸에 나눠 되읽으면 숫자가 같은데도 어긋났다
+    (실기 2026-12-09 롯데온 202612057DCC94: 주문 주소 '…만현로67번길' + 상세 '19, 304-1405 (…)').
+    """
+    out: list[str] = []
+    for part in parts:
+        raw = str(part or '')
+        for new_name, old_name in _ADDR_RENAMED:
+            raw = raw.replace(new_name, old_name)
+        out.extend(re.findall(r'\d+', re.sub(r'\([^)]*\)', ' ', raw)))
+    return out
+
+
 # 행정구역 개편으로 바뀐 이름 — 주문은 옛 이름, 사이트 주소검색은 새 이름으로 온다(인천 서구 → 서해구·검단구, 2026-07)
 # 검단구: 실기 2026-11-16 롯데온 754638214938649 — '서구 검단로755번길' 이 '검단구 검단로755번길' 로만 검색됐다
 _ADDR_RENAMED = (('서해구', '서구'), ('검단구', '서구'))
@@ -490,6 +506,14 @@ def shipping_matches(expected: dict[str, object], applied: dict[str, object]) ->
     # 숫자 토큰이 되읽은 주소와 같고 도로명 끝부분이 들어 있으면 같은 곳이다
     full = _norm_address(f'{expected.get("address", "")} {expected.get("address_detail") or ""}')
     if full and re.findall(r'\d+', full) == re.findall(r'\d+', b) and a[-6:] in b:
+        return True
+    # 위와 같되 숫자 덩어리를 조각별로 뽑는다 — 상세주소 앞 건물번호가 쉼표로 붙어 다음 번호와 합쳐지는 것을 막는다
+    want_tokens = _digit_tokens(expected.get('address'), expected.get('address_detail'))
+    if (
+        want_tokens
+        and want_tokens == _digit_tokens(applied.get('address'), applied.get('address_detail'))
+        and a[-6:] in _norm_address(f'{applied.get("address", "")} {applied.get("address_detail") or ""}')
+    ):
         return True
     # 주문 주소에 건물번호가 없고 상세주소가 번호로 시작하는 주문(실기 2026-10-01 패션플러스: 주소 '…로', 상세 '29, …')은
     # 사이트가 '…로 29' + 상세로 나눠 되읽는다 — 양쪽 모두 주소+상세를 붙여 숫자 토큰을 비교한다
