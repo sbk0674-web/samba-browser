@@ -756,6 +756,14 @@ def _host_of(url: str) -> str:
         return ''
 
 
+def _profile_label(account: str) -> str:
+    """사람에게 보여 줄 프로필 이름. 키마스터 라벨이 이메일('edelvise06@naver.com')이면 앱 프로필 이름인 앞부분만 쓴다.
+
+    이메일 그대로 사유에 넣으면 개인정보 가리개가 '***' 로 바꿔 어느 프로필에서 인증해야 하는지 알 수 없다
+    (실기 2026-12-09 29CM 페이코 새 기기 인증 — 사유가 '프로필 ***')."""
+    return account.split('@', 1)[0] if '@' in account else account
+
+
 def _pay_host_provider(url: str) -> str | None:
     """결제창 URL 의 호스트가 폰 결제 앱(토스·페이코·카카오·네이버)이면 그 이름, 아니면 None(웹 결제창)."""
     host = _host_of(url)
@@ -1883,7 +1891,7 @@ class PayerAgent(AgentBase):
         for p in [*popups, *[t for t in same_tab if t not in popups]]:
             url = str(p.get('url') or '')
             if _is_login_url(url):
-                profile = str(a.handoff.get('account') or a.order.account or '')
+                profile = _profile_label(str(a.handoff.get('account') or a.order.account or ''))
                 self.note('결제창', mask_text(f'로그인 화면: {_host_of(url)}'))
                 # 앱의 login 은 결제창을 연 쇼핑몰 계정에 연결된 앱 계정(네이버 등)으로 로그인한다 — 한 번만 시도하고
                 # (2단계 인증·캡차면 그대로 사람 확인), 로그인 화면이 사라졌으면 결제를 이어 간다(실기 2026-09-28

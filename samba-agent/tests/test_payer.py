@@ -1839,3 +1839,10 @@ def test_same_model_code_passes_and_other_brand_line_is_not_judged():
     # 앞 네 글자가 다른 코드(다른 브랜드 라인)는 이 규칙으로 판정하지 않는다
     other = '주문서 아디다스 슈퍼스타 JS4009 옵션 270'
     assert order_form_mismatch(other, '아디다스 슈퍼스타 II EG4958 270', '270', '') is None
+
+
+def test_profile_label_이메일이면_프로필_이름만():
+    from samba_agent.agents.payer import _profile_label
+
+    assert _profile_label('edelvise06@naver.com') == 'edelvise06'
+    assert _profile_label('cannonfort') == 'cannonfort'
