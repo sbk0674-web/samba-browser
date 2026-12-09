@@ -23,6 +23,7 @@ from samba_agent.failures import FailReason
 from samba_agent.ops.evidence import host_of, is_secret_stage, save_browser_shots, save_text_shot
 from samba_agent.ops.evidence import tag as evidence_tag
 from samba_agent.ops.masking import mask_text
+from samba_agent.profiles import profile_of
 
 # 앱 도구가 캡차·2단계 인증에서 돌려주는 표시(docs/bridge.md)
 NEEDS_USER_MARKERS = ('needs_user', '캡차', 'captcha')
@@ -333,7 +334,7 @@ class AgentBase:
         if tried is None:
             tried = self._repair_tried = {}
         # 계정(프로필)마다 따로 센다 — 한 계정에서 포기해도 다른 계정은 고칠 수 있다
-        key = f'{name}|{args.get("profile") or ""}'
+        key = f'{name}|{profile_of(args.get("profile"))}'
         if key in tried:
             return None
         tried[key] = 'running'

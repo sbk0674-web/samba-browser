@@ -1843,6 +1843,11 @@ def test_same_model_code_passes_and_other_brand_line_is_not_judged():
 
 def test_profile_label_이메일이면_프로필_이름만():
     from samba_agent.agents.payer import _profile_label
+    from samba_agent.ops.masking import mask_text
 
-    assert _profile_label('edelvise06@naver.com') == 'edelvise06'
+    # 이메일형 프로필(ws1-edelvise06@naver.com)은 아이디 프로필(ws1-edelvise06)과 다른 폴더다 —
+    # 앞부분만 쓰면 사람이 엉뚱한 프로필에서 인증한다(실기 2026-12-09 29CM 페이코 hwangnol06)
+    label = _profile_label('edelvise06@naver.com')
+    assert label == 'edelvise06 @naver.com'
+    assert mask_text(f'프로필 {label} 에서') == f'프로필 {label} 에서'
     assert _profile_label('cannonfort') == 'cannonfort'

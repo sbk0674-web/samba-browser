@@ -34,6 +34,7 @@ from samba_agent.agents.order_identity import (
 from samba_agent.agents.registry import AgentSpec
 from samba_agent.failures import FailReason
 from samba_agent.ops.masking import mask_text
+from samba_agent.profiles import profile_of, same_profile
 from samba_agent.sources import Source, default_sources
 from samba_agent.supervisor.policy import is_poison_seller
 from samba_agent.wave.client import WaveError
@@ -3082,7 +3083,7 @@ try {
                 continue
             return (
                 t.get('active') is True
-                and t.get('profile') == account
+                and same_profile(t.get('profile'), account)
                 and bool(_LOTTEON_TRUSTED_URL.match(str(t.get('url') or '')))
             )
         return False
@@ -3159,7 +3160,7 @@ try {
             raw = self.tool(
                 'run_script',
                 name=f'{source_of(self.spec.name).key}_signed_in',
-                args=json.dumps({'profile': account}, ensure_ascii=False),
+                args=json.dumps({'profile': profile_of(account)}, ensure_ascii=False),
             )
             out = json.loads(split_page_dialogs(raw)[0])
         except (AgentFailure, ValueError):
@@ -4151,7 +4152,7 @@ try {
                 if (
                     isinstance(t, dict)
                     and 'orderSheet' in str(t.get('url') or '')
-                    and str(t.get('profile') or '') == str(account)
+                    and same_profile(t.get('profile'), account)
                 ):
                     self.tool('close_tab', id=str(t.get('id')))
         except (AgentFailure, ValueError) as e:
@@ -4289,7 +4290,7 @@ try {
             for t in tabs
             if isinstance(t, dict)
             and '/order/order-form' in str(t.get('url') or '')
-            and str(t.get('profile') or '') in (str(account), '')
+            and (not t.get('profile') or same_profile(t.get('profile'), account))
             and str(t.get('lane') or '') != 'user'
         ]
         if not rows:
@@ -6983,7 +6984,7 @@ try {
             if isinstance(t, dict)
             and t.get('id')
             and re.match(r'https://(?:[^/.]+\.)*lotteon\.com/', str(t.get('url') or ''))
-            and (not account or not t.get('profile') or t.get('profile') == account)
+            and (not account or not t.get('profile') or same_profile(t.get('profile'), account))
         ]
         # 진단용 — 그때 열린 롯데온 탭의 경로만 남긴다(쿼리·개인정보 없음)
         self.note(

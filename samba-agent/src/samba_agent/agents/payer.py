@@ -33,6 +33,7 @@ from samba_agent.agents.order_identity import (
 from samba_agent.export.desktop import toast
 from samba_agent.failures import FailReason
 from samba_agent.ops.masking import mask_text
+from samba_agent.profiles import profile_of, same_profile
 from samba_agent.queue import pay_guard
 from samba_agent.sources import default_sources
 from samba_agent.wave.client import WaveClient, WaveError
@@ -760,8 +761,13 @@ def _profile_label(account: str) -> str:
     """사람에게 보여 줄 프로필 이름. 키마스터 라벨이 이메일('edelvise06@naver.com')이면 앱 프로필 이름인 앞부분만 쓴다.
 
     이메일 그대로 사유에 넣으면 개인정보 가리개가 '***' 로 바꿔 어느 프로필에서 인증해야 하는지 알 수 없다
-    (실기 2026-12-09 29CM 페이코 새 기기 인증 — 사유가 '프로필 ***')."""
-    return account.split('@', 1)[0] if '@' in account else account
+    (실기 2026-12-09 29CM 페이코 새 기기 인증 — 사유가 '프로필 ***').
+    단, 앞부분만 쓰면 다른 프로필(아이디형 ws1-<아이디>)을 가리켜 사람이 엉뚱한 곳에서 인증한다 —
+    가리개에 안 걸리게 '아이디 @도메인' 으로 띄어 써서 이메일형 프로필임을 남긴다."""
+    if '@' not in account:
+        return account
+    local, domain = account.split('@', 1)
+    return f'{local} @{domain}'
 
 
 def _pay_host_provider(url: str) -> str | None:
@@ -900,7 +906,7 @@ def single_order_tab(list_tabs_output: str, profile: str | None = None) -> str |
         and _ORDER_FORM_URL_RE.search(str(t.get('url') or ''))
     ]
     if len(forms) > 1 and profile:
-        forms = [t for t in forms if str(t.get('profile') or '') == str(profile)]
+        forms = [t for t in forms if same_profile(t.get('profile'), profile)]
     return str(forms[0]['id']) if len(forms) == 1 else None
 
 
@@ -1018,7 +1024,7 @@ def _other_tab_on_host(listed: str, host: str, skip: str, profile: str = '') -> 
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict) or str(row.get('id') or '') == skip:
             continue
-        if profile and str(row.get('profile') or '') != profile:
+        if profile and not same_profile(row.get('profile'), profile):
             continue
         if row.get('kind', 'tab') == 'tab' and host in _host_of(str(row.get('url') or '')):
             return str(row['id'])
@@ -1594,7 +1600,7 @@ class PayerAgent(AgentBase):
         opened = self.tool(
             'run_js',
             code=(
-                f'const t = await tabs.open({json.dumps({"url": src.home, **({"profile": profile} if profile else {})})}); '
+                f'const t = await tabs.open({json.dumps({"url": src.home, **({"profile": profile_of(profile)} if profile else {})})}); '
                 'return (t && t.id) || ""'
             ),
         )
@@ -1673,7 +1679,7 @@ class PayerAgent(AgentBase):
                     for t in json.loads(self.tool('list_tabs'))
                     if isinstance(t, dict)
                     and 'orderSheet' in str(t.get('url') or '')
-                    and (not profile or str(t.get('profile') or '') == profile)
+                    and (not profile or same_profile(t.get('profile'), profile))
                 ]
                 if len(sheets) == 1:
                     self.tool('switch_tab', id=str(sheets[0].get('id')))
@@ -2134,7 +2140,7 @@ class PayerAgent(AgentBase):
                 if isinstance(listed, list) and any(
                     isinstance(t, dict)
                     and t.get('active')
-                    and (not account or str(t.get('profile') or '').lower() == account.lower())
+                    and (not account or same_profile(t.get('profile'), account))
                     and ORDER_DONE_URL_RE.search(str(t.get('url') or ''))
                     for t in listed
                 ):
@@ -2876,7 +2882,7 @@ class PayerAgent(AgentBase):
                     for t in json.loads(self.tool('list_tabs'))
                     if isinstance(t, dict)
                     and 'orderSheet' in str(t.get('url') or '')
-                    and str(t.get('profile') or '') == str(profile)
+                    and same_profile(t.get('profile'), profile)
                 ]
             except (AgentFailure, ValueError):
                 sheets = []

@@ -2759,6 +2759,8 @@ def test_당근_주문은_손님_주소가_없으면_까대기로_본다():
     agent = object.__new__(BuyerAgent)
     agent.spec = type('S', (), {'name': 'buyer.musinsa'})()
     agent._shipping_fn = lambda key, kind: {'name': '', 'address': ''}
+    agent._order_type_noted = None
+    agent.evidence = []
     order = OrderRef(order_no='FMIB1', source='무신사', seller='당근마켓', sku='티셔츠 100', qty=1)
     assert agent._daangn_without_address(order) is True
     assert agent.order_type_of(order, {}) == 'kkadaegi'

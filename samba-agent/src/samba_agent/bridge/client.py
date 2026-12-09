@@ -16,6 +16,7 @@ from typing import Self
 import httpx
 
 from samba_agent.failures import FailReason
+from samba_agent.profiles import profile_of
 
 DEFAULT_TIMEOUT_S = 95.0  # 앱 쪽 도구 제한 90초보다 조금 길게
 # 폰을 기다리는 긴 도구(결제 승인·인증번호) — 앱 쪽 제한 7분(LONG_TOOL_TIMEOUT_MS)보다 조금 길게.
@@ -161,6 +162,9 @@ class BridgeClient:
                 FailReason.PERMISSION_DENIED,
                 f'허용 목록 밖 도구: {name} (허용: {", ".join(self._allowed)})',
             )
+        # 이메일형 계정 이름이 새 프로필 폴더를 만들지 않게 한 계정 = 프로필 하나로 맞춘다(profiles.py)
+        if isinstance(args.get('profile'), str):
+            args = {**args, 'profile': profile_of(args['profile'])}
         attempts = self._busy_retries + 1
         for i in range(attempts):
             try:
