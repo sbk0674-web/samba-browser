@@ -62,9 +62,13 @@ def pick_login_label(raw: str, username: str) -> str | None:
         data = json.loads(raw)
     except ValueError:
         return None
-    labels = [
-        str(a.get('label') or '') for a in (data.get('accounts') or []) if isinstance(a, dict)
-    ]
+    # 키마스터는 탭 사이트에 따라 {'accounts': [...]} 또는 목록 그대로를 준다(실측 2026-12-09 둘 다)
+    rows = (
+        data
+        if isinstance(data, list)
+        else (data.get('accounts') if isinstance(data, dict) else None)
+    )
+    labels = [str(a.get('label') or '') for a in (rows or []) if isinstance(a, dict)]
     key = username.strip().lower()
     exact = [x for x in labels if x.lower() == key]
     if len(exact) == 1:

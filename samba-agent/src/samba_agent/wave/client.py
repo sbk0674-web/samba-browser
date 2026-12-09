@@ -661,14 +661,12 @@ class WaveClient:
 
     def cm29_cookie_status(self) -> dict[str, object]:
         """29CM 자동로그인 계정과 그 쿠키가 지금 로그인되는지(ops/cm29_cookie)."""
-        body = self._request('GET', '/api/v1/internal/harness/29cm/cookie-status')
+        body = self._request('GET', '/29cm/cookie-status')
         return body if isinstance(body, dict) else {}
 
     def cm29_cookie_save(self, cookie: str) -> dict[str, object]:
         """29CM 쿠키 한 줄을 서버에 보낸다. 로그인 안 되는 쿠키면 서버가 422(WaveError.status)."""
-        body = self._request(
-            'POST', '/api/v1/internal/harness/29cm/cookie', json={'cookie': cookie}
-        )
+        body = self._request('POST', '/29cm/cookie', json={'cookie': cookie})
         return body if isinstance(body, dict) else {}
 
     def add_memo(self, order_no: str, line: str) -> bool:

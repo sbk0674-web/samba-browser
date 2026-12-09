@@ -107,3 +107,13 @@ def test_예외는_삼키고_10분_뒤_다시():
     calls.clear()
     k()
     assert calls == []
+
+
+def test_pick_login_label_accepts_bare_list():
+    import json
+
+    from samba_agent.ops.cm29_cookie import pick_login_label
+
+    raw = json.dumps([{'label': 'edelvise06'}, {'label': 'other'}])
+    assert pick_login_label(raw, 'edelvise06') == 'edelvise06'
+    assert pick_login_label(json.dumps({'accounts': []}), 'edelvise06') is None
