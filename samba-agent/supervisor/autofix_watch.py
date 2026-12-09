@@ -24,6 +24,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,6 +51,13 @@ RETRY_GAP_MIN = 10  # 같은 주문 재시도 간격
 MAX_RUNNER_REFUNDS = 2
 MAX_RUNS_PER_DAY = 40
 RUN_TIMEOUT_S = 60 * 60
+# 시간 초과로 끊은 Claude 의 남은 출력을 받으려고 기다리는 시간. 끝났든 아니든 잠금은 유지한다 —
+# Windows 에서는 부모(claude)가 끝나도 자식 트리(node·bash·python·git)가 살아 코드를 계속 고칠 수 있다.
+KILL_WAIT_S = 60
+TASKKILL_WAIT_S = 30  # Windows 자식 트리 끊기(taskkill /T /F) 기다리는 시간 — 성공해도 종료 증거로 쓰지 않는다
+# Claude 가 오류로 끝났을 때 Codex 로 넘기기 전 자식 트리 종료 증명(Windows Job Object, 사용자 2026-12-07).
+CREATE_SUSPENDED = 0x00000004  # Job 에 넣기 전엔 Claude 가 한 줄도 못 돌게(자식을 못 띄우게) 멈춘 채 만든다
+JOB_EXIT_WAIT_S = 10  # Claude 종료 뒤 Job 안 프로세스가 0 이 되길 기다리는 시간 — 넘으면 잠금 유지·needs_user·Codex 전환 보류
 # 수리 기본값: Sonnet 5.5 · high(사용자 2026-12-05, 추론 강도 high 초과 금지).
 REPAIR_MODEL = 'claude-sonnet-5-5'
 REPAIR_FALLBACK_MODEL = 'claude-sonnet-5-5'
@@ -534,7 +542,12 @@ def run_claude(order_no: str, agent: str, reason: str, category: str, attempt: i
     from samba_agent.ops.repair_provider import claude_quota_refused
 
     # 수리 순서: 1순위 Claude Code, 2순위 Codex(사용자 2026-12-05). SAMBA_CODEX_REPAIR_UNTIL 기한이 있어도 Codex 가 먼저 나서지 않는다.
-    # Codex 는 아래 한도 확인에서 Claude 가 거절됐을 때만 쓴다.
+    # Codex 는 한 번만, 세 경우에만 쓴다(사용자 2026-12-07 — 한도·로그인·실행 오류로 끝나면 Codex 전환):
+    #  1) 띄우기 전 한도 확인에서 Claude 가 거절됐을 때  2) Popen 자체가 OSError 로 실패했을 때(아무것도 뜨지 않았다)
+    #  3) Claude 가 정상 종료했지만 오류(종료코드 0 아님·RESULT 줄 없음)로 끝났고, 자식 트리까지 전부 끝났다고 입증됐을 때
+    # 잠금 규칙(사용자 2026-12-07): Claude 프로세스가 한 번이라도 떴으면, 자식 트리 종료가 입증될 때만(Windows Job Object 의
+    # 살아 있는 프로세스 0) 잠금을 푼다. 입증 못 하면(윈도우 아님·Job 생성·배정 실패·조회 실패·자식 생존·예외·시간 초과)
+    # 결과가 무엇이든(종료코드 0·RESULT 줄 있음 포함) _keep_lock·needs_user·Codex 전환 금지. 부모가 끝났다고 자식이 0 이라고 추측하지 않는다.
     tokens = fallback_tokens()
     cmd = [
         'claude',
@@ -558,59 +571,310 @@ def run_claude(order_no: str, agent: str, reason: str, category: str, attempt: i
         '--max-turns',
         '150',
     ]
-    last = (1, '')
-    for tok in tokens[:1] or ['']:  # 첫 토큰만 쓴다(나머지는 조직이 막아 둔 계정)
-        env = {**os.environ, 'CLAUDE_CODE_OAUTH_TOKEN': tok} if tok else dict(os.environ)
-        try:
-            original_lock = LOCK_FILE.stat()
-        except OSError:
-            return 1, 'RESULT: needs_user\nSUMMARY: 주문 잠금을 확인할 수 없어 수리 시작 중단'
-        refused = claude_quota_refused(REPAIR_MODEL, env)
-        try:
-            with LOCK_FILE.open(encoding='utf-8') as lock:
-                owns_order = (
-                    os.path.samestat(original_lock, os.fstat(lock.fileno()))
-                    and _lock_content == f'{os.getpid()}|{order_no}'
-                    and lock.read() == _lock_content
-                )
-        except OSError:
-            owns_order = False
-        if not owns_order or OFF_FILE.exists():
-            return 1, 'RESULT: needs_user\nSUMMARY: 자동 수리 중지 또는 주문 잠금 변경으로 수리 시작 중단'
-        if refused:
-            rc, output = _run_codex_repair(prompt)
-            return rc, '[Claude 한도 거절 → Codex 수리]\n' + output
-        try:
-            r = subprocess.run(
-                cmd, cwd=str(ROOT), env=env, capture_output=True, text=True, encoding='utf-8', timeout=RUN_TIMEOUT_S,
-                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),  # 검은 콘솔 창이 뜨지 않게(2026-11-29)
-            )
-            last = (r.returncode, (r.stdout or '') + (('\n[stderr]\n' + r.stderr) if r.stderr else ''))
-        except subprocess.TimeoutExpired as e:
-            out = e.stdout.decode('utf-8', 'replace') if isinstance(e.stdout, bytes) else (e.stdout or '')
-            last = (124, out + '\n[시간 초과]')
-    # Claude 가 로그인·한도·실행 오류로 끝나 결과 줄(RESULT:)을 못 남기면 Codex CLI 가 이어서 고친다(사용자 2026-12-07).
-    # 시간 초과(124)는 Claude 하위 프로세스가 남아 있을 수 있어 넘기지 않는다(중복 수정 방지).
-    if claude_needs_codex(*last) and not OFF_FILE.exists():
+    tok = tokens[0] if tokens else ''  # 첫 토큰만 쓴다(나머지는 조직이 막아 둔 계정)
+    env = {**os.environ, 'CLAUDE_CODE_OAUTH_TOKEN': tok} if tok else dict(os.environ)
+    try:
+        original_lock = LOCK_FILE.stat()
+    except OSError:
+        return 1, 'RESULT: needs_user\nSUMMARY: 주문 잠금을 확인할 수 없어 수리 시작 중단'
+    refused = claude_quota_refused(REPAIR_MODEL, env)
+    if not _owns_order_lock(order_no, original_lock) or OFF_FILE.exists():
+        return 1, 'RESULT: needs_user\nSUMMARY: 자동 수리 중지 또는 주문 잠금 변경으로 수리 시작 중단'
+    if refused:
         rc, output = _run_codex_repair(prompt)
-        return rc, '[Claude 실행 실패 → Codex 수리]\n' + last[1][-1500:] + '\n---\n' + output
-    return last
+        return rc, '[Claude 한도 거절 → Codex 수리]\n' + output
+    try:
+        proc, job = _start_claude(cmd, env)
+    except OSError as e:
+        # Popen 자체가 실패했다(실행 파일 없음·권한 등) — 아무것도 뜨지 않았으니 Codex 로 한 번만 넘긴다(사용자 2026-12-07).
+        # _start_claude 는 Popen 이 프로세스를 돌려준 뒤에는 OSError 를 올리지 않는다(아래 Exception 으로 온다).
+        # 넘기기 직전에 꺼짐 스위치와 잠금 소유를 다시 본다 — 시작을 기다리는 사이 사용자가 껐거나 잠금이 바뀌었을 수 있다.
+        started = f'[Claude 시작 실패: {type(e).__name__}: {str(e)[:200]}]'
+        if OFF_FILE.exists() or not _owns_order_lock(order_no, original_lock):
+            return 1, started + '\nRESULT: needs_user\nSUMMARY: Claude 시작 실패 — 자동 수리 중지 또는 주문 잠금 변경으로 Codex 전환 중단'
+        rc, output = _run_codex_repair(prompt)
+        return rc, '[Claude 시작 실패 → Codex 수리]\n' + started + '\n---\n' + output
+    except Exception as e:  # noqa: BLE001 — OSError 아닌 시작 오류·시작 뒤 Job 배정 오류: 떴는지·자식이 있는지 모른다
+        _keep_lock()
+        return 1, (
+            f'[Claude 시작 오류: {type(e).__name__}: {str(e)[:200]}]'
+            '\nRESULT: needs_user\nSUMMARY: Claude 시작 중 오류 — 프로세스가 떴는지 몰라 잠금 유지, Codex 전환·추가 수리 금지'
+        )
+    except BaseException:
+        _keep_lock()  # 시작 중 인터럽트 — 떴는지 모른다
+        raise
+    # 여기부터 Claude 가 떴다. 자식 트리 종료가 입증되지 않은 채 빠져나가는 모든 길(예외·시간 초과·조회 실패·자식 생존·
+    # 정상 결과)에서 잠금을 남긴다 — run_order 의 finally: release_lock() 이 잠금을 지우면 남은 자식 트리와 다음 수리가 겹친다.
+    try:
+        exited, rc, output = _wait_claude(proc)
+        # 시간 초과·종료 미확인은 Job 이 비었다고 나와도 잠금 유지 — 조회하지 않는다
+        unproven = _claude_tree_exited(job) if exited else None
+    except BaseException:
+        _keep_lock()
+        raise
+    finally:
+        _job_close(job)  # 핸들만 닫는다 — 안의 프로세스는 죽이지 않는다
+    if not exited:
+        _keep_lock()
+        return 124, (
+            output
+            + '\nRESULT: needs_user\nSUMMARY: Claude 수리 시간 초과 또는 종료 미확인 — 자식 프로세스가 남았을 수 있어 잠금 유지, Codex 전환·추가 수리 금지'
+        )
+    reported = rc == 0 or bool(re.search(r'^RESULT:\s*\S', output, re.M))
+    if unproven:
+        # 부모는 끝났지만 자식 트리 종료를 입증 못 했다 — 결과 줄이 있어도(fixed_requeued 라도) 잠금 유지·Codex 금지
+        _keep_lock()
+        how = f'Claude 종료(종료코드 {rc}, 결과 줄 있음)' if reported else f'Claude 오류 종료(종료코드 {rc}, 결과 줄 없음)'
+        return rc, output + f'\nRESULT: needs_user\nSUMMARY: {how} — 자식 트리 종료 미입증, 잠금 유지·Codex 전환 보류: {unproven}'
+    # 자식 트리까지 끝났다고 입증됐다 — 잠금은 run_order 가 평소처럼 푼다
+    if reported:
+        return rc, output  # Claude 가 끝까지 보고했다(종료코드 0 또는 결과 줄 있음). 그대로 돌려준다
+    # 오류 종료(한도·로그인·실행 오류 등, 결과 줄 없음) + 트리 종료 입증 — Codex 로 한 번 넘긴다
+    if OFF_FILE.exists() or not _owns_order_lock(order_no, original_lock):
+        return rc, output + '\nRESULT: needs_user\nSUMMARY: Claude 오류 종료 — 자동 수리 중지 또는 주문 잠금 변경으로 Codex 전환 중단'
+    codex_rc, codex_out = _run_codex_repair(prompt)
+    return codex_rc, f'[Claude 오류 종료(종료코드 {rc}) · 자식 트리 종료 확인 → Codex 수리]\n' + output + '\n---\n' + codex_out
 
 
-def claude_needs_codex(rc: int, output: str) -> bool:
-    """Claude 수리가 결론 없이 오류로 끝났는지 — 그럴 때만 Codex 로 넘긴다."""
-    return rc not in (0, 124) and not re.search(r'^RESULT:\s*\S+', output or '', re.M)
+def _start_claude(cmd: list, env: dict):
+    """Claude 를 띄운다. (proc, job) — job 은 Claude 와 그 자식 전부가 든 Windows Job Object, 없으면 None(종료 입증 불가).
+
+    Windows: 멈춘 채(CREATE_SUSPENDED) 만들어 Job 에 넣은 뒤 재개한다 — Job 에 들기 전에 자식을 띄울 틈이 없다.
+    Job 은 빠져나가기(breakaway)를 허락하지 않으므로 Claude 가 CreateProcess 로 띄운 자식·손자는 부모가 죽어도 전부 Job 안에 남는다.
+    Job 에 못 넣으면(생성·배정·재개 실패) job=None 으로 평소처럼 돈다 — 그 경우 자식 트리 종료를 입증할 수 없어
+    결과가 무엇이든 잠금 유지·Codex 금지다.
+    OSError 는 Popen 자체가 실패했을 때만(아무것도 뜨지 않았다) 그대로 올린다 — 부르는 쪽이 Codex 로 넘긴다.
+    Popen 이 프로세스를 돌려준 뒤의 오류(Job 배정 중 예외)는 잠금을 남기고 트리를 끊어 본 뒤 RuntimeError 로 올린다
+    (OSError 로 올리면 '시작 전 실패'로 오인돼 Codex 로 넘어간다). 인터럽트는 잠금을 남기고 그대로 올린다.
+    """
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)  # 검은 콘솔 창이 뜨지 않게(2026-11-29)
+    job = _job_open() if os.name == 'nt' else None
+    if job is not None:
+        flags |= CREATE_SUSPENDED
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
+            creationflags=flags,
+        )
+    except BaseException:
+        _job_close(job)
+        raise
+    try:
+        if job is not None and not _job_adopt(job, proc):
+            _job_close(job)
+            job = None
+    except BaseException as e:
+        _keep_lock()  # 떴는데 Job 에 들었는지·자식을 띄웠는지 모른다
+        _kill_process_tree(proc)  # 최선 — 종료 증거로 쓰지 않는다
+        _job_close(job)
+        if isinstance(e, Exception):
+            raise RuntimeError(f'Claude 시작 뒤 Job 배정 오류: {type(e).__name__}: {str(e)[:200]}') from e
+        raise
+    return proc, job
+
+
+def _claude_tree_exited(job) -> str | None:
+    """정상 종료한 Claude 의 프로세스 트리가 전부 끝났다고 입증되면 None, 아니면 입증 못 한 이유.
+
+    Job 의 '살아 있는 프로세스 수'가 0 으로 읽혔을 때만 입증이다 — Claude 와 그가 CreateProcess 로 띄운 모든 자식·손자가 끝났다.
+    윈도우 아님·Job 없음·조회 실패·조회 예외·시간 안에 0 이 안 됨은 모두 '입증 못 함'이다(자식이 0 이라고 추측하지 않는다).
+    한계: 서비스(작업 스케줄러·WMI·COM 서버)를 통해 띄운 프로세스는 Job 밖이라 셀 수 없다.
+    """
+    if os.name != 'nt':
+        return '윈도우가 아님 — Job Object 가 없고 프로세스 그룹은 setsid 로 빠져나갈 수 있어 자식 종료를 입증할 수 없다'
+    if job is None:
+        return 'Claude 를 Job Object 에 넣지 못함(생성·배정·재개 실패) — 자식 트리 종료를 셀 수 없다'
+    deadline = time.monotonic() + JOB_EXIT_WAIT_S
+    while True:
+        try:
+            active = _job_active_processes(job)
+        except Exception as e:  # noqa: BLE001 — 못 세면 입증 실패
+            return f'Job Object 조회 실패({type(e).__name__}) — 자식 트리 종료를 셀 수 없다'
+        if active is None or isinstance(active, bool) or not isinstance(active, int) or active < 0:
+            return 'Job Object 조회 실패 — 자식 트리 종료를 셀 수 없다'
+        if active == 0:
+            return None
+        if time.monotonic() >= deadline:
+            return f'Claude 가 띄운 프로세스 {active}개가 {JOB_EXIT_WAIT_S}초 뒤에도 살아 있다'
+        time.sleep(0.5)
+
+
+def _win_job_api():
+    """kernel32·ntdll 함수(Windows 전용). 이 모듈만 쓰는 WinDLL 이라 다른 코드의 ctypes 설정(windll)을 건드리지 않는다."""
+    import ctypes  # noqa: PLC0415
+
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    nt = ctypes.WinDLL('ntdll')
+    handle, dword, boolean = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int
+    k.CreateJobObjectW.restype, k.CreateJobObjectW.argtypes = handle, (ctypes.c_void_p, ctypes.c_wchar_p)
+    k.AssignProcessToJobObject.restype, k.AssignProcessToJobObject.argtypes = boolean, (handle, handle)
+    k.QueryInformationJobObject.restype = boolean
+    k.QueryInformationJobObject.argtypes = (handle, ctypes.c_int, ctypes.c_void_p, dword, ctypes.c_void_p)
+    k.CloseHandle.restype, k.CloseHandle.argtypes = boolean, (handle,)
+    nt.NtResumeProcess.restype, nt.NtResumeProcess.argtypes = ctypes.c_long, (handle,)
+    return k, nt
+
+
+def _job_open():
+    """빈 Job Object(제한 없음 — breakaway 불허, 닫아도 안의 프로세스를 죽이지 않음). 실패하면 None."""
+    try:
+        k, _ = _win_job_api()
+        return k.CreateJobObjectW(None, None) or None
+    except Exception:  # noqa: BLE001 — 못 만들면 증명 없이 돈다(오류 종료 때 Codex 보류)
+        return None
+
+
+def _job_adopt(job, proc) -> bool:
+    """멈춘 채 만든 Claude 를 Job 에 넣고 재개한다. 넣기·재개 둘 다 됐을 때만 True.
+
+    재개를 못 했으면 Claude 는 한 줄도 돌지 않은 채 멈춰 있다 — 끊는다(자식이 있을 수 없다). 끊기도 실패하면
+    communicate 가 시간 초과로 끝나 잠금이 유지된다.
+    """
+    assigned = resumed = False
+    try:
+        k, nt = _win_job_api()
+        h = int(proc._handle)  # Popen 이 쥔 프로세스 핸들(모든 권한) — PID 재사용 걱정이 없다
+        assigned = bool(k.AssignProcessToJobObject(job, h))
+        resumed = nt.NtResumeProcess(h) == 0
+    except Exception:  # noqa: BLE001
+        pass
+    if not resumed:
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+    return assigned and resumed
+
+
+def _job_active_processes(job) -> int | None:
+    """Job 안의 살아 있는 프로세스 수(JobObjectBasicAccountingInformation.ActiveProcesses). 조회 실패면 None."""
+    try:
+        import ctypes  # noqa: PLC0415
+
+        class _Accounting(ctypes.Structure):  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(48바이트)
+            _fields_ = [
+                ('TotalUserTime', ctypes.c_int64),
+                ('TotalKernelTime', ctypes.c_int64),
+                ('ThisPeriodTotalUserTime', ctypes.c_int64),
+                ('ThisPeriodTotalKernelTime', ctypes.c_int64),
+                ('TotalPageFaultCount', ctypes.c_uint32),
+                ('TotalProcesses', ctypes.c_uint32),
+                ('ActiveProcesses', ctypes.c_uint32),
+                ('TotalTerminatedProcesses', ctypes.c_uint32),
+            ]
+
+        k, _ = _win_job_api()
+        info = _Accounting()
+        if not k.QueryInformationJobObject(job, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+            return None
+        return int(info.ActiveProcesses)
+    except Exception:  # noqa: BLE001 — 못 세면 입증 실패(보류)
+        return None
+
+
+def _job_close(job) -> None:
+    """Job 핸들만 닫는다(최선). 안의 프로세스에는 영향이 없다."""
+    if job is None:
+        return
+    try:
+        k, _ = _win_job_api()
+        k.CloseHandle(job)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _keep_lock() -> None:
+    """수리 프로세스가 끝났는지 모를 때 — release_lock 이 이 잠금을 지우지 않게 한다.
+
+    잠금 파일은 남고(status 에 '도는 중', 오래되면 '오래된 잠금'), 다음 수리·requeue_safe 는 거부된다. 사람이 확인하고 치운다.
+    """
+    global _lock_content
+    _lock_content = None
+
+
+def _owns_order_lock(order_no: str, original_lock) -> bool:
+    """수리 시작 때 본 그 잠금 파일을 이 프로세스가 이 주문으로 아직 쥐고 있는가(못 읽으면 아니다)."""
+    if original_lock is None:
+        return False
+    try:
+        with LOCK_FILE.open(encoding='utf-8') as lock:
+            return bool(
+                os.path.samestat(original_lock, os.fstat(lock.fileno()))
+                and _lock_content == f'{os.getpid()}|{order_no}'
+                and lock.read() == _lock_content
+            )
+    except OSError:
+        return False
+
+
+def _wait_claude(proc) -> tuple[bool, int, str]:
+    """띄운 Claude 가 끝나길 기다린다. (정상 종료 확인 여부, 종료코드, 출력).
+
+    정상 종료(communicate 가 시간 안에 끝남)만 True. 시간 초과·대기 중 오류는 자식 트리를 끊어 보되(최선) 언제나 False 다 —
+    Windows 에서 부모 claude 가 끝난 것은 자식 트리(node·bash·python·git)가 끝났다는 증거가 아니고,
+    taskkill /T 도 부모를 잃은 손자나 따로 뜬 프로세스를 다 잡는다는 보장이 없다. 그래서 끊은 뒤 종료를 확인했어도 잠금은 유지한다.
+    인터럽트(KeyboardInterrupt 등)는 트리를 끊어 본 뒤 그대로 올린다 — 부르는 쪽이 잠금을 남긴다.
+    """
+    try:
+        stdout, stderr = proc.communicate(timeout=RUN_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        note = '[시간 초과]'
+    except Exception as e:  # noqa: BLE001 — 파이프 오류 등: 프로세스가 살아 있을 수 있다
+        _kill_process_tree(proc)
+        return False, 124, f'[대기 오류: {type(e).__name__}: {str(e)[:200]}]'
+    except BaseException:
+        _kill_process_tree(proc)
+        raise
+    else:
+        return True, proc.returncode, (stdout or '') + (('\n[stderr]\n' + stderr) if stderr else '')
+    _kill_process_tree(proc)
+    partial = ''
+    try:
+        # 남은 출력만 받는다(기록용). 돌아와도 종료 증거가 아니다 — 자식이 파이프를 물려받지 않았으면 부모만 끝나도 돌아온다.
+        out, _ = proc.communicate(timeout=KILL_WAIT_S)
+        partial = out or ''
+    except Exception:  # noqa: BLE001 — 못 받아도 결론(종료 미확인·잠금 유지)은 같다
+        pass
+    return False, 124, partial + '\n' + note
+
+
+def _kill_process_tree(proc) -> None:
+    """띄운 Claude 와 그 자식 트리를 끊어 본다(최선). 예외를 내지 않는다(인터럽트 제외). 성공해도 종료 증거로 쓰지 않는다.
+
+    Windows: proc.kill() 은 부모(TerminateProcess)만 끊는다 — 부모가 살아 있는 동안 taskkill /T /F 로 트리를 먼저 끊는다.
+    Popen 이 프로세스 핸들을 쥐고 있어 그 PID 는 다른 프로세스에 재사용되지 않는다.
+    """
+    if os.name == 'nt':
+        taskkill = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'taskkill.exe')
+        try:
+            subprocess.run(
+                [taskkill, '/T', '/F', '/PID', str(proc.pid)], capture_output=True, timeout=TASKKILL_WAIT_S,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+        except Exception:  # noqa: BLE001 — 최선 시도. 실패해도 잠금 유지로 막는다
+            pass
+    try:
+        proc.kill()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _run_codex_repair(prompt: str) -> tuple[int, str]:
+    # 잠금 유지는 _keep_lock 과 같은 일을 직접 한다 — 이 함수만 떼어 시험하는 기존 테스트(_keep_lock 미포함)와 호환
     global _lock_content
     from samba_agent.ops.codex_repair import RepairProcessUncertain, run_repair
 
     try:
         return run_repair(prompt, ROOT, RUN_TIMEOUT_S)
     except RepairProcessUncertain:
-        _lock_content = None  # release_lock이 이 잠금을 지우지 않게 한다.
+        _lock_content = None
         return 124, 'RESULT: needs_user\nSUMMARY: Codex 수리 종료 미확인 — 잠금 유지, 추가 수리 금지'
+    except Exception as e:  # noqa: BLE001 — Codex 가 떴는지·끝났는지 모른다: 잠금 유지
+        _lock_content = None
+        return 124, f'[Codex 수리 오류: {type(e).__name__}: {str(e)[:200]}]\nRESULT: needs_user\nSUMMARY: Codex 수리 종료 미확인 — 잠금 유지, 추가 수리 금지'
+    except BaseException:
+        _lock_content = None
+        raise
 
 
 def list_candidates(state: dict) -> list[tuple]:
@@ -649,7 +913,7 @@ def main() -> int:
     if args and args[0] == '--candidates':
         for c in list_candidates(state):
             order_no, _jid, agent, reason, category = c
-            hold = cause_reject(state, c)  # 같은 원인 중복·오늘 원인 한도 — 시키지 말 것
+            hold = cause_reject(state, c)  # 같은 원인 중복 — 시키지 말 것
             print(f'{order_no} | {category} | {agent} | {reason[:120]}' + (f' | 보류: {hold[4:]}' if hold else ''))
         return 0
     if args and args[0] == '--check':
@@ -788,8 +1052,10 @@ def run_order(order_no: str) -> tuple[int, str]:
         settle_attempt(rec, result)
         record_cause(state, cand, result)
         STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
-        log({'event': 'done', 'order_no': order_no, 'rc': rc, 'result': result, 'summary': summary[:300]})
-        return 0, f'{order_no}: {result} {summary[:120]}'
+        # 수리 프로세스 종료를 확인하지 못했으면 run_claude 가 _keep_lock() 으로 소유를 내려놨다 — 아래 release_lock 은 지우지 않는다
+        lock_kept = _lock_content is None
+        log({'event': 'done', 'order_no': order_no, 'rc': rc, 'result': result, 'summary': summary[:300], 'lock_kept': lock_kept})
+        return 0, f'{order_no}: {result} {summary[:120]}' + (' (잠금 유지 — 수리 프로세스 종료 미확인, 사람이 확인 후 치울 것)' if lock_kept else '')
     finally:
         release_lock()
 
@@ -809,7 +1075,8 @@ def _today_kst() -> str:
     return (now_utc() + dt.timedelta(hours=9)).strftime('%Y-%m-%d')
 
 
-MAX_CAUSES_PER_DAY = 3  # 하루에 고치는 '서로 다른 원인' 수(사장님 2026-12-07) — 같은 원인 주문은 한 번만 고치고 나머지는 재큐로
+# 하네스 주문처리 수리는 하루 원인 수 한도 없음(사장님 2026-12-08) — '하루 3가지'는 마감 후 미이행 분석(오토튠·수집 분류)용이다.
+# 같은 원인 주문은 한 번만 고치고 나머지는 재큐로 처리하는 중복 막기만 남긴다.
 # 같은 원인으로 오늘 이미 끝난 수리 결과별 거부 문구 — runner_failed(명령을 하나도 못 돌림)는 시도로 치지 않아 다시 받는다
 _CAUSE_DONE_REJECT = {
     'running': '같은 원인을 지금 고치는 중이다 — 끝나면 재큐로 처리',
@@ -830,10 +1097,10 @@ def cause_key(agent: str | None, category: str | None, reason: str | None) -> st
 
 
 def cause_reject(state: dict, cand: tuple) -> str | None:
-    """오늘 원인 한도·같은 원인 중복이면 거부 문구, 아니면 None. 상태의 날짜가 오늘이 아니면 오늘 원인은 없다."""
+    """같은 원인 중복이면 거부 문구, 아니면 None(원인 수 한도 없음). 상태의 날짜가 오늘이 아니면 오늘 원인은 없다."""
     causes = state.get('causes', {}) if state.get('day') == _today_kst() else {}
     if not isinstance(causes, dict):
-        return '거부: 상태 파일의 오늘 원인 목록이 깨졌다 — 한도를 확인할 수 없다'
+        return '거부: 상태 파일의 오늘 원인 목록이 깨졌다 — 중복을 확인할 수 없다'
     _order_no, _jid, agent, reason, category = cand
     prev = causes.get(cause_key(agent, category, reason))
     if isinstance(prev, dict):
@@ -843,9 +1110,7 @@ def cause_reject(state: dict, cand: tuple) -> str | None:
         msg = _CAUSE_DONE_REJECT.get(result)
         if msg:
             return f'거부: {msg} (먼저 고친 주문 {prev.get("order", "?")})'
-        return None  # runner_failed 등 — 시도로 치지 않은 결과는 다시 받는다(원인 수는 이미 센 것)
-    if len(causes) >= MAX_CAUSES_PER_DAY:
-        return f'거부: 오늘 고칠 원인 {MAX_CAUSES_PER_DAY}가지를 다 썼다 — 새 원인은 내일 또는 사람이'
+        return None  # runner_failed 등 — 시도로 치지 않은 결과는 다시 받는다
     return None
 
 
