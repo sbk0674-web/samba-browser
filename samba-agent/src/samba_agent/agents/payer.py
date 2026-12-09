@@ -885,11 +885,15 @@ _ORDER_FORM_URL_RE = re.compile(
 )
 
 
-def single_order_tab(list_tabs_output: str, profile: str | None = None) -> str | None:
+def single_order_tab(
+    list_tabs_output: str, profile: str | None = None, host: str | None = None
+) -> str | None:
     """list_tabs 출력에서 주문서(checkout) 주소의 일반 탭이 정확히 하나면 그 id. 없거나 여럿이면 None.
 
     여럿이면 이 계정 프로필(profile) 탭만 남겨 다시 본다 — 다른 계정·앞 작업 주문서가 열려 있으면
     29CM 결제가 'no tab' 으로 계속 멈췄다(실기 2026-11-11 4988·4994).
+    host 를 주면(예: '29cm.co.kr') 그 사이트 주문서 탭만 먼저 남긴다 — 같은 계정의 다른 사이트(무신사) 주문서 잔여 탭이
+    이메일형·아이디형 프로필 정규화로 같은 프로필이 되어 둘로 보였다(실기 2026-12-09 29CM 21315236311793299: no tab 반복).
     """
     try:
         targets = json.loads(list_tabs_output)
@@ -905,6 +909,10 @@ def single_order_tab(list_tabs_output: str, profile: str | None = None) -> str |
         and t.get('id')
         and _ORDER_FORM_URL_RE.search(str(t.get('url') or ''))
     ]
+    if len(forms) > 1 and host:
+        on_host = [t for t in forms if host in _host_of(str(t.get('url') or ''))]
+        if on_host:
+            forms = on_host
     if len(forms) > 1 and profile:
         forms = [t for t in forms if same_profile(t.get('profile'), profile)]
     return str(forms[0]['id']) if len(forms) == 1 else None
@@ -2931,7 +2939,7 @@ class PayerAgent(AgentBase):
                 listed_tabs = self.tool('list_tabs')
             except AgentFailure:
                 listed_tabs = '[]'
-            found_tab = single_order_tab(listed_tabs, profile or None)
+            found_tab = single_order_tab(listed_tabs, profile or None, host='29cm.co.kr')
             if found_tab:
                 payload['tab'] = found_tab
                 self.note('결제창', f'핸드오프에 주문서 탭이 없어 열린 탭에서 찾았다({found_tab})')

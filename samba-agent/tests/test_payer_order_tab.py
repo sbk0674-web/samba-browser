@@ -87,3 +87,25 @@ def test_페이코_오류_화면은_주문서로_읽지_않는다():
     assert payco_page_host(page) == 'id.payco.com'
     assert payco_page_host('URL: https://www.musinsa.com/order/order-form\nTITLE: 주문서') is None
     assert payco_page_host('주소 줄 없음') is None
+
+
+def test_같은_계정의_다른_사이트_주문서_잔여_탭이_있어도_29cm_탭을_고른다() -> None:
+    """무신사 잔여 주문서(아이디형 프로필)와 29CM 주문서(이메일형 프로필)가 같은 프로필로 보여 no tab 이 반복됐다(실기 2026-12-09)."""
+    out = json.dumps(
+        [
+            {
+                'id': 'm1',
+                'kind': 'tab',
+                'profile': 'hwangnol06',
+                'url': 'https://www.musinsa.com/order/order-form',
+            },
+            {
+                'id': 'c1',
+                'kind': 'tab',
+                'profile': 'hwangnol06@naver.com',
+                'url': 'https://www.29cm.co.kr/order/checkout?x=1',
+            },
+        ]
+    )
+    assert single_order_tab(out, 'hwangnol06@naver.com') is None
+    assert single_order_tab(out, 'hwangnol06@naver.com', host='29cm.co.kr') == 'c1'
