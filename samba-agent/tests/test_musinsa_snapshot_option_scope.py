@@ -19,7 +19,7 @@ SCRIPT = Path(__file__).parents[1] / 'site-scripts' / 'musinsa_product_snapshot.
 NODE_CODE = r"""
 const fs=require('fs');
 const src=fs.readFileSync(process.argv[1],'utf8');
-const mode=process.argv[2],strays=mode!=='0',fold=mode==='2';
+const mode=process.argv[2],strays=mode!=='0',capped=mode==='3',fold=mode==='2'||capped;
 const run=new (Object.getPrototypeOf(async function(){}).constructor)('page','tabs','sleep','args',src);
 const HEAD=['URL: https://www.musinsa.com/products/4776176','TITLE: t','','NOTE: ids are stable across snapshots on this page.','INTERACTIVE ELEMENTS:'];
 const SIZE={2097:'27',2098:'28',2099:'29'};
@@ -54,7 +54,7 @@ const page={
   },
   find:async q=>q==='옵션 삭제'&&picked?'INTERACTIVE ELEMENTS:\n[2125] button "옵션 삭제"':`no element matches "${q}"`,
   click:async id=>{
-    if(id===1924){open=!open;shown=true;return}
+    if(id===1924){open=!open;shown=!capped;return}
     if(id===1934){if(picked)stage='order';return}
     clicks.push(id);
     if(SIZE[id]){picked=SIZE[id];open=false}
@@ -104,6 +104,18 @@ def test_dropdown_below_fold_is_still_found_and_opened():
     out = _run('2')
     assert out['clicks'] == [2099], out
     assert out['selected'] == '29', out
+
+
+def test_dropdown_missing_from_capped_full_list_still_picks():
+    """요소가 많은 상품 화면(전체 목록 150개 한도)에서 옵션을 열어도 전체 목록에 옵션 줄이 안 잡히면 옵션 상자 목록으로 고른다.
+
+    실기 2026-12-09 202612077F0B9B(아디다스 슈퍼스타 II 4886033, 270): 화면 요소 2,324개라 전체 목록이 앞 150개에서
+    잘렸고, 옵션 상자 줄과 겹치는 줄이 0개가 되어 계정 4개 모두 '주문서 옵션 못 읽음(nopick)'으로 멈췄다.
+    """
+    out = _run('3')
+    assert out['clicks'] == [2099], out
+    assert out['selected'] == '29', out
+    assert out['note'] is None, out
 
 
 def test_script_fits_app_limit():

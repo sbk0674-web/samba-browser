@@ -7,7 +7,7 @@ let PN=oo?'':String(await G.title()).replace(/\s+-\s+사이즈.*$|\s*\|\s*무신
 tx=async s=>{let t=(await G.get({selector:s})).tree;return t.slice(t.indexOf('PAGE TEXT'))},
 it=async s=>(await sf(()=>G.get({interactive:!0,selector:s}),{tree:''})).tree.split('\n'),
 H=(L,re)=>L.some(l=>re.test(l)),rf=async()=>{for(let i=0;i<3&&/옵션 정보를 불러오지 못/.test(await sf(tx,''));i++){await sf(()=>G.clickText('새로고침'));await S(2e3)}},DD='[class*=dropdown]',ia=async()=>(await it()).concat(await it(DD)),ln=await ia(),BY=/button "(?![^"]*장바구니)[^"]*구매하기/,OPN=/선택 목록 열기/,ID=l=>+l.match(/^\[(\d+)\]/)[1],ck=i=>G.click(i),iL=(a,re)=>{let l=a.find(x=>re.test(x));return l&&ID(l)},
-CL=/선택 목록 닫기/,dl=async()=>/\] button "옵션 삭제/.test(await G.find('옵션 삭제')),CM=/^\[(\d+)\] clickable "([^"]+)"/,il=async(L,D)=>(L=await it(),D=await it(DD),H(D,CM)?L.filter(l=>D.includes(l)):L),
+CL=/선택 목록 닫기/,dl=async()=>/\] button "옵션 삭제/.test(await G.find('옵션 삭제')),CM=/^\[(\d+)\] clickable "([^"]+)"/,il=async(L,D)=>(L=await it(),D=await it(DD),H(D,CM)?D:L),
 o1=async L=>{let o=iL(L,OPN);if(o){await ck(o);await z()}},hs=!oo&&H(ln,/선택 목록 [열닫]기/),op=[],cho='',pk=!hs
 if(!oo&&!H(ln,BY)&&!hs&&H(ln,/button "(일시)?품절"/))return{options:op,sold_out:!0,note:'so'}
 let v=ln.find(l=>/button ".*판매예정"/.test(l));if(!oo&&!H(ln,BY)&&v)return{options:[],sale_scheduled:v}
