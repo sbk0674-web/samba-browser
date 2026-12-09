@@ -758,6 +758,7 @@ export interface PayRequest {
   vaultProvider?: PaymentProvider
   /** 웹 결제창이 보여 준 숫자코드(롯데카드 앱카드 7자리) — spec.codeHint 화면에 친다. 숫자만 */
   code?: string
+  nativeLotteRequest?: string
   /** 결제 전에 확인 카드를 띄울지. 생략하면 띄운다(guard). 자동 모드에서는 false */
   confirmFirst?: boolean
   /**
@@ -795,6 +796,7 @@ export interface PayRunDeps {
   }
   /** 무신사 고액권의 롯데카드 ARS 단계를 처리한다. 인증번호는 반환하지 않는다. */
   handleLotteArs?: (serial: string) => Promise<boolean>
+  matchesNativeLotteRequest?: (serial: string, fingerprint: string) => Promise<boolean>
   /** 딥링크로 결제 앱을 앞으로 부른다(배선부가 am start 로 채운다) */
   launchApp: (serial: string, deepLink: string) => Promise<void>
   /**
@@ -1006,6 +1008,40 @@ export async function runPayApproval(deps: PayRunDeps, req: PayRequest): Promise
   if (req.confirmFirst !== false && !(await deps.confirm(payConfirmText(req)))) {
     deps.onStep(tr('phone.payConfirmDeclined'), false)
     return finish(false, 'declined')
+  }
+
+  if (req.nativeLotteRequest !== undefined) {
+    const fingerprint = req.nativeLotteRequest
+    const matchesRequest = deps.matchesNativeLotteRequest
+    if (req.provider !== 'lottecard' || req.amountKrw !== 50_000 || req.merchant !== '카카오 선물하기' ||
+        pair?.vaultProvider !== 'other' || req.code !== undefined || req.dryRunDigits !== undefined ||
+        !/^[a-f0-9]{64}$/.test(fingerprint) || !matchesRequest) {
+      return finish(false, 'verify-failed')
+    }
+    const sameRequest = () => matchesRequest(req.serial, fingerprint)
+    if (!(await sameRequest())) return finish(false, 'verify-failed')
+
+    const current = await deps.phones.screen(req.serial)
+    if (!isSpecApp(current.app, spec) || !current.elements.some((element) => element.isSecret) ||
+        (spec.codeHint && hasText(current, spec.codeHint))) {
+      return finish(false, 'verify-failed')
+    }
+    const layout = await resolveKeypad(deps, current, req.serial, (v) => (usedVisual = v))
+    if (!layout) return finish(false, 'layout-incomplete')
+    if (!(await sameRequest())) return finish(false, 'verify-failed')
+
+    // 비밀번호 입력까지만 한다. 승인과 충전은 같은 카카오 주문의 영수증에서 확인한다.
+    const result = await tapPassword({
+      vault: deps.vault,
+      accountId: req.accountId,
+      provider: vaultProvider,
+      ...(req.jobId === undefined ? {} : { jobId: req.jobId }),
+      serial: req.serial,
+      layout,
+      tap: deps.phones.tap,
+      onStep: deps.onStep
+    })
+    return result === 'ok' ? finish(true) : finish(false, SECRET_FAIL[result])
   }
 
   // 가장 짧은 길은 결제 요청 알림을 누르는 것이다(누르면 바로 결제 화면). 그 앱이 올린 결제 알림이 없을 때만
