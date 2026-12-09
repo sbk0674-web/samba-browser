@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest'
 import { mkdtempSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { loadProfileProxies, parseProxyUrl, profileOfPartition } from '../src/main/browser/profile-proxy'
+import {
+  PROXY_REAPPLY_MIN_GAP_MS,
+  loadProfileProxies,
+  parseProxyUrl,
+  profileOfPartition,
+  shouldReapplyProxy
+} from '../src/main/browser/profile-proxy'
 
 describe('프로필별 프록시 설정', () => {
   it('http 주소는 http=·https= 규칙으로, 자격은 따로 뗀다', () => {
@@ -43,5 +49,13 @@ describe('프로필별 프록시 설정', () => {
     expect(out['*']?.pacScript).toBe('http://127.0.0.1:18113/proxy.pac')
     expect(out.snkrdunk?.proxyRules).toBe('http=1.2.3.4:80')
     expect(out.snkrdunk?.pacScript).toBeUndefined()
+  })
+})
+
+describe('PAC 실패 복구(프록시 재적용) 간격', () => {
+  it('처음이거나 30초가 지났을 때만 다시 건다', () => {
+    expect(shouldReapplyProxy(undefined, 1000)).toBe(true)
+    expect(shouldReapplyProxy(1000, 1000 + PROXY_REAPPLY_MIN_GAP_MS - 1)).toBe(false)
+    expect(shouldReapplyProxy(1000, 1000 + PROXY_REAPPLY_MIN_GAP_MS)).toBe(true)
   })
 })

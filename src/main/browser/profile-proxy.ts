@@ -10,7 +10,7 @@
  *
  * 인증 프록시(407)는 app 'login' 이벤트에서 그 프록시 호스트일 때만 자격을 넘긴다. 비밀값은 로그에 남기지 않는다.
  */
-import { app, type Session } from 'electron'
+import { app, type ProxyConfig, type Session } from 'electron'
 import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 
@@ -101,6 +101,42 @@ function proxyHosts(rules: string): Set<string> {
 
 const authRegistered = new Set<string>()
 
+/** ERR_MANDATORY_PROXY_CONFIGURATION_FAILED — PAC 를 못 받아 프록시를 못 정한 페이지 로드 실패 코드 */
+export const PROXY_CONFIG_FAILED_CODE = -131
+/** 같은 프로필에 프록시를 다시 거는 최소 간격(ms) — 실패한 페이지가 연달아 떠도 한 번만 */
+export const PROXY_REAPPLY_MIN_GAP_MS = 30_000
+
+/** 마지막 재적용 뒤 충분히 지났으면 true(순수 함수). 처음(undefined)이면 true */
+export function shouldReapplyProxy(lastAt: number | undefined, now: number): boolean {
+  return lastAt === undefined || now - lastAt >= PROXY_REAPPLY_MIN_GAP_MS
+}
+
+// 프로필 이름이 같아도 워크스페이스마다 세션이 다르다 — 세션 객체로 구분한다
+const reapplyHookRegistered = new WeakSet<Session>()
+const lastReapplyAt = new WeakMap<Session, number>()
+
+/**
+ * PAC(중계기)가 잠깐 꺼진 사이 실패한 세션은 중계기가 다시 떠도 한동안 ERR_MANDATORY_PROXY_CONFIGURATION_FAILED 로
+ * 고착된다(실기 2026-12-10: 중계기 08:15 재기동 뒤에도 cannonfort·hwangnol06·roasterydg 프로필 무신사 로그인 전부 실패,
+ * 주문 3487040953 로그인 막힘). 그 코드로 로드가 실패하면 같은 설정으로 setProxy 를 다시 불러 PAC 를 다시 받게 한다.
+ */
+function registerReapplyOnProxyFailure(ses: Session, profile: string, config: ProxyConfig): void {
+  if (reapplyHookRegistered.has(ses)) return
+  reapplyHookRegistered.add(ses)
+  app.on('web-contents-created', (_event, wc) => {
+    wc.on('did-fail-load', (_e, errorCode) => {
+      if (errorCode !== PROXY_CONFIG_FAILED_CODE || wc.session !== ses) return
+      const now = Date.now()
+      if (!shouldReapplyProxy(lastReapplyAt.get(ses), now)) return
+      lastReapplyAt.set(ses, now)
+      void ses
+        .setProxy(config)
+        .then(() => console.info(`프로필 프록시 다시 적용(PAC 실패 복구): ${profile}`))
+        .catch((e: unknown) => console.error(`프로필 프록시 재적용 실패: ${profile}`, e instanceof Error ? e.message : e))
+    })
+  })
+}
+
 /**
  * 프로필 세션에 프록시를 건다. 설정에 없는 프로필은 건드리지 않는다(직접 연결 그대로).
  * 같은 세션에 두 번 불려도 setProxy 는 멱등이다
@@ -116,6 +152,7 @@ export function applyProfileProxy(ses: Session, profile: string, proxies: Profil
     .setProxy(config)
     .then(() => console.info(`프로필 프록시 적용: ${profile} → ${cfg.pacScript ?? cfg.proxyRules}`))
     .catch((e: unknown) => console.error(`프로필 프록시 실패: ${profile}`, e instanceof Error ? e.message : e))
+  if (cfg.pacScript) registerReapplyOnProxyFailure(ses, profile, config)
   if (cfg.username !== undefined && !authRegistered.has(profile.toLowerCase())) {
     authRegistered.add(profile.toLowerCase())
     const hosts = proxyHosts(cfg.proxyRules)
