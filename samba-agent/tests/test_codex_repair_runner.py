@@ -94,7 +94,7 @@ def test_repair_uses_native_cli_stdin_and_high_effort(monkeypatch, tmp_path):
     assert rc == 0 and 'RESULT: not_fixed' in output
     assert '수리 근거' in seen['input'] and '수리 근거' not in seen['cmd']
     assert 'model_reasoning_effort="high"' in seen['cmd']
-    assert seen['cmd'][seen['cmd'].index('-m') + 1] == 'gpt-6.1-terra'
+    assert seen['cmd'][seen['cmd'].index('-m') + 1] == 'gpt-6.1-sol'
     assert seen['cmd'][seen['cmd'].index('-s') + 1] == 'workspace-write'
     assert seen['kwargs']['cwd'] == str(tmp_path)
     assert seen['timeout'] == 60

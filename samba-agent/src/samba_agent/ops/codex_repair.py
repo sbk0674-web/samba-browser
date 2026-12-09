@@ -10,6 +10,7 @@ import tomllib
 from pathlib import Path
 
 from samba_agent.llm.auth import env_value
+from samba_agent.repair.policy import CODEX_REPAIR_MODEL, REPAIR_EFFORT
 
 
 class RepairProcessUncertain(RuntimeError):
@@ -101,9 +102,9 @@ def run_repair(prompt: str, root: Path, timeout_s: int) -> tuple[int, str]:
             '-s',
             'workspace-write',
             '-m',
-            'gpt-6.1-terra',
+            CODEX_REPAIR_MODEL,
             '-c',
-            'model_reasoning_effort="high"',
+            f'model_reasoning_effort="{REPAIR_EFFORT}"',
             '-c',
             'approval_policy="never"',
             '-c',

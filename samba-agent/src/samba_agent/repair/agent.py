@@ -309,7 +309,7 @@ class ScriptRepairer:
             permission_mode='bypassPermissions',
             system_prompt=SYSTEM_PROMPT,
             model=self.model,
-            effort=self.effort,  # type: ignore[arg-type] — high 이하만 repair_effort 가 통과시킨다
+            effort=self.effort,  # type: ignore[arg-type] — repair_effort 가 high 로 고정한다
             max_turns=self.max_turns,
         )
         query_fn = self._query_fn or with_fallback(default_query)

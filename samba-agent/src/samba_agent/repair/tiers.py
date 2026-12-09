@@ -1,4 +1,4 @@
-"""수리: 1차 Claude Code(Sonnet 5.5) -> 2차 Codex(gpt-6.1-terra) -> 3차 대화 감시 인계. 추론 강도 high 이하."""
+"""수리: 1차 Claude Code(Sonnet 5.5) -> 2차 Codex(gpt-6.1-sol) -> 3차 대화 감시 인계. 추론 강도 high 고정."""
 
 import json
 from datetime import datetime, timedelta, timezone

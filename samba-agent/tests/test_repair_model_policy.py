@@ -1,4 +1,4 @@
-"""수리 경로 모델·강도 고정(사용자 2026-12-05): Claude Code Sonnet 5.5 우선, Codex gpt-6.1-terra 대체, high 이하."""
+"""수리 경로 모델·강도 고정(사용자 2026-12-08): Claude Code Sonnet 5.5 우선, Codex gpt-6.1-sol 대체, 둘 다 high."""
 
 import json
 from types import SimpleNamespace
@@ -24,20 +24,20 @@ def request_args(call):
     }
 
 
-def test_effort_never_exceeds_high():
-    assert [policy.repair_effort(x) for x in ('low', 'medium', 'high')] == ['low', 'medium', 'high']
+def test_effort_is_always_high():
+    assert [policy.repair_effort(x) for x in ('low', 'medium', 'high')] == ['high'] * 3
     assert [policy.repair_effort(x) for x in ('xhigh', 'max', '', 'bogus')] == ['high'] * 4
 
 
 def test_tier_order_and_models_ignore_env_overrides(monkeypatch, tmp_path):
     monkeypatch.setattr(
         'samba_agent.repair.tiers.env_value',
-        lambda name: 'gpt-6.1-sol' if name == 'SAMBA_REPAIR_CODEX_MODEL' else '',
+        lambda name: 'gpt-6.1-terra' if name == 'SAMBA_REPAIR_CODEX_MODEL' else '',
     )
     chain = TieredRepairer(root=tmp_path, timeout_s=60, claude_model='claude-opus-5-5')
     first, second = chain.tiers
     assert (first.api_provider, first.model) == ('claude_code', 'claude-sonnet-5-5')
-    assert (second.api_provider, second.model) == ('codex_sdk', 'gpt-6.1-terra')
+    assert (second.api_provider, second.model) == ('codex_sdk', 'gpt-6.1-sol')
     assert first.effort == second.effort == 'high'
 
 
@@ -69,7 +69,7 @@ def test_plain_repairer_without_tiers_is_pinned_too():
     assert (repairer.model, repairer.effort) == ('claude-sonnet-5-5', 'high')
 
 
-def test_codex_sdk_gets_terra_and_high_everywhere(monkeypatch):
+def test_codex_sdk_gets_sol_and_high_everywhere(monkeypatch):
     configs, starts, runs = [], [], []
     actions = [{'tool': 'test_script', 'arguments': {'code': 'return {price:42}', 'reason': None}}]
 
@@ -99,14 +99,14 @@ def test_codex_sdk_gets_terra_and_high_everywhere(monkeypatch):
             return SimpleNamespace(final_response=json.dumps(actions.pop(0)))
 
     monkeypatch.setattr('samba_agent.repair.codex_sdk.AsyncCodex', Client)
-    result = ScriptRepairer(api_provider='codex_sdk', model='gpt-6.1-sol').repair(
+    result = ScriptRepairer(api_provider='codex_sdk', model='gpt-6.1-terra').repair(
         **request_args(lambda *a: '{"price":42}')
     )
     assert result.status == 'fixed'
-    assert starts[0]['model'] == 'gpt-6.1-terra'
+    assert starts[0]['model'] == 'gpt-6.1-sol'
     assert runs[0]['effort'] == 'high'
     overrides = configs[0].config_overrides
-    assert 'model="gpt-6.1-terra"' in overrides
+    assert 'model="gpt-6.1-sol"' in overrides
     assert 'model_reasoning_effort="high"' in overrides
 
 
