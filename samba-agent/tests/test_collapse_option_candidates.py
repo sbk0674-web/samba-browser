@@ -20,3 +20,13 @@ def test_soldout_mix_untouched() -> None:
 
 def test_two_axis_options_untouched() -> None:
   assert collapse_same_option_candidates(['BLK 95', 'WHT 95']) == ['BLK 95', 'WHT 95']
+
+
+def test_롯데온_가격_재고_조각이_붙은_같은_옵션은_하나로_합친다():
+  got = collapse_same_option_candidates(['004(100) 159,500 3개 남음 (품절임박)', '004(100)'])
+  assert got == ['004(100)']
+
+
+def test_롯데온_사이즈가_다른_후보는_합치지_않는다():
+  cands = ['004(100) 159,500 3개 남음 (품절임박)', '005(105) 159,500 4개 남음 (품절임박)']
+  assert collapse_same_option_candidates(cands) == cands

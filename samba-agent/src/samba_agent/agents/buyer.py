@@ -1158,7 +1158,11 @@ def nike_women_size_options(options: list[str], wanted: str | None, name: str) -
 
 
 # 무신사 옵션 목록 줄에 붙는 배송 안내·재고 안내 — 사이즈 비교에서는 뜻이 없다
-_OPTION_NOISE_RE = re.compile(r'품절임박|무신사\s*직배송|브랜드\s*배송|[·,\s]')
+# 롯데온은 같은 옵션이 '004(100) 159,500 3개 남음 (품절임박)' 과 '004(100)' 두 줄로 읽힌다 — 가격·재고 조각도 잡음이다
+# (실기 2026-12-10 롯데온 21315236523703299 라코스테 '004/M': 후보 둘이라 모델에게 물었다가 needs_ai)
+_OPTION_NOISE_RE = re.compile(
+    r'\(\s*품절임박\s*\)|품절임박|\d+\s*개\s*남음|\d{1,3}(?:,\d{3})+\s*원?|무신사\s*직배송|브랜드\s*배송|[·,\s]'
+)
 
 
 def collapse_same_option_candidates(candidates: list[str]) -> list[str]:
