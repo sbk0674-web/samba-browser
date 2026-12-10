@@ -1639,7 +1639,7 @@ def test_직배_까대기_판정_규칙():
     # 그 외 마켓: 정가 vs 고객 결제액
     assert decide_order_type(order('쿠팡', 50000), 79000)[0] == 'direct'
     assert decide_order_type(order('쿠팡', 50000), 39000)[0] == 'kkadaegi'
-    assert shipping_fee_for(order('쿠팡', 50000), 'kkadaegi') == 0
+    assert shipping_fee_for(order('쿠팡', 50000), 'kkadaegi') == 2300
     assert shipping_fee_for(order('쿠팡', 50000), 'direct') == 0
     # 정가 모르면 판정 불가, 고객 결제액을 모르면 태그를 따른다
     assert decide_order_type(order('쿠팡', 50000), None)[0] == ''
@@ -1952,7 +1952,7 @@ def test_라자다_배대지_주문은_까대기다(reg):
 
     o = OrderRef(order_no='L1', source='무신사', seller='신세계몰(x)', sku='S', sale_price=38800)
     assert decide_order_type(o, 99000, None, forwarder=True)[0] == 'kkadaegi'
-    assert shipping_fee_for(o, 'kkadaegi') == 0
+    assert shipping_fee_for(o, 'kkadaegi') == 2300
 
     a = agent(reg, lambda _p, _m: '{}')
     a.set_shipping_provider(

@@ -30,7 +30,26 @@ def test_net_profit_after_expected_shipping(kind, revenue, cost, expected, allow
         'card': '네이버페이', 'margin_pct': round(profit / 30000 * 100, 3), 'margin_won': profit,
     })
     assert (check_buyer(result, order.seller).status == 'ok') is allowed
-    assert shipping_fee_for(order, kind) == 0
+    # 김성준 2026-12-09: 까대기는 발주 때 2,300원 기입(KT알파)
+    assert shipping_fee_for(order, kind) == (2300 if kind == 'kkadaegi' else 0)
+
+
+@pytest.mark.parametrize(('seller', 'kind', 'fee'), [
+    ('KT알파쇼핑', 'kkadaegi', 2300),
+    ('롯데홈쇼핑', 'kkadaegi', 2300),
+    ('GS이숍(캐논)', 'kkadaegi', 2300),
+    ('현대H몰(MANOL06)', 'kkadaegi', 2300),
+    ('poison', 'kkadaegi', 0),
+    ('포이즌', 'kkadaegi', 0),
+    ('당근마켓', 'kkadaegi', 0),
+    ('eBay(kr_style_hub)', 'kkadaegi', 0),
+    ('이베이코리아', 'kkadaegi', 0),
+    ('KT알파쇼핑', 'direct', 0),
+    ('롯데홈쇼핑', 'gift', 0),
+])
+def test_record_shipping_fee_rule(seller, kind, fee):
+    order = OrderRef(order_no='test', source='MUSINSA', seller=seller, sku='상품')
+    assert shipping_fee_for(order, kind) == fee
 
 
 @pytest.mark.parametrize('seller', ['포이즌', '당근마켓'])

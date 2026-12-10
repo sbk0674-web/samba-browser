@@ -254,20 +254,28 @@ def recorder_with_wave(reg) -> RecorderAgent:
     return a
 
 
-@pytest.mark.parametrize('existing_fee', [0, 3100])
+@pytest.mark.parametrize(('existing_fee', 'expected_fee', 'written'), [
+    (0, 2300, 2300),     # 삼바 배송비 0 → 까대기 규칙값 2,300 기입
+    (3100, 2300, 3100),  # 사람이 넣은 실제 배송비 보존
+    (0, 0, 0),           # eBay·포이즌·당근 까대기: 규칙값 0 → 0
+])
 @respx.mock
-def test_까대기_예상운임은_쓰지_않고_수령후_실제배송비는_보존한다(reg, existing_fee):
+def test_까대기_배송비_규칙값_기입과_기존값_보존(reg, existing_fee, expected_fee, written):
     stored = {**WAVE_ORDER, 'shipping_fee': existing_fee}
-    respx.get(f'{WAVE_API}/orders/A1').mock(return_value=httpx.Response(200, json=stored))
+    after = {**WAVE_ORDER, 'shipping_fee': written}
+    # 첫 조회=기입 전 현재값, 이후 조회=기입 후 되읽기
+    respx.get(f'{WAVE_API}/orders/A1').mock(
+        side_effect=[httpx.Response(200, json=stored), httpx.Response(200, json=after)]
+    )
     put = respx.put(f'{WAVE_API}/orders/A1/sourcing').mock(
-        return_value=httpx.Response(200, json={'ok': True, 'order': stored})
+        return_value=httpx.Response(200, json={'ok': True, 'order': after})
     )
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
-    a = assignment(reg, dry_run=False, expected={**EXPECTED, 'order_type': 'kkadaegi', 'shipping_fee': 2500})
+    a = assignment(reg, dry_run=False, expected={**EXPECTED, 'order_type': 'kkadaegi', 'shipping_fee': expected_fee})
     out = recorder_with_wave(reg)(a)
     assert out.status == 'ok'
-    assert json.loads(put.calls[0].request.content)['shipping_fee'] == existing_fee
-    assert out.payload['values']['shipping_fee'] == existing_fee
+    assert json.loads(put.calls[0].request.content)['shipping_fee'] == written
+    assert out.payload['values']['shipping_fee'] == written
 
 
 @respx.mock

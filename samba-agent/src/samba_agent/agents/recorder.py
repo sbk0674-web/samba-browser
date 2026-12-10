@@ -504,9 +504,13 @@ class RecorderAgent(AgentBase):
         for _try in range(9):
             try:
                 if _order_type_value(a.expected.get('order_type')) == 'kkadaegi':
-                    # 예상 운임은 기입하지 않는다. 수령 후 사람이 입력한 실제 배송비는 보존한다.
+                    # 삼바에 사람이 넣은 배송비(>0)는 보존. 0/없음이면 a.expected 값(까대기 2,300원, 포이즌·당근·eBay 는 0)
                     current = self._wave.get_order(a.order.wave_key)  # type: ignore[union-attr]
-                    values['shipping_fee'] = float(current.shipping_fee or 0)
+                    current_fee = float(current.shipping_fee or 0)
+                    if current_fee > 0:
+                        values['shipping_fee'] = current_fee
+                    else:
+                        values['shipping_fee'] = float(a.expected.get('shipping_fee') or 0)
                 self._wave.record_sourcing(  # type: ignore[union-attr]
                     # 행 id 로 기입한다 — 같은 상품주문번호의 다른 행(다른 사이즈)에 적히지 않게
                     a.order.wave_key,

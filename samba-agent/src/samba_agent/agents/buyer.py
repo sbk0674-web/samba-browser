@@ -1039,9 +1039,29 @@ def decide_order_type(
     return 'direct', f'정가 {normal_price:,.0f} > 고객 결제액 {order.sale_price:,.0f}'
 
 
+# 까대기 주문 발주 때 삼바웨이브 배송비 칸에 넣는 금액(김성준 2026-12-09 지시)
+KKADAEGI_RECORD_SHIPPING_FEE = 2300
+
+
+def is_ebay_seller(seller: str | None) -> bool:
+    """eBay 판매 주문인가 — 대소문자 무시 'ebay' 또는 '이베이' 포함."""
+    s = str(seller or '').strip()
+    return 'ebay' in s.lower() or '이베이' in s
+
+
 def shipping_fee_for(order: OrderRef, order_type: str) -> float:
-    """발주 시 배송비는 미입력. 까대기 실제 배송비는 물건 수령 후 별도로 입력한다."""
-    return 0.0
+    """발주 때 삼바웨이브 배송비 칸에 넣을 값.
+
+    김성준 2026-12-09 지시: 까대기 주문은 배송비 2,300원을 자동 기입한다.
+    예외: 포이즌·당근마켓·eBay 판매 주문은 까대기여도 0원(eBay 는 사람이 나중에 수동 입력).
+    직배·선물 등 까대기가 아닌 주문도 0원.
+    """
+    if order_type != 'kkadaegi':
+        return 0.0
+    seller = str(order.seller or '').strip()
+    if is_poison_seller(seller) or seller.startswith('당근') or seller.lower().startswith('daangn') or is_ebay_seller(seller):
+        return 0.0
+    return float(KKADAEGI_RECORD_SHIPPING_FEE)
 
 
 def is_bunjang_seller(seller: str | None) -> bool:

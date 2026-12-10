@@ -19,6 +19,8 @@ def test_daangn_seller_never_gets_forwarding_charge_regardless_of_order_number(n
 
 
 @pytest.mark.parametrize('number,seller', [('당근 237', '쿠팡'), ('A-1', '스마트스토어')])
-def test_no_shipping_charge_is_entered_before_receiving(number, seller):
+def test_kkadaegi_non_exception_seller_gets_2300(number, seller):
+    # 김성준 2026-12-09: 포이즌·당근·eBay 외 까대기는 2,300원
     order = OrderRef(order_no=number, source='MUSINSA', seller=seller, sku='7580605')
-    assert shipping_fee_for(order, 'kkadaegi') == 0
+    assert shipping_fee_for(order, 'kkadaegi') == 2300
+    assert shipping_fee_for(order, 'direct') == 0
