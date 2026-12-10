@@ -4,10 +4,15 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import {
   PROXY_REAPPLY_MIN_GAP_MS,
+  isPacText,
+  isRemotePacUrl,
   loadProfileProxies,
+  pacDataUrl,
   parseProxyUrl,
   profileOfPartition,
-  shouldReapplyProxy
+  readPacCache,
+  shouldReapplyProxy,
+  writePacCache
 } from '../src/main/browser/profile-proxy'
 
 describe('프로필별 프록시 설정', () => {
@@ -57,5 +62,41 @@ describe('PAC 실패 복구(프록시 재적용) 간격', () => {
     expect(shouldReapplyProxy(undefined, 1000)).toBe(true)
     expect(shouldReapplyProxy(1000, 1000 + PROXY_REAPPLY_MIN_GAP_MS - 1)).toBe(false)
     expect(shouldReapplyProxy(1000, 1000 + PROXY_REAPPLY_MIN_GAP_MS)).toBe(true)
+  })
+})
+
+describe('PAC 내장(중계기가 꺼져도 ABC 외 사이트는 열리게, 2026-12-10)', () => {
+  const pac = 'function FindProxyForURL(url, host) { return "DIRECT"; }'
+  const url = 'http://127.0.0.1:18113/proxy.pac'
+
+  it('http·https PAC 주소만 내장 대상이다', () => {
+    expect(isRemotePacUrl(url)).toBe(true)
+    expect(isRemotePacUrl('HTTPS://x/p.pac')).toBe(true)
+    expect(isRemotePacUrl('data:application/x-ns-proxy-autoconfig;base64,AA==')).toBe(false)
+    expect(isRemotePacUrl('file:///C:/p.pac')).toBe(false)
+  })
+
+  it('FindProxyForURL 이 있는 본문만 PAC 로 본다(중계기 오류 페이지 거름)', () => {
+    expect(isPacText(pac)).toBe(true)
+    expect(isPacText('<html>502 Bad Gateway</html>')).toBe(false)
+  })
+
+  it('data: 주소는 본문을 base64 로 그대로 담는다', () => {
+    const out = pacDataUrl(pac)
+    expect(out.startsWith('data:application/x-ns-proxy-autoconfig;base64,')).toBe(true)
+    expect(Buffer.from(out.split(',')[1], 'base64').toString('utf8')).toBe(pac)
+  })
+
+  it('캐시는 주소별로 쓰고 읽으며, 없거나 깨졌거나 PAC 가 아니면 null', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pac-'))
+    expect(readPacCache(dir, url)).toBeNull()
+    writePacCache(dir, url, pac)
+    writePacCache(dir, 'http://other/p.pac', pac)
+    expect(readPacCache(dir, url)).toBe(pac)
+    expect(readPacCache(dir, 'http://none/p.pac')).toBeNull()
+    writeFileSync(join(dir, 'proxy-pac-cache.json'), JSON.stringify({ [url]: 'not pac' }))
+    expect(readPacCache(dir, url)).toBeNull()
+    writeFileSync(join(dir, 'proxy-pac-cache.json'), '{broken')
+    expect(readPacCache(dir, url)).toBeNull()
   })
 })
