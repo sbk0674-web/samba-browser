@@ -1430,6 +1430,9 @@ def size_letter_options(options: list[str], wanted: str | None) -> list[str]:
         return []
     live = [o for o in options if not _sold_out(o)]
     same = [o for o in live if size_letters(o) == letters]
+    # 주문서에 담긴 옵션('BROWN · 00S')을 선택지('00S')에 더하면 같은 사이즈가 두 줄이 된다 — 뒷부분이 다른 후보와 같은
+    # 줄은 같은 옵션이므로 하나로 본다(실기 2026-12-10 무신사 던스트 21315236585423299: '브라운 S' 가 후보 둘이라 AI 에 넘어가 없음)
+    same = [o for o in same if not any(p != o and o.strip().endswith(f'· {p.strip()}') for p in same)]
     return same if len(same) == 1 else []
 
 

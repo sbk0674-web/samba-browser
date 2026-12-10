@@ -3182,3 +3182,12 @@ def test_정상_홈에서는_run_js_없이_login만_부른다(reg, monkeypatch, 
     # 안내 검사용 list_tabs·wait 를 빼면 기존과 같은 순서: 홈 열기 → login → 확인 탭 닫기
     assert [n for n in app.names() if n not in ('list_tabs', 'wait')] == ['new_tab', 'login', 'close_tab']
     assert app.names().count('login') == 1
+
+
+def test_size_letter_options_collapses_selected_duplicate() -> None:
+    """선택지 '00S' 와 주문서에 담긴 'BROWN · 00S' 는 같은 옵션 — 후보 하나로 본다(실기 2026-12-10 던스트 21315236585423299)."""
+    from samba_agent.agents.buyer import size_letter_options
+
+    assert size_letter_options(['00S', '00M', '00L', 'BROWN · 00S'], '브라운 S') == ['00S']
+    # 서로 다른 색 두 줄은 합치지 않는다
+    assert size_letter_options(['BROWN · 00S', 'BLACK · 00S'], '브라운 S') == []
