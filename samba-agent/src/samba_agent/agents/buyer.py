@@ -4706,13 +4706,15 @@ try {
         self.note('견적 원본', f'주문서 {offered} / 읽은 줄 {_quote_rows_brief(list(raw_quotes))}')
         # 29CM 주문서의 페이코 줄은 즉시할인(2,000원)이 빠진 값으로 보이지만 실제 결제엔 적용되지 않았다 —
         # 견적이 4번 연속 1,946원(=2,000×카드할인) 싸게 나왔다(실기 2026-11-10 29CM 21315224007853299 외 3건).
-        # 페이코 줄은 기본 결제액보다 싸게 잡지 않는다
+        # 카카오페이 줄도 같다 — 주문서에 '결제 즉시 할인 카카오페이 -20,000원'이 붙어 보이지만 실제 결제엔 없었다
+        # (실기 2026-12-10 29CM 21315236585423299: 견적 258,290원, 실제 결제 278,290원·할인 없음).
+        # 페이코·카카오페이 줄은 기본 결제액보다 싸게 잡지 않는다
         base = _as_float(out.get('base_cost'))
         if src.key == 'cm29' and base > 0:
             raw_quotes = [
                 {**q, 'cost': base}
                 if isinstance(q, dict)
-                and '페이코' in str(q.get('method') or '')
+                and any(n in str(q.get('method') or '') for n in ('페이코', '카카오페이'))
                 and 0 < _as_float(q.get('cost')) < base
                 else q
                 for q in raw_quotes

@@ -1617,6 +1617,54 @@ def test_결제_가능한_수단이_없으면_사람에게_넘긴다(monkeypatch
     assert snap['pay_method'] == '무신사머니' and snap['cost'] == 29000.0
 
 
+def _cm29_kakao_quote_agent(spec_name: str):
+    """29CM·무신사 공용: 카카오페이 즉시할인(-20,000)이 보이는 견적 입력을 돌려주는 가짜 에이전트."""
+    from samba_agent.agents import buyer as buyer_mod
+
+    agent = buyer_mod.BuyerAgent.__new__(buyer_mod.BuyerAgent)
+    agent.evidence = []
+    agent.spec = type('S', (), {'name': spec_name})()
+    agent.step = lambda *_: None
+    agent.note = lambda *_: None
+    agent.tool = lambda *_, **__: {}
+    agent.script_json = lambda *_, **__: {
+        'base_cost': 278290,
+        'quotes': [
+            {'method': '카카오페이', 'card': None, 'cost': 258290},
+            {'method': '페이코', 'card': None, 'cost': 276290},
+            {'method': '무신사머니', 'card': None, 'cost': 278290},
+        ],
+    }
+    agent._pay_card_quote = lambda *_, **__: []
+    agent._payable_providers = lambda _account: {'kakao', 'payco', 'site'}
+    agent._allowed_providers = lambda _account=None: {'kakao', 'payco', 'site'}
+    return agent
+
+
+def test_29cm_카카오페이_즉시할인은_견적에서_기본_결제액_아래로_잡지_않는다():
+    """실기 2026-12-10 29CM: 주문서 카카오페이 즉시할인 -20,000 은 실제 결제에 붙지 않았다(278,290)."""
+    agent = _cm29_kakao_quote_agent('buyer.cm29')
+    snap = {'cost': 278290, 'points_used': 4000, 'methods': ['카카오페이', '페이코', '무신사머니']}
+    a = type('A', (), {'options': {}})()
+    agent._apply_payment_quotes(a, 'buyer05', snap)
+    # 카카오페이 줄이 258,290 으로 최저가가 되면 안 된다 — 278,290 으로 올라가 페이코(현대카드 ×0.973)가 최저가
+    assert snap['pay_method'] == '페이코'
+    assert snap['pay_amount'] == 278290.0
+    assert snap['cost'] == round(278290 * 0.973 + 4000, 0) or abs(snap['cost'] - (278290 * 0.973 + 4000)) < 1
+    assert snap['cost'] > 258290 + 4000  # 할인된 값(262,290)보다 실제 원가 쪽
+
+
+def test_무신사_카카오페이_줄은_그대로_견적한다():
+    """29CM 만의 보정이다 — 무신사에서는 카카오페이 줄이 읽은 값(258,290) 그대로 최저가가 된다."""
+    agent = _cm29_kakao_quote_agent('buyer.musinsa')
+    snap = {'cost': 278290, 'points_used': 4000, 'methods': ['카카오페이', '페이코', '무신사머니']}
+    a = type('A', (), {'options': {}})()
+    agent._apply_payment_quotes(a, 'buyer05', snap)
+    assert snap['pay_method'] == '카카오페이'
+    assert snap['pay_amount'] == 258290.0
+    assert snap['cost'] == 258290.0 + 4000
+
+
 def test_직배_까대기_판정_규칙():
     from samba_agent.agents.buyer import decide_order_type, shipping_fee_for
     from samba_agent.agents.contracts import OrderRef
