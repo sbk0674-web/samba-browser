@@ -210,3 +210,32 @@ def test_administrative_dong_with_digit_matches_legal_dong_in_official_line():
     out = run_script(args, {args['address']: [line]})
     assert out['result'].get('error') is None, out['result']
     assert [90, '동일하이빌102동401호'] in out['typed']
+
+
+GEOMDAN_ARGS = {'name': '테스트', 'address': '인천 검단구 이음6로 33', 'postal_code': ''}
+
+
+def run_geomdan(detail, building):
+    args = dict(GEOMDAN_ARGS, address_detail=detail)
+    line = '[22745] 인천 서구 이음6로 33 ' + building + ' 도로명 인천 서구 이음6로 33 ' + building
+    return run_script(args, {args['address']: [line]})
+
+
+@pytest.mark.parametrize('building', ['검단신도시 푸르지오 더베뉴', '검단신도시푸르지오더베뉴'])
+def test_strip_leading_building_name_already_in_search_result(building):
+    out = run_geomdan('검단신도시 푸르지오 더베뉴 3215동 1201호', building)
+    assert out['result'].get('error') is None, out['result']
+    assert [90, '3215동 1201호'] in out['typed']
+    assert out['result']['address_detail'] == '3215동 1201호'
+
+
+def test_keep_leading_building_name_missing_from_search_result():
+    out = run_geomdan('다른건물이름 예시타워 3215동 1201호', '검단신도시 푸르지오 더베뉴')
+    assert out['result'].get('error') == 'detail-long'
+    assert not any(x[0] == 90 for x in out['typed'])
+
+
+def test_stop_at_unknown_word_and_still_long_stays_detail_long():
+    out = run_geomdan('푸르지오 다른이름입니다만입니다 3215동 1201호', '검단신도시 푸르지오 더베뉴')
+    assert out['result'].get('error') == 'detail-long'
+    assert not any(x[0] == 90 for x in out['typed'])
