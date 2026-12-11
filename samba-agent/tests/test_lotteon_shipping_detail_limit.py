@@ -239,3 +239,34 @@ def test_stop_at_unknown_word_and_still_long_stays_detail_long():
     out = run_geomdan('푸르지오 다른이름입니다만입니다 3215동 1201호', '검단신도시 푸르지오 더베뉴')
     assert out['result'].get('error') == 'detail-long'
     assert not any(x[0] == 90 for x in out['typed'])
+
+
+def test_apartment_suffix_building_name_already_in_official_line_is_dropped():
+    """주문 상세의 '진접센트레빌시티아파트' 는 공식 줄에 '진접센트레빌시티1단지' 로만 있어 통째로는 안 겹쳤고
+    '진접센트레빌시티아파트 101동 1001호'(23자)가 detail-long 으로 멈췄다(실기 2026-12-11 3487277468 2917005604).
+    '아파트'를 뗀 건물명이 공식 줄에 있으면 건물명은 떼고 동·호수만 넣는다."""
+    args = {
+        'name': '테스트',
+        'address': '경기 남양주시 부평로 32 (부평리 764 진접센트레빌시티1단지)',
+        'address_detail': '진접센트레빌시티아파트 101동 1001호',
+    }
+    line = (
+        '[12022] 경기 남양주시 진접읍 부평리 764 진접센트레빌시티1단지 '
+        '도로명 경기 남양주시 진접읍 부평로 32(진접읍, 진접센트레빌시티1단지)'
+    )
+    out = run_script(args, {'경기 남양주시 부평로 32': [line]})
+    assert out['result'].get('error') is None, out['result']
+    assert [90, '101동 1001호'] in out['typed']
+
+
+def test_apartment_suffix_name_not_in_official_line_still_refused():
+    """공식 줄에 건물명이 없으면 '아파트'를 떼도 근거가 없으니 그대로 detail-long 으로 멈춘다."""
+    args = {
+        'name': '테스트',
+        'address': '경기 남양주시 부평로 32',
+        'address_detail': '엉뚱한건물이름아파트 101동 1001호',
+    }
+    line = '[12022] 경기 남양주시 진접읍 부평리 764 진접센트레빌시티1단지 도로명 경기 남양주시 진접읍 부평로 32(진접읍, 진접센트레빌시티1단지)'
+    out = run_script(args, {'경기 남양주시 부평로 32': [line]})
+    assert out['result'].get('error') == 'detail-long'
+    assert not any(x[0] == 90 for x in out['typed'])
