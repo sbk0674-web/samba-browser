@@ -3328,6 +3328,8 @@ try {
         """그 계정의 스냅샷 — 주문서가 열렸으면 주문서 수량이 주문 수량과 같은지 본다(다르면 사지 않는다)."""
         self._sku_name = str(a.order.sku or '')
         snap = self._snapshot_any(a, account)
+        # 판매 페이지 제목('테크 남성 플리스 조거')은 주문 상품명에 없는 성별을 담고 있다 — 나이키 사이즈표를 고를 때 같이 본다
+        self._product_title = str(snap.get('product_name') or '')
         problem = order_qty_problem(a.order.qty, snap)
         if problem:
             raise AgentFailure('fail', problem, FailReason.UNKNOWN)
@@ -4970,7 +4972,10 @@ try {
                 return by_waist
         if rule or not wanted:
             return rule
-        women = nike_women_size_options(options, wanted, getattr(self, '_sku_name', ''))
+        # 주문 상품명에 '남성' 이 없어도(셀러가 지은 이름) 판매 페이지 제목에 있으면 그 사이즈표를 쓴다
+        # (실기 2026-12-12 롯데온 21315237246593299: 주문 '나이키 니트 스웨트팬츠…그레이 S' ↔ 페이지 '테크 남성 플리스 조거', 선택지 075~095)
+        nike_name = f"{getattr(self, '_sku_name', '')} {getattr(self, '_product_title', '')}"
+        women = nike_women_size_options(options, wanted, nike_name)
         if women:
             self.note('옵션 선택', mask_text(f'[{wanted}] → {women[0]} (나이키 상품 사이즈표)'))
             return women
