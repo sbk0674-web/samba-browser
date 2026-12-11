@@ -2792,6 +2792,16 @@ def test_color_filter_keeps_same_color_and_single_color_products():
     assert option_color_filter('올리브 M', ['LILAC M'], ['LILAC M']) == []
 
 
+def test_무신사_주문서의_앞_0_붙은_세_자리_사이즈는_주문_사이즈와_같다():
+    # 실기 2026-12-11 무신사 노스페이스 다운 자켓 21315237006813299: '그레이 M · KR 95' 주문에 맞게 담긴 '095(M)' 을 불일치로 멈췄다
+    agent = object.__new__(BuyerAgent)
+    agent._reselected = {}
+    assert agent._selected_matches('095(M)', '그레이 M · KR 95') is True
+    # 다른 사이즈는 여전히 다르다
+    assert agent._selected_matches('100(L)', '그레이 M · KR 95') is False
+    assert agent._selected_matches('090(S)', '그레이 M · KR 95') is False
+
+
 def test_29cm_주문서의_LG는_L_사이즈다():
     # 실기 2026-11-25 29CM 21315230448703299: '화이트 L' 주문이 주문서 '화이트-LG' 라서 불일치로 멈췄다
     agent = object.__new__(BuyerAgent)

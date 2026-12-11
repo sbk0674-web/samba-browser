@@ -1369,6 +1369,12 @@ def matching_options(options: list[str], wanted: str | None) -> list[str]:
 _SIZE_NUM_RE = re.compile(r'\d+(?:\.\d+)?')
 
 
+def _unpad_size_number(num: str) -> str:
+    """세 자리 이상 사이즈 숫자의 앞 0 자릿수 채움을 뗀다('095' → '95'). 소수·두 자리 이하는 그대로 둔다."""
+    stripped = num.lstrip('0')
+    return stripped if '.' not in num and len(stripped) >= 2 and len(num) >= 3 else num
+
+
 def size_numbers(text: str) -> set[str]:
     """옵션 글자 속 사이즈 숫자들(두~네 자리). 다섯 자리 이상은 품번이라 뺀다.
 
@@ -4926,7 +4932,9 @@ try {
         ):
             wanted = '블랙 ' + wanted[len('블랙/001 '):]
         sizes = size_numbers(wanted)
-        if sizes and not (size_numbers(selected) & sizes):
+        # 무신사 주문서는 세 자리 사이즈를 앞에 0 을 붙여 적는다('095(M)') — 주문 'KR 95' 와 같은 사이즈다
+        # (실기 2026-12-11 무신사 노스페이스 다운 자켓 21315237006813299: '그레이 M · KR 95' 주문에 맞게 담긴 '095(M)' 을 불일치로 멈췄다)
+        if sizes and not ({_unpad_size_number(n) for n in size_numbers(selected)} & {_unpad_size_number(n) for n in sizes}):
             return False
         # 사이즈 글자(S·M·L·XL·FREE…)도 꼭 맞아야 한다(실기: '상아색 S' 주문에 색만 담긴 'IVORY' 가 통과)
         letters = size_letters(wanted)
