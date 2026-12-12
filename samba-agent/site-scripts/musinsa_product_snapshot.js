@@ -1,4 +1,4 @@
-let pm=String(args.sku||'').match(/^(\d+)$|products\/(\d+)/),pid=pm&&(pm[1]||pm[2])
+let pm=(args.sku+'').match(/^(\d+)$|products\/(\d+)/),pid=pm&&(pm[1]||pm[2])
 if(!pid)return{options:[],note:'bad'}
 let G=page,S=sleep,P=s=>s.split(/\s+/).pop(),U=()=>G.url(),z=()=>S(1200),K='products/'+pid,oo=/order-form/.test(await U())
 if(!oo&&!(await U()).includes(K)){await tabs.open({url:'https://www.musinsa.com/'+K,profile:args.profile||args.account});for(let i=0;i<15&&!(await U()).includes(K);i++)await z()}
@@ -11,7 +11,7 @@ CL=/선택 목록 닫기/,dl=async()=>/\] button "옵션 삭제/.test(await G.fi
 o1=async L=>{let o=iL(L,OPN);if(o){await ck(o);await z()}},hs=!oo&&H(ln,/선택 목록 [열닫]기/),op=[],cho='',pk=!hs
 if(!oo&&!H(ln,BY)&&!hs&&H(ln,/button "(일시)?품절"/))return{options:op,sold_out:!0,note:'so'}
 let v=ln.find(l=>/button ".*판매예정"/.test(l));if(!oo&&!H(ln,BY)&&v)return{options:[],sale_scheduled:v}
-let A=String(args.size||'').trim(),NN=!A||/^\(?없음\)?$/.test(A),nz=s=>s.toLowerCase().replace(/[\s_·()-]/g,'').replace(/xxl/g,'2xl'),w=nz(A),we=w.replace(/블랙|화이트|그레이|베이지|네이비|아이보리|샌드|크림/g,k=>({블랙:'black',화이트:'white',그레이:'grey',베이지:'beige',네이비:'navy',아이보리:'ivory',샌드:'sand',크림:'cream'})[k]),cw=we.match(/black|white|grey|beige|navy/g)||[],ch=n=>{n=nz(n).replace(/^\d+\./,'');return n&&(w.includes(n)||we.includes(n)||cw.some(c=>n.includes(c)))},oz=nz(P(A)),TK=A.toLowerCase().match(/[a-z0-9가-힣]+/g)||[],KM={95:'s',100:'m',105:'l',110:'xl',115:'2xl',60:'xs',65:'s',70:'m',75:'l'}[+oz],cs=nm=>{let p=nm.split('-').map(nz),c=p[0],y=p.slice(1).join('')
+let A=String(args.size||'').trim(),NN=!A||/^\(?없음\)?$/.test(A),nz=s=>s.toLowerCase().replace(/[\s_·()-]/g,'').replace(/xxl/g,'2xl'),w=nz(A),we=w.replace(/블랙|화이트|그레이|베이지|네이비|아이보리|샌드|크림/g,k=>({블랙:'black',화이트:'white',그레이:'grey',베이지:'beige',네이비:'navy',아이보리:'ivory',샌드:'sand',크림:'cream'})[k]),cw=we.match(/black|white|grey|beige|navy/g)||[],ch=n=>{n=nz(n).replace(/^\d+\./,'');return n&&((w+'|'+we).includes(n)||TK.some(a=>TK.some(b=>a!=b&&a+b==n))||cw.some(c=>n.includes(c)))},oz=nz(P(A)),TK=A.toLowerCase().match(/[a-z0-9가-힣]+/g)||[],KM={95:'s',100:'m',105:'l',110:'xl',115:'2xl',60:'xs',65:'s',70:'m',75:'l'}[+oz],cs=nm=>{let p=nm.split('-').map(nz),c=p[0],y=p.slice(1).join('')
 if(p.length<2||!c||!y||!ch(c))return 0
 return y==oz||y=={s:'sm',m:'md',l:'lg'}[oz]?300:0},SZ=/^(xs|s|m|l|xl|2xl|f|free|\d{2,3})$/,CRE=/textbox "(색상|컬러|허리)/i,ci=L=>L.findIndex(l=>CRE.test(l)),SRE=/textbox "(사이즈|size|[a-z]+|바지길이|선택)/i,
 si=L=>{let i=L.findIndex(l=>SRE.test(l));return i<0?ci(L):i},af=L=>{let a=L.slice(si(L)+1),e=a.findIndex(l=>/button "(좋아요|장바구니|[^"]*구매하기)/.test(l));return e<0?a:a.slice(0,e)},
