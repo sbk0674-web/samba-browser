@@ -1196,6 +1196,13 @@ def collapse_same_option_candidates(candidates: list[str]) -> list[str]:
     unique = list(dict.fromkeys(candidates))
     if len(unique) < 2 or any('품절' in re.sub(r'품절임박', '', o) for o in unique):
         return unique
+    # 선택란 없는 단일 상품은 스냅샷이 [색+크기, 색, 크기] 세 줄로 준다 — 합친 표기 하나가 그 상품이다. 주문 옵션이 없으면
+    # 셋 다 후보라 모델에게 물었고 모델이 'needs_ai' 라 답해 멈췄다(실기 2026-12-12 롯데온 20261212104070316 'BLK(BLACK) ONE')
+    if len(unique) == 3:
+        for whole in unique:
+            first, second = (o for o in unique if o != whole)
+            if whole in (f'{first} {second}', f'{second} {first}'):
+                return [whole]
     keys = {_OPTION_NOISE_RE.sub('', o).lower() for o in unique}
     if len(keys) == 1 and next(iter(keys)):
         return [min(unique, key=len)]

@@ -30,3 +30,14 @@ def test_롯데온_가격_재고_조각이_붙은_같은_옵션은_하나로_합
 def test_롯데온_사이즈가_다른_후보는_합치지_않는다():
   cands = ['004(100) 159,500 3개 남음 (품절임박)', '005(105) 159,500 4개 남음 (품절임박)']
   assert collapse_same_option_candidates(cands) == cands
+
+
+def test_롯데온_단일_상품의_합친_표기와_조각은_하나로_합친다():
+  # 주문 옵션이 없고 선택란도 없는 단일 상품 — 스냅샷이 [색+크기, 색, 크기] 세 줄로 준다
+  got = collapse_same_option_candidates(['BLK(BLACK) ONE', 'BLK(BLACK)', 'ONE'])
+  assert got == ['BLK(BLACK) ONE']
+
+
+def test_색_두_개와_크기_한_개는_합치지_않는다():
+  cands = ['BLK ONE', 'WHT', 'ONE']
+  assert collapse_same_option_candidates(cands) == cands
