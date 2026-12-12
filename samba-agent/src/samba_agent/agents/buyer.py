@@ -1388,6 +1388,12 @@ _SIZE_LETTER_RE = re.compile(
     r'(?<![A-Za-z0-9])(XXXS|XXS|2XS|3XS|XS|S|M|L|XL|XXL|XXXL|2XL|3XL|4XL|FREE|ONE)(?![A-Za-z])'
 )
 
+# 색 앞의 밝기 약자 — 'L.Grey'(라이트)·'D.Grey'(다크)·'M.Grey'(멜란지)·'S.Blue'(스카이)의 첫 글자는 사이즈가 아니다
+# (실기 2026-12-12 무신사 MLB 21315237422403299: '라이트 그레이 XS' 에 맞게 담긴 '(L.Grey) XS' 를 ['L','XS'] 로 읽고 멈췄다)
+_SHADE_ABBR_RE = re.compile(
+    r'(?<![A-Z0-9])[LDMS]\.\s*(?=(?:GR[EA]Y|BLUE|BEIGE|BROWN|GREEN|PINK|KHAKI|PURPLE|CHARCOAL)(?![A-Z]))'
+)
+
 
 def size_letters(text: str) -> set[str]:
     """옵션 글자 속 사이즈 글자(S·M·L·XL·FREE·ONE …, 대문자 기준). 한글 '프리(사이즈)'·'원사이즈'도 FREE 로 본다.
@@ -1408,6 +1414,7 @@ def size_letters(text: str) -> set[str]:
     # (실기 2026-12-08 29CM 언더아머 21315235910273299 '블랙 페퍼콘스 MD' ↔ 'Brown-SM·MD·LG·XXL')
     upper = re.sub(r'(?<![A-Z0-9])SM(?![A-Z0-9])', ' S ', upper)
     upper = re.sub(r'(?<![A-Z0-9])MD(?![A-Z0-9])', ' M ', upper)
+    upper = _SHADE_ABBR_RE.sub(' ', upper)
     # 같은 사이즈의 다른 표기 — XXL = 2XL, XXXL = 3XL(실기 2026-09-30 무신사: 주문 '그레이 XXL' ↔ 선택지 '2XL' 을 불일치로 멈췄다)
     return {_SIZE_LETTER_SAME.get(x, x) for x in _SIZE_LETTER_RE.findall(upper)}
 

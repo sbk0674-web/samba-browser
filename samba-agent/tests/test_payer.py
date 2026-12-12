@@ -6,6 +6,7 @@ import pytest
 import respx
 
 from samba_agent.agents.base import AgentFailure
+from samba_agent.agents.buyer import size_letters
 from samba_agent.agents.contracts import Assignment, OrderRef
 from samba_agent.agents.payer import PayerAgent, order_form_mismatch
 from samba_agent.agents.registry import Registry
@@ -1851,3 +1852,31 @@ def test_profile_label_이메일이면_프로필_이름만():
     assert label == 'edelvise06'
     assert mask_text(f'프로필 {label} 에서') == f'프로필 {label} 에서'
     assert _profile_label('cannonfort') == 'cannonfort'
+
+
+@pytest.mark.parametrize(
+    'selected', ['(L.Grey) XS', 'L.GRAY · XS', 'D.Grey XS', 'M.Grey · XS', 'L. Grey / XS']
+)
+def test_color_abbreviation_letter_is_not_a_size(selected):
+    """'L.Grey'(라이트 그레이)의 L 을 사이즈로 읽지 않는다(실기 2026-12-12 무신사 MLB 21315237422403299)."""
+    assert size_letters(selected) == {'XS'}
+    assert (
+        order_form_mismatch(
+            f'주문서 주문 상품 1개 엠엘비 커브패딩 NY {selected} / 1개',
+            '엠엘비(MLB) 커브패딩 NY',
+            '라이트 그레이 XS',
+            selected,
+        )
+        is None
+    )
+
+
+def test_color_abbreviation_does_not_hide_wrong_size():
+    """색 약자를 빼도 진짜 사이즈가 다르면 그대로 막는다."""
+    problem = order_form_mismatch(
+        '주문서 엠엘비 커브패딩 NY (L.Grey) S / 1개',
+        '엠엘비(MLB) 커브패딩 NY',
+        '라이트 그레이 XS',
+        '(L.Grey) S',
+    )
+    assert problem is not None and 'XS' in problem
