@@ -107,7 +107,7 @@ if(!buy)return bye(er('no_buy_button'))
 await C(ID(buy))
 let url=''
 for(let i=0;i<80&&!CK.test(url);i++){await S(250);url=await page.url()}
-if(!CK.test(url))return er('no_checkout')
+if(!CK.test(url))return{...er('no_checkout'),note:'no_checkout '+url.slice(U.length,U.length+30)+' '+ls((await page.get({})).tree).map(nm).filter(n=>n&&!/로그인/.test(n)&&/확인|닫기|품절|옵션|쿠폰|구매/.test(n)).slice(0,5)}
 for(let i=0;i<60;i++){t=(await page.get({})).tree;tx=text(t);if(/(?:총|최종) 결제 ?금액 [\d,]+원/.test(tx)&&/\d+개/.test(tx))break;await S(250)}
 const nos=[...new Set([...t.matchAll(/\/product\/catalog\/(\d+)/g)].map(m=>m[1]))]
 if(nos.length!==1||nos[0]!=pno)return er('order_form_mismatch')

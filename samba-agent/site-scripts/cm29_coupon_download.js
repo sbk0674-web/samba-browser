@@ -9,18 +9,21 @@ const before = new Set(((await tabs.list()) || []).map(t => t.id))
 const close = async () => { try { for (const t of (await tabs.list()) || []) if (!before.has(t.id)) { try { await tabs.close(t.id) } catch (e) {} } } catch (e) {} }
 const tmo = (p, ms) => Promise.race([p, sleep(ms).then(() => { throw new Error('timeout') })])
 const rd = async () => { for (let i = 0; i < 2; i++) { try { return (await tmo(page.get({}), 12000)).tree } catch (e) { await sleep(1000) } } return '' }
+// 쿠폰 창은 쿠폰이 많아 '모두 받기'가 화면 요소 150개 밖이다(2026-12-12: 247번) — query 로 따로 찾는다
+const find = async q => { try { return (await tmo(page.get({ query: q }), 12000)).tree } catch (e) { return '' } }
 const BTN = /^\[(\d+)\] button "쿠폰\s?받기"/m
 const ALL = /^\[(\d+)\] button "쿠폰 모두 받기"/m
 try {
   await tmo(tabs.open({ url, profile: args.profile || undefined }), 20000)
   let t = ''
   for (let i = 0; i < 10; i++) { await sleep(1000); t = await rd(); if (/\] button "(쿠폰\s?받기|받은 쿠폰)"/.test(t) || /로그인\/회원가입/.test(t)) break }
-  if (!/\] button "로그아웃"|로그아웃/.test(t)) { await close(); return { ok: false, clicked: false, issued: [], note: '로그인 안 됨(' + (args.profile || '') + ')' } }
+  // 29CM 상품 화면엔 '로그아웃' 글자가 없다(2026-12-12) — 로그인 표시는 스냅샷과 같이 보유 쿠폰·적립금 칸으로 본다
+  if (!/로그아웃|\] button "(보유중|받은 쿠폰)"|보유 적립금 사용/.test(t)) { await close(); return { ok: false, clicked: false, issued: [], note: '로그인 안 됨(' + (args.profile || '') + ')' } }
   const m = t.match(BTN)
   if (!m) { await close(); return { ok: true, clicked: false, issued: [], note: /\] button "받은 쿠폰"/.test(t) ? '이미 다 받음' : '쿠폰받기 버튼 없음' } }
   await tmo(page.click(+m[1]), 10000)
   let g = ''
-  for (let i = 0; i < 8; i++) { await sleep(700); g = await rd(); if (ALL.test(g)) break }
+  for (let i = 0; i < 8; i++) { await sleep(700); g = await rd(); if (!ALL.test(g)) g += '\n' + await find('모두 받기'); if (ALL.test(g)) break }
   const names = [...g.matchAll(/^\[\d+\] button "((?:장바구니|상품) 쿠폰[^"]*?)\s*(?:최소 주문|최대 할인|20\d\d년)[^"]*"/gm)].map(x => x[1].replace(/\s+/g, ' ').trim())
   const a = g.match(ALL)
   if (!a) { const c0 = g.match(/^\[(\d+)\] button "닫기"/m); if (c0) { try { await tmo(page.click(+c0[1]), 8000) } catch (e) {} } await close(); return { ok: true, clicked: true, issued: [], note: '쿠폰 모두 받기 버튼 없음(레이어 구조 바뀜?)' } }
