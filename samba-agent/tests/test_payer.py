@@ -1845,9 +1845,9 @@ def test_profile_label_이메일이면_프로필_이름만():
     from samba_agent.agents.payer import _profile_label
     from samba_agent.ops.masking import mask_text
 
-    # 이메일형 프로필(ws1-edelvise06@naver.com)은 아이디 프로필(ws1-edelvise06)과 다른 폴더다 —
-    # 앞부분만 쓰면 사람이 엉뚱한 프로필에서 인증한다(실기 2026-12-09 29CM 페이코 hwangnol06)
+    # 브릿지는 이메일형 계정도 아이디 프로필(ws1-edelvise06)로 연다 — 사람에게도 그 이름을 알려야 한다.
+    # 이메일형 폴더는 지웠다(실기 2026-12-12 29CM 페이코 K2 집업: 라벨이 'edelvise06 @naver.com' 을 가리킴)
     label = _profile_label('edelvise06@naver.com')
-    assert label == 'edelvise06 @naver.com'
+    assert label == 'edelvise06'
     assert mask_text(f'프로필 {label} 에서') == f'프로필 {label} 에서'
     assert _profile_label('cannonfort') == 'cannonfort'

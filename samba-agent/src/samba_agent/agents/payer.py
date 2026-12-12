@@ -758,16 +758,14 @@ def _host_of(url: str) -> str:
 
 
 def _profile_label(account: str) -> str:
-    """사람에게 보여 줄 프로필 이름. 키마스터 라벨이 이메일('edelvise06@naver.com')이면 앱 프로필 이름인 앞부분만 쓴다.
+    """사람에게 보여 줄 프로필 이름 = 브릿지가 실제로 여는 프로필 이름(profiles.profile_of).
 
-    이메일 그대로 사유에 넣으면 개인정보 가리개가 '***' 로 바꿔 어느 프로필에서 인증해야 하는지 알 수 없다
-    (실기 2026-12-09 29CM 페이코 새 기기 인증 — 사유가 '프로필 ***').
-    단, 앞부분만 쓰면 다른 프로필(아이디형 ws1-<아이디>)을 가리켜 사람이 엉뚱한 곳에서 인증한다 —
-    가리개에 안 걸리게 '아이디 @도메인' 으로 띄어 써서 이메일형 프로필임을 남긴다."""
-    if '@' not in account:
-        return account
-    local, domain = account.split('@', 1)
-    return f'{local} @{domain}'
+    브릿지(client.call)는 이메일형 계정('edelvise06@naver.com')도 아이디 프로필(ws1-edelvise06)로 연다
+    (한 계정 = 프로필 하나, 이메일형 폴더 ws1-<아이디>@<도메인> 은 12-12 삭제). 그런데 이 라벨만
+    '아이디 @도메인' 으로 남아 사장님께 '프로필 edelvise06 @naver.com 에서 인증' 이라고 지워진 이메일형
+    프로필을 가리켰다(실기 2026-12-12 29CM K2 집업 3487309886 — 사장님 "그 프로필 다 지우라고 했잖아").
+    아이디는 가리개에 안 걸린다."""
+    return profile_of(account)
 
 
 def _pay_host_provider(url: str) -> str | None:
