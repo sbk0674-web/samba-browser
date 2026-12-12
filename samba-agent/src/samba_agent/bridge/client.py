@@ -8,6 +8,7 @@ POST /tool/{name} 본문 {"args": {...}} → {"ok", "result", "steps"}.
 2. 오류를 FailReason 으로 바꾼다 — 진단 표가 이 enum 으로만 집계된다.
 """
 
+import json
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -61,6 +62,24 @@ _HARNESS_LANES: set[str] = set()
 def harness_lanes() -> frozenset[str]:
     """이 프로세스가 지금까지 만든 레인 이름들."""
     return frozenset(_HARNESS_LANES)
+
+
+def _script_args(raw: str) -> str:
+    """run_script 의 args(JSON 문자열) 속 profile 도 아이디로 맞춘다. 바꿀 것이 없으면 그대로.
+
+    저장 스크립트는 이 값으로 탭을 연다 — 이메일형이 그대로 가면 로그아웃 상태의 다른 프로필이 열린다
+    (실기 2026-12-12 21315237697083299: 29CM 3계정 모두 주문서로 못 넘어감).
+    """
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(data, dict) or not isinstance(data.get('profile'), str):
+        return raw
+    profile = profile_of(data['profile'])
+    if profile == data['profile']:
+        return raw
+    return json.dumps({**data, 'profile': profile}, ensure_ascii=False)
 
 
 class BridgeClient:
@@ -165,6 +184,8 @@ class BridgeClient:
         # 이메일형 계정 이름이 새 프로필 폴더를 만들지 않게 한 계정 = 프로필 하나로 맞춘다(profiles.py)
         if isinstance(args.get('profile'), str):
             args = {**args, 'profile': profile_of(args['profile'])}
+        if name == 'run_script' and isinstance(args.get('args'), str):
+            args = {**args, 'args': _script_args(args['args'])}
         attempts = self._busy_retries + 1
         for i in range(attempts):
             try:

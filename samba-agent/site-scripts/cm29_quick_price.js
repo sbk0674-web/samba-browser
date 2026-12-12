@@ -23,7 +23,8 @@ for (let i = 0; i < 8; i++) {
   await sleep(250)
 }
 await tabs.close(tid).catch(() => {})
-const logged_in = /\] button "(로그아웃|LOGOUT|보유중)"|보유 적립금 사용/i.test(t) ? true : /로그인\/회원가입|\] button "LOGIN"/i.test(t) ? false : null
+// '보유 적립금 사용'은 비로그인 화면에도 있다 — '첫 구매가'가 같이 보이면 비로그인이다(2026-12-12)
+const logged_in = /\] button "(로그아웃|LOGOUT|보유중|받은 쿠폰)"/i.test(t) ? true : /첫 구매가|로그인\/회원가입|\] button "LOGIN"/i.test(t) ? false : /보유 적립금 사용/.test(t) ? true : null
 const my = tx.match(/([\d,]+)원 나의 구매 가능 가격/)
 // 정가·판매가: '169,000원 11% 150,580원' 꼴의 첫 가격 묶음. 할인 없으면 첫 'N원'
 const pr = tx.match(/([\d,]+)원 \d+% ([\d,]+)원/)

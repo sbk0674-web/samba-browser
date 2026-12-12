@@ -3,7 +3,7 @@ const ID=l=>parseInt(l.slice(1))
 const nm=l=>(l.match(/^\[\d+\] \w+ "([^"]*)"/)||[])[1]
 const text=t=>(t.split('PAGE TEXT:')[1]||'').replace(/\s+/g,' ')
 const U='https://www.29cm.co.kr/',C=id=>page.click(id),S=ms=>sleep(ms)
-const SOLD=/\[품절\]|품절(?!임박)/,UP=/\] button "증가"/,BUY=/\] button "바로 ?구매하기"/,OUT=/\] button "(로그아웃|보유중)"|보유 적립금 사용/i,CK=/\/order\/checkout/,ED=/판매 ?(종료|중지)|품절된 상품/,GB=/\] button "구매하기"/
+const SOLD=/품절(?!임박)/,UP=/\] button "증가"/,BUY=/\] button "바로 ?구매하기"/,OUT=/\] button "(로그아웃|보유중|받은 쿠폰)"/,CK=/\/order\/checkout/,ED=/판매 ?(종료|중지)|품절된 상품/,GB=/\] button "구매하기"/
 let nu=false
 const xq=async(qs,r)=>{const x=new Set();for(const q of qs)for(const l of ls((await page.get({query:q})).tree))if(!r||!r.includes(l))x.add(l);return[...x]}
 const tree=async()=>{let r=(await page.get({})).tree
@@ -23,7 +23,7 @@ const bye=async r=>{await tabs.close(tid).catch(0);return r}
 let product_url=base.product_url=U+'products/'+pno
 await page.waitFor(new RegExp('보유중|보유 적립금|'+ED.source),10000).catch(0)
 let t=await tree(),tx=text(t)
-if(!OUT.test(t))return bye({...base,error:'login_required'})
+if(!OUT.test(t)&&(/첫 구매가/.test(tx)||!/보유 적립/.test(t)))return bye({...base,error:'login_required'})
 const sold=()=>ED.test(tx)||/\] button "품절"/.test(t)&&!btn(t,BUY)
 const wake=async()=>{
 for(let k=0;k<6;k++){
@@ -79,8 +79,8 @@ const dd=gs[g],last=g===gs.length-1
 let opts=[]
 for(let a=0;a<2&&!opts.length;a++){
 const bf=new Set([...ls(t=await tree()).map(ID),...pre0])
-if(g===0||a>0)await C(dd.id)
-for(let i=0;i<(g>0&&a===0?5:15)&&!opts.length;i++){
+if(!g||a)await C(dd.id)
+for(let i=0;i<(g&&!a?5:15)&&!opts.length;i++){
 await S(200);t=await tree()
 opts=[...new Set([...ls(t),...await sq()])].filter(l=>/\] button "/.test(l)&&!bf.has(ID(l))&&nm(l)&&nm(l).length<40&&nm(l)!==dd.name&&!gn.has(nm(l))&&!EX.test(nm(l))).map(mk)
 }
@@ -107,7 +107,7 @@ if(!buy)return bye(er('no_buy_button'))
 await C(ID(buy))
 let url=''
 for(let i=0;i<80&&!CK.test(url);i++){await S(250);url=await page.url()}
-if(!CK.test(url))return{...er('no_checkout'),note:'no_checkout '+url.slice(U.length,U.length+30)+' '+ls((await page.get({})).tree).map(nm).filter(n=>n&&!/로그인/.test(n)&&/확인|닫기|품절|옵션|쿠폰|구매/.test(n)).slice(0,5)}
+if(!CK.test(url))return{...er('no_checkout'),note:url.slice(U.length,U.length+30)+' '+ls((await page.get({})).tree).map(nm).filter(n=>n&&!/로그인/.test(n)&&/확인|닫기|품절|옵션|쿠폰|구매/.test(n)).slice(0,5)}
 for(let i=0;i<60;i++){t=(await page.get({})).tree;tx=text(t);if(/(?:총|최종) 결제 ?금액 [\d,]+원/.test(tx)&&/\d+개/.test(tx))break;await S(250)}
 const nos=[...new Set([...t.matchAll(/\/product\/catalog\/(\d+)/g)].map(m=>m[1]))]
 if(nos.length!==1||nos[0]!=pno)return er('order_form_mismatch')

@@ -3017,7 +3017,7 @@ try {
   }
   return {signed_in:false,state:out>=3?'signed_out':'unknown'};
 }finally{if(owned)await tabs.close(owned).catch(()=>{});if(previous)await tabs.switch(previous.id).catch(()=>{});}
-""".replace('__PROFILE__', json.dumps(account), 1)
+""".replace('__PROFILE__', json.dumps(profile_of(account)), 1)
         try:
             result = self.json_tool('run_js', code=code, safety='no_pay')
         except AgentFailure as e:
@@ -3352,7 +3352,7 @@ try {
     def _warm_ssg_cart(self, account: str) -> None:
         """SSG — 상품 페이지 바로구매 전에 장바구니를 한 번 연다. 안 열면 배송지가 수십 개 있어도
         '배송지 정보가 없습니다' 알림으로 주문서가 안 열린다(실기 2026-09-30, 장바구니를 연 뒤엔 열림)."""
-        profile = json.dumps(account, ensure_ascii=False) if account else 'undefined'
+        profile = json.dumps(profile_of(account), ensure_ascii=False) if account else 'undefined'
         code = (
             f"const r=await tabs.open({{profile:{profile},url:'{SSG_CART_URL}'}});"
             r'const id=(String(r).match(/tab (\S+)/)||[])[1];await sleep(4000);'

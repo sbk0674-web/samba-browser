@@ -17,8 +17,9 @@ try {
   await tmo(tabs.open({ url, profile: args.profile || undefined }), 20000)
   let t = ''
   for (let i = 0; i < 10; i++) { await sleep(1000); t = await rd(); if (/\] button "(쿠폰\s?받기|받은 쿠폰)"/.test(t) || /로그인\/회원가입/.test(t)) break }
-  // 29CM 상품 화면엔 '로그아웃' 글자가 없다(2026-12-12) — 로그인 표시는 스냅샷과 같이 보유 쿠폰·적립금 칸으로 본다
-  if (!/로그아웃|\] button "(보유중|받은 쿠폰)"|보유 적립금 사용/.test(t)) { await close(); return { ok: false, clicked: false, issued: [], note: '로그인 안 됨(' + (args.profile || '') + ')' } }
+  // 29CM 상품 화면엔 '로그아웃' 글자가 없다(2026-12-12) — 로그인 표시는 스냅샷과 같이 보유 쿠폰·적립금 칸으로 본다.
+  // '보유 적립금 사용'은 비로그인 화면에도 있어 '첫 구매가'가 같이 보이면 비로그인으로 본다
+  if (!/로그아웃|\] button "(보유중|받은 쿠폰)"/.test(t) && (/첫 구매가/.test(t) || !/보유 적립금 사용/.test(t))) { await close(); return { ok: false, clicked: false, issued: [], note: '로그인 안 됨(' + (args.profile || '') + ')' } }
   const m = t.match(BTN)
   if (!m) { await close(); return { ok: true, clicked: false, issued: [], note: /\] button "받은 쿠폰"/.test(t) ? '이미 다 받음' : '쿠폰받기 버튼 없음' } }
   await tmo(page.click(+m[1]), 10000)

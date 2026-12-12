@@ -42,3 +42,29 @@ def test_브릿지는_프로필_인자를_아이디로_바꿔_보낸다():
     assert seen[0]['profile'] == 'hwangnol06'
     # 비밀번호 조회용 키마스터 이름은 그대로 둔다
     assert seen[1]['accountLabel'] == 'hwangnol06@naver.com'
+
+
+def test_브릿지는_저장_스크립트_인자_속_프로필도_아이디로_바꿔_보낸다():
+    # 실기 2026-12-12 21315237697083299: run_script 의 args(JSON 문자열) 속 'edelvise06@naver.com' 이 그대로 나가
+    # 로그아웃 상태의 이메일형 프로필이 열렸고, 모든 계정이 주문서로 못 넘어갔다
+    import json
+
+    seen: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content)['args'])
+        return httpx.Response(200, json={'ok': True, 'result': '{}', 'steps': []})
+
+    client = BridgeClient(
+        'http://bridge',
+        'tok',
+        allowed=['run_script'],
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    args = {'sku': '4335318', 'account': 'edelvise06@naver.com', 'profile': 'edelvise06@naver.com'}
+    client.call('run_script', name='cm29_product_snapshot', args=json.dumps(args))
+    sent = json.loads(str(seen[0]['args']))
+    assert sent['profile'] == 'edelvise06'
+    # 계정 이름(근거·결과 대조에 쓰는 값)은 그대로 둔다
+    assert sent['account'] == 'edelvise06@naver.com'
+    assert seen[0]['name'] == 'cm29_product_snapshot'
