@@ -52,7 +52,7 @@ const page={
     const text=o.interactive===true?'':(scoped?(open?DROP_TEXT:'사이즈'):'상품 설명 1.8천 장바구니 구매하기');
     return{tree:HEAD.concat(lines).join('\n')+'\n\nPAGE TEXT:\n'+text};
   },
-  find:async q=>q==='옵션 삭제'&&picked?'INTERACTIVE ELEMENTS:\n[2125] button "옵션 삭제"':`no element matches "${q}"`,
+  find:async q=>q==='옵션 삭제'&&picked?'INTERACTIVE ELEMENTS:\n[2125] button "옵션 삭제"':q==='구매하기'?'INTERACTIVE ELEMENTS:\n[1934] button "구매하기"':`no element matches "${q}"`,
   click:async id=>{
     if(id===1924){open=!open;shown=!capped;return}
     if(id===1934){if(picked)stage='order';return}
