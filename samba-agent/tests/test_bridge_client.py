@@ -165,3 +165,18 @@ def test_컨텍스트_매니저로_쓰면_닫힌다():
     with BridgeClient(URL, 'a' * 64, allowed=('get_page',), client=http) as c:
         assert c.allowed == ('get_page',)
     assert http.is_closed
+
+
+@respx.mock
+def test_409_로_기다린_시간을_알린다(monkeypatch):
+    from samba_agent.bridge import client as mod
+
+    waited: list[float] = []
+    monkeypatch.setattr(mod, '_BUSY_LISTENERS', [waited.append])
+    route = respx.post(f'{URL}/tool/get_page')
+    route.side_effect = [
+        httpx.Response(409, json={'error': 'busy'}),
+        httpx.Response(200, json={'ok': True, 'result': '본문', 'steps': []}),
+    ]
+    client().call('get_page')
+    assert len(waited) == 1

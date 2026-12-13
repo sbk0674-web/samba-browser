@@ -10,6 +10,7 @@ POST /tool/{name} 본문 {"args": {...}} → {"ok", "result", "steps"}.
 
 import json
 import time
+from collections.abc import Callable
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Self
@@ -26,6 +27,17 @@ LONG_TOOL_TIMEOUT_S = 7 * 60.0 + 10.0
 LONG_TOOLS = frozenset({'phone_approve_payment', 'wait_for_sms_code'})
 DEFAULT_BUSY_RETRIES = 3
 DEFAULT_BUSY_WAIT_S = 1.0
+# 409 busy 로 기다린 초를 받는 곳 — 작업 시간 상한에서 빼 준다(agents.base 가 등록한다)
+_BUSY_LISTENERS: list[Callable[[float], None]] = []
+
+
+def on_busy_wait(listener: Callable[[float], None]) -> None:
+    _BUSY_LISTENERS.append(listener)
+
+
+def notify_busy_wait(seconds: float) -> None:
+    for listener in _BUSY_LISTENERS:
+        listener(seconds)
 
 # HTTP 상태 → 실패 사유. 409 는 재시도 뒤에 따로 정한다
 _STATUS_REASON = {
@@ -210,6 +222,7 @@ class BridgeClient:
             if r.status_code == 409:
                 if i < attempts - 1:
                     time.sleep(self._busy_wait_s)
+                    notify_busy_wait(self._busy_wait_s)
                     continue
                 # 채팅 실행 중이거나 앱이 읽기 전용 모드라 세션을 못 연다
                 raise BridgeError(

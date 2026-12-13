@@ -2069,6 +2069,28 @@ def coupon_gap(my_price: float | None, sheet_total: float) -> float:
     return gap if gap > max(COUPON_GAP_MIN_WON, my_price * COUPON_GAP_RATE) else 0.0
 
 
+# 사이트가 쿠폰 사용 자체를 막은 알림(ABC: 이미 최대 할인율인 상품)
+_COUPON_BLOCKED_RE = re.compile(r'쿠폰\s*제한\s*할인율을\s*초과')
+
+
+def _coupon_blocked(out: dict[str, object]) -> bool:
+    dialogs = out.get(PAGE_DIALOGS_KEY)
+    return isinstance(dialogs, list) and any(_COUPON_BLOCKED_RE.search(str(d)) for d in dialogs)
+
+
+def _blocked_and_usual(
+    account: str, q: dict[str, object], quotes: list[tuple[str, dict[str, object]]]
+) -> bool:
+    """쿠폰이 막힌 상품이고, 다른 계정과 옵션이 같고, 비교액이 튀지 않는다 — 다시 견적해도 같다."""
+    if not q.get('coupon_blocked'):
+        return False
+    others = [o for acc, o in quotes if acc != account]
+    low = min((_as_float(o.get('cost')) for o in others), default=0.0)
+    return coupon_gap(low, _as_float(q.get('cost'))) == 0 and any(
+        o.get('selected') == q.get('selected') for o in others
+    )
+
+
 def coupon_gap_failure(my_price: float | None, sheet_total: float, account: str) -> None:
     """나의 할인가보다 주문서가 크게 비싸면 결제하지 않고 사람에게 넘긴다(쿠폰 미적용 의심)."""
     if not my_price or my_price <= 0 or sheet_total <= 0:
@@ -4382,9 +4404,13 @@ try {
             check=lambda o: self._prep_problem(account, o),
         )
         issued = list(getattr(self, '_issued', {}).get(account, []))
+        # 사이트가 이 상품에는 쿠폰을 못 쓴다고 알렸다 — 쿠폰 0원은 정상이라 다시 적용·재견적하지 않는다
+        blocked = _coupon_blocked(out)
+        snap['coupon_blocked'] = blocked
         if (
             out.get('ok')
             and issued
+            and not blocked
             and not (_as_float(out.get('coupon')) + _as_float(out.get('cart_coupon')))
         ):
             # 쿠폰을 받았는데 주문서 쿠폰 0원 — 쿠폰 목록이 가끔 안 열린다(실기 2026-10-01 그랜드스테이지: 같은 주문서에서
@@ -5135,6 +5161,7 @@ try {
                 'selected': q.get('selected'),
                 'coupons_issued': q.get('coupons_issued'),
                 'coupon_applied': q.get('coupon_applied'),
+                'coupon_blocked': bool(q.get('coupon_blocked')),
                 'points_balance': q.get('points_balance'),
                 'points_used': q.get('points_used'),
                 'pay_amount': q.get('pay_amount'),
@@ -5147,14 +5174,16 @@ try {
                 '같은 상품·같은 옵션을 한 사이트의 계정 여러 개로 주문서까지 만들어 읽은 값이다. 계정마다 다를 수 있는 것은 '
                 '쿠폰(받은 쿠폰·적용액)과 등급 적립뿐이다. 비교액은 결제액+사용 적립금에서 결제수단 혜택을 뺀 값이라 결제액보다 '
                 '낮을 수 있다. 적립금 사용불가 상품은 보유액과 상관없이 사용 0원이 정상이다. 값이 말이 안 되는 계정(예: 쿠폰을 '
-                '받았는데 적용 0원, 다른 계정과 옵션이 다름, 비교액이 혼자 크게 튐)을 choice 에 쉼표로 적고(없으면 "없음") '
+                '받았는데 적용 0원 — 단 coupon_blocked 가 참이면 사이트가 쿠폰을 막은 것이라 정상, 다른 계정과 옵션이 다름, 비교액이 혼자 크게 튐)을 choice 에 쉼표로 적고(없으면 "없음") '
                 'reason 에 계정별 이유를 적어라.\n'
                 f'주문 옵션: {a.order.option}\n값: {json.dumps(rows, ensure_ascii=False)}',
                 Decision,
             )
             names = {x.strip() for x in str(getattr(verdict, 'choice', '')).split(',')}
-            for acc, _ in quotes:
+            for acc, q in quotes:
                 if acc in names and acc not in flags:
+                    if _blocked_and_usual(acc, q, quotes):
+                        continue
                     flags[acc] = f'AI: {str(getattr(verdict, "reason", ""))[:120]}'
         except AgentFailure as e:
             self.note('견적 검증', mask_text(f'AI 검토 실패 — 규칙 검사만 씀({e.reason[:60]})'))

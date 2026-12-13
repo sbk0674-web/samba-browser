@@ -3249,3 +3249,25 @@ def test_size_letter_options_collapses_selected_duplicate() -> None:
     assert size_letter_options(['00S', '00M', '00L', 'BROWN · 00S'], '브라운 S') == ['00S']
     # 서로 다른 색 두 줄은 합치지 않는다
     assert size_letter_options(['BROWN · 00S', 'BLACK · 00S'], '브라운 S') == []
+
+
+def test_사이트가_쿠폰_불가라고_알린_계정은_AI_지적으로_다시_견적하지_않는다(reg):
+    # 실기 2026-12-13 3487558548 ABC: '쿠폰 제한 할인율을 초과' 로 전 계정 쿠폰 0원 → AI 가 전부 이상하다 해 6분 낭비
+    class Flag:
+        choice = 'a, b'
+        reason = '쿠폰을 받았는데 적용 0원'
+
+    buyer = agent(reg, lambda *_a, **_k: Flag())
+    buyer.decide_once = lambda *_a, **_k: Flag()
+    quote = {
+        'selected': '260',
+        'coupons_issued': ['10%'],
+        'coupon_applied': 0,
+        'cost': 55541,
+        'coupon_blocked': True,
+    }
+    assert buyer._quote_flags(assignment(reg), [('a', dict(quote)), ('b', dict(quote))]) == {}
+    # 다른 계정보다 확 비싼 계정은 쿠폰 불가 알림이 있어도 다시 본다
+    pricey = {**quote, 'cost': 70000}
+    flags = buyer._quote_flags(assignment(reg), [('a', pricey), ('b', dict(quote))])
+    assert list(flags) == ['a']

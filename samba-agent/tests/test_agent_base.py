@@ -219,3 +219,28 @@ def test_작업_시간_상한을_넘기면_결제자_아닌_에이전트의_도�
     finally:
         JOB_DEADLINE.reset(token)
     assert job_time_left() is None
+
+
+def test_앱이_바빠_기다린_시간은_작업_상한에서_빼_준다():
+    # 실기 2026-12-13 3487558548: 앱이 409 busy 로 10분을 잡아먹어 ABC 견적이 상한(20분)에 걸렸다
+    import contextvars
+    import time
+
+    from samba_agent.agents.base import (
+        BUSY_CREDIT_MAX_S,
+        JOB_DEADLINE,
+        job_time_left,
+    )
+    from samba_agent.bridge.client import notify_busy_wait
+
+    token = JOB_DEADLINE.set(time.monotonic() - 1)
+    try:
+        # 그래프 노드는 컨텍스트 사본에서 돈다 — 사본에서 적립한 시간이 밖에서도 보여야 한다
+        contextvars.copy_context().run(notify_busy_wait, 300.0)
+        left = job_time_left()
+        assert left is not None and 290 < left <= 300
+        notify_busy_wait(BUSY_CREDIT_MAX_S * 3)
+        left = job_time_left()
+        assert left is not None and left <= BUSY_CREDIT_MAX_S
+    finally:
+        JOB_DEADLINE.reset(token)

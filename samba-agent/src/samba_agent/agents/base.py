@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from samba_agent.agents.contracts import AgentResult, Evidence
 from samba_agent.agents.refusal import classify_refusal
 from samba_agent.agents.registry import AgentSpec
-from samba_agent.bridge.client import BridgeClient, BridgeError
+from samba_agent.bridge.client import BridgeClient, BridgeError, on_busy_wait
 from samba_agent.failures import FailReason
 from samba_agent.ops.evidence import host_of, is_secret_stage, save_browser_shots, save_text_shot
 from samba_agent.ops.evidence import tag as evidence_tag
@@ -48,7 +48,25 @@ JOB_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
 def job_time_left() -> float | None:
     """작업 마감까지 남은 초. 마감이 없으면 None."""
     deadline = JOB_DEADLINE.get()
-    return None if deadline is None else deadline - time.monotonic()
+    if deadline is None:
+        return None
+    return deadline + _BUSY_CREDIT.get(deadline, 0.0) - time.monotonic()
+
+
+# 앱이 다른 일로 바빠(409) 기다린 시간은 작업이 일한 시간이 아니다 — 상한에서 빼 준다. 마감 값을 열쇠로 둬
+# 그래프 노드마다 컨텍스트가 복사돼도 모든 노드(결제 뒤 기록·검증 포함)가 같은 값을 본다.
+# 실기 2026-12-13 3487558548: 409 대기 10분이 상한 20분을 먹어 ABC 견적이 끝나고 'timeout' 으로 멈췄다
+BUSY_CREDIT_MAX_S = 15 * 60
+_BUSY_CREDIT: dict[float, float] = {}
+
+
+def _credit_busy_wait(seconds: float) -> None:
+    deadline = JOB_DEADLINE.get()
+    if deadline is not None:
+        _BUSY_CREDIT[deadline] = min(_BUSY_CREDIT.get(deadline, 0.0) + seconds, BUSY_CREDIT_MAX_S)
+
+
+on_busy_wait(_credit_busy_wait)
 
 
 def job_timed_out() -> bool:
