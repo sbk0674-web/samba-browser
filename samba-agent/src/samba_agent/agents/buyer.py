@@ -6695,7 +6695,7 @@ try {
                     f'선물 받는 분 주소 저장 실패: {mask_text(str(applied.get("note") or "")[:80])}',
                     FailReason.UNKNOWN,
                 )
-            self._fill_phone(applied)
+            self._fill_phone(applied, account)
             saved = self.json_tool('run_script', name=SSG_GIFT_SAVE_SCRIPT, args='{}')
             if not saved.get('ok'):
                 raise AgentFailure(
@@ -6979,7 +6979,7 @@ try {
                 '배송지 입력 검증에 실패했다' + (f': {mask_text(note[:80])}' if note else ''),
                 FailReason.UNKNOWN,
             )
-        self._fill_phone(applied)
+        self._fill_phone(applied, account)
         # 수정 칸 저장 스크립트(<key>_save_edited)는 롯데온만 있다 — 무신사는 배송지 스크립트가 수정까지 저장한다
         # (실기 2026-11-05 750492699099163: 'no saved script named musinsa_save_edited' 로 무신사 구매가 멈췄다)
         if applied.get('edited') and source_of(self.spec.name).key == 'lotteon':
@@ -7279,7 +7279,7 @@ try {
         self.note('배송지', '사무실 수령(기본 배송지 유지)')
         return True
 
-    def _fill_phone(self, applied: dict[str, object]) -> None:
+    def _fill_phone(self, applied: dict[str, object], account: str = '') -> None:
         """배송 연락처 — 스크립트가 비워 둔 전화 칸을 앱이 키마스터 신원정보로 채운다.
 
         번호는 하네스를 지나가지 않는다. 앱 결과는 성공이면 'ok…', 아니면 'refused: …'·'not found: …'.
@@ -7309,6 +7309,9 @@ try {
             and all(f is None or f in PHONE_FILL_FORMATS for f in declared)
         ):
             formats = [str(f) if f else None for f in declared]
+        # 이메일형 계정(29CM)은 탭 프로필이 아이디만(profile_of)이라 앱이 프로필로는 키마스터 계정을 못 고른다 —
+        # 라벨을 지정한다(실기 2026-12-14 20261213104172346: 'account not found: use list_accounts')
+        label = account if account and profile_of(account) != account else ''
         for field_id, fmt in zip(ids, formats, strict=True):
             try:
                 out = self.tool(
@@ -7317,6 +7320,7 @@ try {
                     itemType=PHONE_SECRET_ITEM,
                     field=PHONE_SECRET_FIELD,
                     **({'format': fmt} if fmt else {}),
+                    **({'accountLabel': label} if label else {}),
                 )
             except AgentFailure as e:
                 raise AgentFailure(

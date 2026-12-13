@@ -976,6 +976,25 @@ def test_dry_run에서도_배송_연락처_입력은_막지_않는다(reg):
     assert route.called
 
 
+@respx.mock
+def test_이메일형_계정의_배송_연락처는_키마스터_라벨을_지정해_채운다(reg):
+    # 29CM 계정 라벨은 'id@도메인' 인데 탭 프로필은 아이디만(profile_of)이라, 라벨 없이 부르면 앱이 계정을 못 골랐다
+    # (실기 2026-12-14 20261213104172346: 'account not found: use list_accounts')
+    b = agent(reg, lambda p, m: m(choice='260', reason='x'))
+    fill = mock_fill_secret()
+    b._fill_phone({'phone_field_ids': [1, 2, 3]}, 'buyer@example.com')
+    sent = [json.loads(c.request.content)['args'] for c in fill.calls]
+    assert [x.get('accountLabel') for x in sent] == ['buyer@example.com'] * 3
+
+
+@respx.mock
+def test_아이디형_계정의_배송_연락처는_라벨을_넘기지_않는다(reg):
+    b = agent(reg, lambda p, m: m(choice='260', reason='x'))
+    fill = mock_fill_secret()
+    b._fill_phone({'phone_field_id': 1}, 'buyer01')
+    assert 'accountLabel' not in json.loads(fill.calls[0].request.content)['args']
+
+
 def _abc_agent(reg):
     spec = reg['buyer.abc']
     abc = BuyerAgent(
