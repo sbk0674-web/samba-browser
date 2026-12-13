@@ -88,6 +88,24 @@ def _address_contains(actual: str, value: str) -> bool:
     return bool(re.search(left + re.escape(value) + right, actual))
 
 
+def _without_repeated_building(detail: object, shown: object) -> str:
+    """동·호수 뒤에 다시 적은 건물명 중 주문 상세 주소에 이미 보이는 낱말을 뗀다. 못 떼면 빈 문자열.
+
+    배송지 스크립트(lotteon_set_shipping)는 20자를 넘는 상세주소에서 이 낱말을 떼고 넣는다. 주문 상세에는
+    건물명이 도로명 괄호에만 보여 글자 그대로는 어긋난다(실기 2026-12-13 764317045374984). 떼고 남은 끝이
+    호수일 때만 인정한다 — 다른 낱말(출입구·보관 장소)은 버리지 않는다.
+    """
+    words = re.sub(r'\([^()]*\)', ' ', str(detail or '')).split()
+    seen = re.sub(r'\s+', '', str(shown or '')).replace('벨리', '밸리')
+    dropped = False
+    while words and re.fullmatch(r'[가-힣]{4,}', words[-1]) and words[-1].replace('벨리', '밸리') in seen:
+        words.pop()
+        dropped = True
+    if not dropped or not words or not re.search(r'\d호$', words[-1]):
+        return ''
+    return ' '.join(words)
+
+
 def _detail_found(actual: str, value: str, kind: str) -> bool:
     """상세주소가 보이는가. 사무실은 101호·102호가 같은 곳이다(사용자 2026-11-03) — 까대기 배송만 서로 인정한다."""
     if _address_contains(actual, value):
@@ -218,6 +236,12 @@ class VerifierAgent(AgentBase):
                 if value and not full_address_matches and not _detail_found(actual_full, value, kind):
                     if key == 'address' and road_confirmed:
                         continue  # 동·호수(address_detail)는 그대로 따로 대조한다
+                    if key == 'address_detail':
+                        short = _identity_address_key(_without_repeated_building(
+                            expected.get(key), f'{applied.get("address")} {applied.get("address_detail") or ""}'
+                        ))
+                        if short and _detail_found(actual_full, short, kind):
+                            continue
                     mismatch.append(key)
         else:
             # Some sites mask recipient names. Address text alone cannot prove the recipient.
