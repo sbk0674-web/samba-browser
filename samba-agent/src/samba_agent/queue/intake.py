@@ -103,7 +103,23 @@ def _is_daangn(order: WaveOrder) -> bool:
     )
 
 
+def _is_bunjang(order: WaveOrder) -> bool:
+    """번개장터 판매 주문인가 — 판매자·채널이 번개장터(주문번호는 숫자만이라 번호로는 못 가른다)."""
+    return any(
+        (value or '').strip().startswith('번개') or (value or '').strip().lower().startswith('bunjang')
+        for value in (order.seller, order.channel_name)
+    )
+
+
 def _daangn_single_stock(order: WaveOrder) -> bool:
+    """재고 1개짜리 중고 판매 주문 — 하네스 줄 맨 앞에서 산다.
+
+    당근(무신사 유즈드)에 더해 번개장터 주문도 재고가 하나라 최우선이다(사장님 2026-12-13
+    "당근마켓 번개장터는 재고가 하나라서 주문 하네스 최우선 순위로 배정하라고 했는데 왜 안 된 거야?" —
+    번장 105762080 이 19:40 접수 뒤 2시간 37분 줄 뒤에서 기다리다 품절).
+    """
+    if _is_bunjang(order):
+        return True
     return (_is_daangn(order)
             and (order.source_site or '').upper() == 'MUSINSA'
             and bool(order.source_url))

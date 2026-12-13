@@ -54,6 +54,21 @@ def test_당근마켓_판매자_FMIB_주문은_무신사_주소만으로_소싱�
     assert job.options['_daangn_single_stock'] is True
 
 
+def test_번개장터_주문도_재고_하나라_최우선이다(setup):
+    """실기 2026-12-13: 번장 105762080(채널 번개장터·소싱처 공란·무신사 주소) 이 우선순위 없이 줄 뒤에서
+    2시간 37분 기다리다 품절 — 사장님 "번개장터는 재고가 하나라서 최우선"."""
+    queue, _slack, make = setup
+    urgent = wave_order('105762080', source='', id='ord_bunjang', channel_name='번개장터',
+                        source_url='https://www.musinsa.com/products/7983128')
+    old = wave_order('old', minutes=60, id='ord_old')
+    it, _wave = make([old, urgent])
+    it._max_new = 1
+    it.run_once()
+    job = queue.claim()
+    assert job.order_no == '105762080'
+    assert job.options['_daangn_single_stock'] is True
+
+
 def test_당근마켓_판매자라도_무신사_주소가_없으면_소싱처를_채우지_않는다():
     order = wave_order('FMIB2611210000000000', source='', seller='당근마켓', product_name='보유 재고 신발 6079566')
     assert not order.source_site
