@@ -1,8 +1,9 @@
 """괄호 안내문 때문에 동·호수가 20자에서 잘리지 않아야 한다."""
 
 import pytest
-
 from test_lotteon_set_shipping_renamed_district import run_script
+
+from samba_agent.agents.buyer import shipping_matches
 
 
 def test_remove_parenthesized_hint_before_typing_full_room():
@@ -268,5 +269,40 @@ def test_apartment_suffix_name_not_in_official_line_still_refused():
     }
     line = '[12022] 경기 남양주시 진접읍 부평리 764 진접센트레빌시티1단지 도로명 경기 남양주시 진접읍 부평로 32(진접읍, 진접센트레빌시티1단지)'
     out = run_script(args, {'경기 남양주시 부평로 32': [line]})
+    assert out['result'].get('error') == 'detail-long'
+    assert not any(x[0] == 90 for x in out['typed'])
+
+
+def test_trailing_building_name_already_in_official_line_is_dropped():
+    """동·호수 뒤에 건물명을 괄호 밖·안에 두 번 적은 주문 — 괄호를 떼도 22자라 detail-long 이었다.
+
+    실기 2026-12-13 764317045374984: '…동…호 ○○테크노벨리 ○○○○○ ( ○○○○○ ○○테크노밸리 )'.
+    뒤쪽 건물명이 공식 검색 줄에 있으면(벨리=밸리) 떼고 동·호수만 넣는다.
+    """
+    args = {
+        'name': '테스트',
+        'address': '충청남도 예시시 예시면 예시3로 57-30',
+        'address_detail': '105동804호 예시테크노벨리 고운예시마을 ( 고운예시마을 예시테크노밸리 )',
+        'postal_code': '31931',
+    }
+    line = (
+        '[31931] 충남 예시시 예시면 예시리 1089 고운예시마을예시테크노밸리 '
+        '도로명 충남 예시시 예시면 예시3로 57-30(예시면, 고운예시마을예시테크노밸리)'
+    )
+    out = run_script(args, {args['address']: [line]})
+    assert out['result'].get('error') is None, out['result']
+    assert [90, '105동804호'] in out['typed']
+    assert out['result']['address_detail'] == '105동804호'
+    assert shipping_matches(args, out['result'])
+
+
+def test_trailing_word_missing_from_official_line_is_never_dropped():
+    args = {
+        'name': '테스트',
+        'address': '서울특별시 예시구 예시로 123',
+        'address_detail': '101동 1001호 지하주차장입구 무인택배함',
+    }
+    line = '[12345] 서울특별시 예시구 예시로 123 도로명 서울특별시 예시구 예시로 123 (예시동, 예시행복마을)'
+    out = run_script(args, {args['address']: [line]})
     assert out['result'].get('error') == 'detail-long'
     assert not any(x[0] == 90 for x in out['typed'])
