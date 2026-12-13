@@ -10,8 +10,7 @@ POST /tool/{name} 본문 {"args": {...}} → {"ok", "result", "steps"}.
 
 import json
 import time
-from collections.abc import Callable
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Self
 
