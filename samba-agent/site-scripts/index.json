@@ -158,9 +158,16 @@
   },
   {
     "name": "checkout_enter_rexmonde",
-    "host": "",
-    "description": "렉스몬드 주문서(baskets/order_view)에서 최종 결제금액, 결제수단 선택지, 동의 체크박스, 결제하기 버튼의 id를 읽어 저장만 한다(클릭·결제 없음).",
-    "params": []
+    "host": "rexmonde.com",
+    "description": "렉스몬드 주문서에서 품목·옵션·금액을 대조하고 결제수단 라디오를 고른 뒤 'N원 결제하기'로 결제창을 연다. dryRun 이면 결제하기 직전 멈춤. 실결제는 expect·amount·tab 필수.",
+    "params": [
+      "card — 네이버페이·카카오페이·토스페이·페이코·삼성페이·렉스몬드페이·신용카드·계좌이체·무통장·휴대폰",
+      "profile — 탭 프로필",
+      "dryRun — 참이면 결제하기 직전 멈춤",
+      "expect — {name, option, selected, product_no}",
+      "amount — 예상 결제금액(넘으면 멈춤)",
+      "tab — 주문서 탭 id"
+    ]
   },
   {
     "name": "checkout_enter_shoemaker",
@@ -888,25 +895,26 @@
   },
   {
     "name": "rexmonde_product_snapshot",
-    "host": "",
-    "description": "렉스몬드 상품(URL 또는 검색어)을 열어 색상/사이즈 옵션(테이블 행 클릭 방식, 클릭 후 옵션표가 AJAX로 1.5초쯤 뒤에 채워짐)을 고른 뒤 즉시구매로 주문서까지 읽어 옵션/쿠폰/결제수단/결제금액을 스냅샷한다(주문·결제 없음).",
+    "host": "rexmonde.com",
+    "description": "렉스몬드 상품(번호·URL)의 옵션표 행을 골라 즉시구매로 주문서까지 가서 품목·옵션·수량을 대조하고 options/selected/cost/methods/order_tab/order_item/already_ordered 를 돌려준다(결제 없음). 쇼핑백에 같은 상품이 남아 막히면 그 줄만 삭제 후 1회 재시도.",
     "params": [
-      "sku — 상품 URL(http로 시작) 또는 검색어",
-      "size — 선택, 옵션 행 매칭 문자열(예: Black-7 또는 7 또는 270)",
-      "qty — 선택, 미사용",
-      "account — 선택, 표시용 계정 이름",
-      "profile — 선택, 탭 프로필(지정 시 그 계정으로 로그인된 탭 사용)"
+      "sku — 상품번호(예 829571) 또는 상품 URL",
+      "size — 옵션 글자(예 SIZE 10 · Black L · 105)",
+      "qty — 선택, 기본 1",
+      "account — 선택, 표시용 계정",
+      "profile — 탭 프로필(예 rexmode)"
     ]
   },
   {
     "name": "rexmonde_set_shipping",
-    "host": "",
-    "description": "렉스몬드 주문서(baskets/order_view) 탭에서 배송지 이름/주소/택배메모를 입력한다. 전화번호는 절대 건드리지 않고 필드 id만 반환한다. 저장(제출)하지 않음.",
+    "host": "rexmonde.com",
+    "description": "렉스몬드 주문서에서 신규 배송지를 고르고 받는 분 이름·우편번호 찾기 팝업(도로명 검색·선택)·상세주소를 넣은 뒤 주문서 값을 다시 읽어 name/address/address_detail/zip/phone_field_id 를 돌려준다. 전화는 안 넣고, 저장·결제 없음.",
     "params": [
-      "name — 받는분 이름",
-      "address — 배송지 주소",
-      "memo — 택배사 요청 메모",
-      "phone — 선택, 사용하지 않음(호환용)"
+      "name — 받는 분 이름",
+      "address — 도로명 주소(예 서울특별시 중구 세종대로 110)",
+      "address_detail — 상세주소",
+      "postal_code — 선택, 우편번호(검색 결과 고를 때 우선)",
+      "tab — 선택, 주문서 탭 id"
     ]
   },
   {
