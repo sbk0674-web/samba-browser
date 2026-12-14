@@ -19,10 +19,12 @@ async function form() {
   let tx = ''
   for (let i = 0; i < 30; i++) { tx = await txt(); if (!/\(0품목\)/.test(tx) && num((tx.match(/최종 결제금액 ([\d,]+)/) || [])[1])) break; await sleep(400) }
   const items = [...tx.matchAll(/(\[[^\]]+\][^[]*?) 옵션 : (.+?) 수량 : (\d+)개/g)].map(m => ({ name: m[1].trim(), option: m[2].trim(), qty: num(m[3]) }))
-  const ships = [...tx.matchAll(/배송비\s*:?\s*(무료|\+?\s*[\d,]+\s*원)/g)].map(m => /무료/.test(m[1]) ? 0 : num(m[1]))
+  // 결제 요약 칸('배송비 0'·'+4,000' 뒤에 바로 '최종 결제금액')이 우선 — 없을 때만 '무료'·'N원' 표기, 여럿이면 큰 값
+  const sum = tx.match(/배송비\s*:?\s*(무료|\+?\s*[\d,]+)\s*(?:원\s*)?최종 결제금액/)
+  const ships = (sum ? [sum] : [...tx.matchAll(/배송비\s*:?\s*(무료|\+?\s*[\d,]+\s*원)/g)]).map(m => /무료/.test(m[1]) ? 0 : num(m[1]))
   const methods = (await lines()).map(l => (l.match(/^\[\d+\] radio "([^"]+)" name=payment_method/) || [])[1]).filter(Boolean)
   const disc = [...tx.matchAll(/(?:맞춤가|등급|회원\s*할인|쿠폰).{0,50}/g)].map(m => m[0]).slice(0, 6).join(' | ')
-  return { items, cnt: num((tx.match(/주문\/결제\((\d+)품목\)/) || [])[1]), total: num((tx.match(/최종 결제금액 ([\d,]+)/) || [])[1]), ship_fee: ships.length ? (ships.includes(0) ? 0 : ships[0]) : null, ship_fees: ships, discount_text: disc, methods }
+  return { items, cnt: num((tx.match(/주문\/결제\((\d+)품목\)/) || [])[1]), total: num((tx.match(/최종 결제금액 ([\d,]+)/) || [])[1]), ship_fee: ships.length ? Math.max(...ships) : null, ship_fees: ships, discount_text: disc, methods }
 }
 if (mode === 'read') {
   if (args.tab) await tabs.switch(args.tab)

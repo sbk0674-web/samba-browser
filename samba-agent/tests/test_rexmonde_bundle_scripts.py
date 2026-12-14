@@ -255,3 +255,48 @@ def test_checkout_multi_item_without_items_stops(tmp_path: Path) -> None:
         TWO,
     )
     assert r.get('ok') is False, r
+
+
+# 실기(2026-12-14 19:5x) 2줄 묶음 주문서 — 배송비 뒤에 '원'·'무료'·':' 이 없다
+ORDER_FORM = (
+    '주문/결제(2품목) [Rab]텍톤 자켓 우먼 옵션 : Dark Fig Green / SIZE 8 수량 : 1개 '
+    '[Rab]텍톤 후디 우먼 옵션 : Dark Fig Green / SIZE 10 수량 : 1개 '
+    '회원 등급별 추가 할인 -45,080 적립금 0 옵션별 비고 0 배송비 0 최종 결제금액 180,320 180,320원 결제하기'
+)
+
+
+@pytest.mark.parametrize(
+    ('text', 'fee'),
+    [
+        (ORDER_FORM, 0),
+        (ORDER_FORM.replace('배송비 0', '배송비 +4,000'), 4000),
+        (ORDER_FORM.replace('배송비 0', '배송비 4,000원'), 4000),
+        (ORDER_FORM.replace('배송비 0', '배송비 : 무료'), 0),
+        # 안내 문구의 '배송비 무료' 가 있어도 결제 요약 칸 값을 따른다
+        ('15만원 이상 배송비 무료 ' + ORDER_FORM.replace('배송비 0', '배송비 +4,000'), 4000),
+        (ORDER_FORM.replace('배송비 0', ''), None),
+    ],
+)
+def test_order_form_read_ship_fee(tmp_path: Path, text: str, fee: int | None) -> None:
+    runner = tmp_path / 'run.js'
+    runner.write_text(RUNNER, encoding='utf-8')
+    out = subprocess.run(
+        [NODE, str(runner), str(SCRIPTS / 'rexmonde_bundle_cart.js'), json.dumps({'mode': 'read'}), text, '[]'],
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        check=False,
+    )
+    assert out.returncode == 0, out.stderr
+    r = json.loads(out.stdout.strip().splitlines()[-1])
+    assert r['ok'] is True and r['cnt'] == 2 and r['total'] == 180320, r
+    assert r['ship_fee'] == fee, r
+
+
+@pytest.mark.parametrize(
+    'name', ['rexmonde_bundle_cart', 'rexmonde_basket_check', 'rexmonde_price_read', 'checkout_enter_rexmonde']
+)
+def test_description_fits_app_limit(name: str) -> None:
+    """앱 save_script 는 description 240자 초과를 거부한다."""
+    index = json.loads((SCRIPTS / 'index.json').read_text(encoding='utf-8'))
+    assert len(next(x for x in index if x['name'] == name)['description']) <= 240
