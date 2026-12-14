@@ -58,3 +58,25 @@ def test_full_address_does_not_skip_recipient_or_quantity(structured):
     assert 'recipient' in mismatch + missing
     mismatch, missing = check(address, structured=structured, qty=2)
     assert 'qty' in mismatch
+
+
+@pytest.mark.parametrize('shown, ok', [
+    ('POIZONKR', True),
+    ('POIZON KR', True),
+    ('POIZONKRX', False),
+    ('POIZON', False),
+])
+def test_text_detail_matches_name_saved_without_spaces(shown, ok):
+    """SSG 는 받는 분 'POIZON KR' 를 'POIZONKR' 로 저장한다(실측 2026-12-14 21315238518413299)."""
+    expected = {'name': 'POIZON KR', 'address': '인천광역시 서구 원창동', 'address_detail': '488 로지스허브 703호'}
+    agent = object.__new__(VerifierAgent)
+    agent._wave = SimpleNamespace(get_order=lambda *a, **k: SimpleNamespace(
+        order_type='direct', shipping=SimpleNamespace(to_script_args=lambda: expected)))
+    assignment = Assignment(
+        order=OrderRef(order_no='NOSPACE-TEST', source='SSG', seller='test', sku='test', option='285'),
+        allowed_tools=(), rules='', dry_run=False,
+    )
+    text = f'받으시는 분 성함 {shown} 받으시는 주소 인천광역시 서해구 원석로196, 로지스허브 703호 (원창동)'
+    mismatch, missing = agent._identity_check(assignment, {'selected': '285', 'qty': 1, 'shipping_text': text})
+    assert mismatch == []
+    assert missing == ([] if ok else ['recipient'])

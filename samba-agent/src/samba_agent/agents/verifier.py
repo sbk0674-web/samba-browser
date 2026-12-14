@@ -274,9 +274,11 @@ class VerifierAgent(AgentBase):
                     # 가려진 이름('김*수')은 SSG 배송지 입력에서 '*' 를 'ㅇ' 으로 넣어 주문 상세에도 '김ㅇ수' 로 보인다
                     # (실기 2026-12-08 20261207046804 SSG 직배: 맞게 보냈는데 받는 분 미확인으로 멈춤)
                     typed = re.sub(r'[^\w ]', '', value.replace('*', 'ㅇ')).strip()
+                    # SSG 는 받는 분 'POIZON KR' 를 띄어쓰기 없이 'POIZONKR' 로 저장한다(실기 2026-12-14
+                    # 21315238518413299: 맞게 보냈는데 받는 분 미확인으로 멈춤)
                     if not any(
                         re.search(r'(?<![가-힣A-Za-z])' + re.escape(cand) + r'(?![가-힣A-Za-z])', raw)
-                        for cand in dict.fromkeys([value, typed])
+                        for cand in dict.fromkeys([value, typed, typed.replace(' ', '')])
                         if cand
                     ):
                         missing.append('recipient')
