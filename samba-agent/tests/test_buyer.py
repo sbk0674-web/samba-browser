@@ -3002,6 +3002,39 @@ def test_포이즌_수령지_옛지번과_새도로명은_같은_곳이다():
     assert not key_in_text('원창동488', '배송정보인천서해구원석로197')
 
 
+def test_SSG_포이즌_수령지는_새_도로명으로_넣는다():
+    """SSG 주소검색은 옛 지번(서구 원창동 488)이 0건이다 — 새 도로명(서해구 원석로 196)으로 바꿔 넣는다.
+
+    실기 2026-12-14 21315238518413299: '주소 검색 결과 없음' 으로 배송지 입력 실패.
+    """
+    from samba_agent.agents.buyer import shipping_for_source, shipping_matches
+
+    raw = {
+        'name': 'POIZON KR',
+        'address': '인천광역시 서구 원창동',
+        'address_detail': '인천광역시 서구 원창동 488 로지스허브 9층910호',
+    }
+    got = shipping_for_source(raw, 'ssg')
+    assert got['address'] == '인천광역시 서해구 원석로 196'
+    assert got['address_detail'] == '로지스허브 9층910호'
+    assert got['name'] == 'POIZON KR'
+    # SSG 폼이 되읽어 준 모양(실측 2026-12-14)과 대조가 통과해야 한다
+    applied = {
+        'name': 'POIZON KR',
+        'address': '인천광역시 서해구 원석로196, ',
+        'address_detail': '로지스허브 9층910호 (원창동)',
+        'postal_code': '22769',
+    }
+    assert shipping_matches(got, applied)
+    # 번지가 상세주소로 갈라지지 않고 주소 칸에 온 경우도 같다
+    joined = {'name': 'POIZON KR', 'address': '인천 서구 원창동 488', 'address_detail': '9층910호'}
+    assert shipping_for_source(joined, 'ssg')['address'] == '인천광역시 서해구 원석로 196'
+    # 다른 번지·다른 소싱처는 그대로 둔다
+    other = {'name': '홍길동', 'address': '인천 서구 원창동 488-3', 'address_detail': '1호'}
+    assert shipping_for_source(other, 'ssg') == other
+    assert shipping_for_source(raw, 'musinsa') == raw
+
+
 def test_포이즌_수령지는_기존_주소록_칸을_고른다():
     """POIZON KR·원창동 488·원석로 196 은 포이즌 수령지다 — 롯데온 주소록 2번 칸을 입력 없이 고른다(사용자 2026-11-29)."""
     from samba_agent.agents.buyer import is_poizon_destination

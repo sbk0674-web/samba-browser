@@ -245,6 +245,7 @@ def road_key(address: object) -> str:
 # 삼바 주문은 옛 지번(원창동 488)으로, 롯데온 등 사이트는 새 도로명(원석로 196)으로 보여 같은 곳인데 대조에서 걸렸다
 # (사용자 2026-11-29: 미리 반영). 아래 열쇠 쌍은 같은 곳이다 — 주문서·되읽기 대조에서 둘 다 받아 준다
 _ROAD_ALIASES = (('원창동488', '원석로196'),)
+_POIZON_ROAD_ADDRESS = '인천광역시 서해구 원석로 196'
 
 
 def road_key_variants(key: str) -> set[str]:
@@ -290,7 +291,13 @@ def shipping_for_source(shipping: dict[str, object], source: str) -> dict[str, o
         else ''
         for c in name
     )
-    return {**shipping, 'name': ' '.join(normalized.split())}
+    shipping = {**shipping, 'name': ' '.join(normalized.split())}
+    # 포이즌 수령지의 옛 지번(서구 원창동 488)은 SSG 주소검색이 0건이다 — 행정구역 개편 뒤 새 도로명으로 넣는다
+    # (실기 2026-12-14 21315238518413299 '주소 검색 결과 없음'). 대조는 _ROAD_ALIASES 가 두 표기를 같은 곳으로 본다
+    joined = join_jibun(shipping)
+    if re.search(r'원창동\s*488(?![\d-])', str(joined.get('address') or '')):
+        return {**joined, 'address': _POIZON_ROAD_ADDRESS}
+    return shipping
 
 
 def split_road_detail(shipping: dict[str, object]) -> dict[str, object]:
