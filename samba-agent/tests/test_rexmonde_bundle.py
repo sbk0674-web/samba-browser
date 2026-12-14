@@ -93,7 +93,25 @@ def reg():
     return Registry.load(DEFAULT_ROOT)
 
 
+# 상품 화면 가격(맞춤가·할인가) — 실기 829571 맞춤가 94,080 / 할인가 117,600
+PRICES = {'829571': (94080, 117600), '900001': (80000, 100000)}
+
+
+def price_read(prices: dict | None = None):
+    table = prices or PRICES
+
+    def run(args):
+        out = []
+        for ln in args['lines']:
+            custom, sale = table.get(ln['sku'], (None, None))
+            out.append({'key': ln['key'], 'product_no': ln['sku'], 'custom': custom, 'sale': sale})
+        return {'ok': True, 'prices': out}
+
+    return run
+
+
 def make_buyer(reg, wave: FakeWave, scripts: dict) -> tuple[BuyerAgent, list]:
+    scripts = {'rexmonde_price_read': price_read(), **scripts}
     spec = reg['buyer.rexmonde']
     ag = BuyerAgent(spec, BridgeClient(URL, 'a' * 64, allowed=spec.tools, busy_wait_s=0.0), lambda p, m: None)
     ag.wave_client = wave
@@ -137,13 +155,13 @@ def form(items, total, ship=0, methods=('카카오페이', '네이버페이')):
 
 
 def test_single_order_under_150k_waits_not_cancels(reg) -> None:
-    """사고 건: 맞춤가 94,080원 1건 — 15만원 미만이라 결제·취소 없이 대기, 메모 한 번."""
+    """사고 건: 할인가 117,600원(맞춤가 94,080) 1건 — 할인가 합계 15만원 미만이라 결제·취소 없이 대기, 메모 한 번."""
     wave = FakeWave([row(1, TEKTON, 'SIZE 10', cost=94080)])
     ag, calls = make_buyer(reg, wave, {})
     r = ag(assign(reg, wave, 'ord_1'))
     assert r.status == 'needs_ai' and r.fail_reason is FailReason.REXMONDE_WAIT
-    assert '94,080' in r.reason and '150,000' in r.reason
-    assert calls == []  # 브라우저(장바구니) 안 건드림
+    assert '할인가 합계 117,600' in r.reason and '150,000' in r.reason
+    assert [n for n, _ in calls] == ['rexmonde_price_read']  # 가격만 읽고 장바구니는 안 건드림
     assert wave.memos == [('ord_1', rb.WAIT_MEMO)]
     assert wave.cancelled == []
     # 다시 판정해도 메모는 한 번만
@@ -197,6 +215,27 @@ LINES = [
 ]
 
 
+def basket(*, need_more=None, discount=43520, sale=217600, ship=0, total=None, went=None, **kw):
+    """쇼핑백 판정 결과(rexmonde_basket_check) — 기본은 혜택 충족·주문서 열림."""
+    ok = need_more is None and discount > 0 and ship == 0
+    gone = ok if went is None else went
+    return {
+        'ok': True,
+        'rows': 2,
+        'need_more': need_more,
+        'discount': discount,
+        'sale': sale,
+        'ship_fee': ship,
+        'total': total if total is not None else sale - discount + ship,
+        'went': gone,
+        'order_tab': 'tab9' if gone else None,
+        **kw,
+    }
+
+
+CART = {'ok': True, 'lines': LINES, 'in_basket': 2, 'basket_tab': 'tab8'}
+
+
 def bundle_wave() -> FakeWave:
     return FakeWave(
         [
@@ -209,7 +248,8 @@ def bundle_wave() -> FakeWave:
 def test_bundle_over_150k_prepares_one_payment_to_office(reg) -> None:
     wave = bundle_wave()
     scripts = {
-        'rexmonde_bundle_cart:cart': {**form(ITEMS, 174080), 'lines': LINES},
+        'rexmonde_bundle_cart:cart': CART,
+        'rexmonde_basket_check': basket(),
         'rexmonde_bundle_cart:read': form(ITEMS, 174080),
     }
     ag, calls = make_buyer(reg, wave, scripts)
@@ -235,7 +275,8 @@ def test_bundle_custom_price_missing_stops_and_alerts(reg) -> None:
     """맞춤가가 안 들어간 주문서(할인가 합계) — 결제하지 않고 대기 + 알림(fail-closed)."""
     wave = bundle_wave()
     scripts = {
-        'rexmonde_bundle_cart:cart': {**form(ITEMS, 205600), 'lines': LINES},
+        'rexmonde_bundle_cart:cart': CART,
+        'rexmonde_basket_check': basket(),
         'rexmonde_bundle_cart:read': {**form(ITEMS, 205600), 'discount_text': '쿠폰 선택'},
     }
     ag, _ = make_buyer(reg, wave, scripts)
@@ -249,7 +290,8 @@ def test_bundle_custom_price_missing_stops_and_alerts(reg) -> None:
 def test_bundle_shipping_fee_stops(reg) -> None:
     wave = bundle_wave()
     scripts = {
-        'rexmonde_bundle_cart:cart': {**form(ITEMS, 174080), 'lines': LINES},
+        'rexmonde_bundle_cart:cart': CART,
+        'rexmonde_basket_check': basket(),
         'rexmonde_bundle_cart:read': form(ITEMS, 174080, ship=4000),
     }
     ag, _ = make_buyer(reg, wave, scripts)
@@ -265,7 +307,8 @@ def test_bundle_margin_fail_keeps_waiting(reg) -> None:
         ]
     )
     scripts = {
-        'rexmonde_bundle_cart:cart': {**form(ITEMS, 174080), 'lines': LINES},
+        'rexmonde_bundle_cart:cart': CART,
+        'rexmonde_basket_check': basket(),
         'rexmonde_bundle_cart:read': form(ITEMS, 174080),
     }
     ag, _ = make_buyer(reg, wave, scripts)
@@ -277,10 +320,88 @@ def test_bundle_margin_fail_keeps_waiting(reg) -> None:
 def test_bundle_form_mismatch_stops(reg) -> None:
     wave = bundle_wave()
     wrong = [ITEMS[0], {**ITEMS[1], 'qty': 2}]
-    scripts = {'rexmonde_bundle_cart:cart': {**form(wrong, 174080), 'lines': LINES}}
+    scripts = {'rexmonde_bundle_cart:cart': CART, 'rexmonde_basket_check': basket(), 'rexmonde_bundle_cart:read': form(wrong, 174080)}
     ag, _ = make_buyer(reg, wave, scripts)
     r = ag(assign(reg, wave, 'ord_1'))
     assert r.fail_reason is FailReason.REXMONDE_WAIT and '주문서 불일치' in r.reason
+
+
+def test_threshold_uses_sale_price_not_custom(reg) -> None:
+    """맞춤가 합 140,080 은 15만원 미만이지만 할인가 합 175,100 이면 쇼핑백까지 간다(판정 기준=할인가)."""
+    wave = FakeWave([row(1, TEKTON, 'SIZE 10'), row(2, KINETIC, 'Black-L')])
+    scripts = {
+        'rexmonde_price_read': price_read({'829571': (94080, 117600), '900001': (46000, 57500)}),
+        'rexmonde_bundle_cart:cart': CART,
+        'rexmonde_basket_check': basket(need_more=30000, discount=0, ship=4000),
+        'rexmonde_bundle_cart:clear': {'ok': True},
+    }
+    ag, calls = make_buyer(reg, wave, scripts)
+    r = ag(assign(reg, wave, 'ord_1'))
+    assert ('rexmonde_bundle_cart', 'cart') in [(n, a.get('mode')) for n, a in calls]
+    assert r.fail_reason is FailReason.REXMONDE_WAIT
+
+
+def test_basket_short_of_benefit_clears_and_waits_without_alert(reg) -> None:
+    """실기 문구 "55,920원 이상의 상품 추가 시 회원 전용 할인" — 결제하지 않고 쇼핑백 비우고 계속 대기(취소·알림 없음)."""
+    wave = bundle_wave()
+    scripts = {
+        'rexmonde_bundle_cart:cart': CART,
+        'rexmonde_basket_check': basket(need_more=55920, discount=0, ship=4000),
+        'rexmonde_bundle_cart:clear': {'ok': True, 'cleared': 2},
+    }
+    ag, calls = make_buyer(reg, wave, scripts)
+    r = ag(assign(reg, wave, 'ord_1'))
+    assert r.fail_reason is FailReason.REXMONDE_WAIT and '55,920' in r.reason
+    modes = [a.get('mode') for n, a in calls if n == 'rexmonde_bundle_cart']
+    assert modes == ['cart', 'clear']  # 주문서는 안 읽음
+    check_args = next(a for n, a in calls if n == 'rexmonde_basket_check')
+    assert check_args['tab'] == 'tab8' and check_args['go'] is True
+    assert rb.load()['alerts'] == {} and rb.plan_for('ord_1') is None
+    assert all('55,920' not in line for _, line in wave.memos)  # 모자란 금액은 메모에 남기지 않는다
+    assert wave.cancelled == []
+
+
+@pytest.mark.parametrize(
+    'check',
+    [
+        basket(discount=0, went=False),  # 문구는 없는데 할인 0
+        basket(ship=4000, went=False),  # 배송비 붙음
+        {'ok': False, 'error': 'discount_not_applied', 'why': 'rows 2'},  # 즉시할인 '적용' 못 고름
+        basket(went=False),  # 주문서로 못 감
+    ],
+)
+def test_basket_unexpected_stops_with_alert(reg, check) -> None:
+    wave = bundle_wave()
+    scripts = {'rexmonde_bundle_cart:cart': CART, 'rexmonde_basket_check': check}
+    ag, calls = make_buyer(reg, wave, scripts)
+    r = ag(assign(reg, wave, 'ord_1'))
+    assert r.fail_reason is FailReason.REXMONDE_WAIT and '묶음 결제 보류' in r.reason
+    assert not any(a.get('mode') == 'read' for n, a in calls if n == 'rexmonde_bundle_cart')
+    assert rb.load()['alerts'] and rb.plan_for('ord_1') is None
+
+
+def test_bundle_paid_total_under_150k_after_member_discount_ok(reg) -> None:
+    """회원 할인 뒤 결제액이 15만원보다 작아도(혜택은 쇼핑백이 판정) 막지 않는다."""
+    wave = FakeWave([row(1, TEKTON, 'SIZE 10'), row(2, KINETIC, 'Black-L', sale=60000, revenue=55000)])
+    scripts = {
+        'rexmonde_price_read': price_read({'829571': (94080, 117600), '900001': (32000, 40000)}),
+        'rexmonde_bundle_cart:cart': CART,
+        'rexmonde_basket_check': basket(discount=31520, sale=157600),
+        'rexmonde_bundle_cart:read': form(ITEMS, 126080),
+    }
+    ag, _ = make_buyer(reg, wave, scripts)
+    r = ag(assign(reg, wave, 'ord_1'))
+    assert r.status == 'ok', r.reason
+    assert r.payload['paid'] == 126080
+
+
+def test_custom_price_check_prefers_basket_discount() -> None:
+    m = rb.Member(OrderRef(order_no='R1', wave_id='ord_1', source='REXMONDE', seller='x', sku='x'), None)
+    # 예상 맞춤가를 몰라도 쇼핑백 실제 할인이 있으면 그것으로 판정
+    assert rb.custom_price_check(94080, [m], {'sale': 117600, 'discount': 23520}) is None
+    assert '쇼핑백 할인 반영가' in (rb.custom_price_check(117600, [m], {'sale': 117600, 'discount': 23520}) or '')
+    # 쇼핑백 값이 없으면 예전 대조(맞춤가 미확인 → 막음)
+    assert '맞춤가 미확인' in (rb.custom_price_check(94080, [m], None) or '')
 
 
 def test_paid_previous_bundle_blocks_rebuy(reg, monkeypatch) -> None:

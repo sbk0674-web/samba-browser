@@ -896,12 +896,22 @@
   {
     "name": "rexmonde_bundle_cart",
     "host": "rexmonde.com",
-    "description": "렉스몬드 묶음 구매(결제 없음): mode=cart 는 쇼핑백을 비우고 여러 줄(상품·옵션·수량)을 담아 전체 주문으로 주문서까지 가서 items/cnt/total/ship_fee/methods/order_tab/lines(줄별 ok·why·name·label) 를 돌려준다. mode=read 는 열린 주문서(tab)를 다시 읽는다.",
+    "description": "렉스몬드 묶음 구매(결제 없음): mode=cart 는 쇼핑백을 비우고 여러 줄(상품·옵션·수량)을 담아 쇼핑백 탭을 열어 두고 lines(줄별 ok·why·name·label)/in_basket/basket_tab 를 돌려준다. mode=clear 는 쇼핑백 비우기만. mode=read 는 열린 주문서(tab)를 읽는다(items/cnt/total/ship_fee/methods).",
     "params": [
-      "mode — cart · read",
+      "mode — cart · clear · read",
       "lines — [{key, sku(상품번호·URL), size(옵션 글자), qty}]",
       "profile — 탭 프로필",
       "tab — read 에서 주문서 탭 id"
+    ]
+  },
+  {
+    "name": "rexmonde_basket_check",
+    "host": "rexmonde.com",
+    "description": "렉스몬드 쇼핑백 판정(결제 없음): 줄마다 즉시할인 '적용' 라디오(discount_apply_N)를 고르고 되읽은 뒤 회원 혜택 추가 금액 문구(need_more)·총 할인금액·할인가·배송비·최종 결제금액을 읽는다. go 참이고 문구 없음·할인>0·배송비 0 일 때만 'N원 결제하기'(주문서로 가는 링크)를 눌러 order_tab 을 돌려준다.",
+    "params": [
+      "tab — 쇼핑백 탭 id",
+      "profile — 탭 프로필",
+      "go — 참이면 혜택 조건이 맞을 때 주문서로 간다"
     ]
   },
   {

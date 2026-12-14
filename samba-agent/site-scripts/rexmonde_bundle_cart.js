@@ -1,4 +1,5 @@
-// 렉스몬드 묶음 장바구니(결제 없음, 2026-12-14). mode=cart 쇼핑백 비우고 여러 줄 담아 주문서까지 · read 주문서 다시 읽기(맞춤가는 rexmonde_price_read)
+// 렉스몬드 묶음 장바구니(결제 없음, 2026-12-14). mode=cart 쇼핑백 비우고 여러 줄 담아 쇼핑백 탭(basket_tab)까지 · clear 비우기만 · read 주문서 다시 읽기
+// 즉시할인·혜택 판정·주문서 가기는 rexmonde_basket_check, 맞춤가는 rexmonde_price_read
 // args.lines [{key, sku, size, qty}], profile, tab(read). 옵션 고르기는 rexmonde_product_snapshot 과 같다
 const H = 'https://www.rexmonde.com'
 const num = s => parseInt(String(s || '').replace(/[^\d]/g, ''), 10) || 0
@@ -44,6 +45,7 @@ for (let k = 0; k < 40; k++) {
   await sleep(1500); await page.waitFor(W, 8000)
 }
 if (/name=BasketPrdQty\[/.test(await tree())) return { ok: false, error: 'basket_not_empty' }
+if (mode === 'clear') return { ok: true, mode, cleared, basket_tab: bt }
 // 2) 줄마다 옵션·수량을 골라 담는다
 const res = []
 for (const ln of L) {
@@ -103,12 +105,7 @@ for (const ln of L) {
   R.ok = true
   await shut(tid)
 }
-// 3) 전체 주문 → 주문서
+// 3) 쇼핑백을 다시 열어 둔다(혜택 판정·주문서는 rexmonde_basket_check)
 await basket()
 const inBag = [...(await tree()).matchAll(/name=BasketPrdQty\[(\d+)\]/g)].length
-const go = (await lines()).filter(l => /\] (link|button) "[^"]*주문[^"]*"/.test(l))
-const ob = go.find(l => /전체/.test(l)) || go.find(l => /"주문하기"/.test(l))
-if (!ob) return { ok: false, error: 'no_order_button', lines: res, in_basket: inBag, cleared }
-await page.click(idl(ob))
-if (!(await page.waitFor(/주문\/결제\(/, 10000))) return { ok: false, error: 'no_order_form', lines: res, in_basket: inBag, cleared }
-return { ok: true, mode, lines: res, in_basket: inBag, cleared, order_tab: bt, ...(await form()) }
+return { ok: true, mode, lines: res, in_basket: inBag, cleared, basket_tab: bt }

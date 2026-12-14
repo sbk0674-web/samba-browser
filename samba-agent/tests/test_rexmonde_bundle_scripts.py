@@ -31,7 +31,7 @@ fn(JSON.parse(argsJson), page, tabs, async () => {}).then(r => console.log(JSON.
 
 
 @pytest.mark.parametrize(
-    'name', ['rexmonde_bundle_cart.js', 'rexmonde_price_read.js', 'checkout_enter_rexmonde.js']
+    'name', ['rexmonde_bundle_cart.js', 'rexmonde_basket_check.js', 'rexmonde_price_read.js', 'checkout_enter_rexmonde.js']
 )
 def test_script_syntax(name: str) -> None:
     code = (
@@ -44,7 +44,102 @@ def test_script_syntax(name: str) -> None:
 
 def test_index_lists_new_scripts() -> None:
     names = {x['name'] for x in json.loads((SCRIPTS / 'index.json').read_text(encoding='utf-8'))}
-    assert {'rexmonde_bundle_cart', 'rexmonde_price_read', 'checkout_enter_rexmonde'} <= names
+    assert {'rexmonde_bundle_cart', 'rexmonde_basket_check', 'rexmonde_price_read', 'checkout_enter_rexmonde'} <= names
+
+
+@pytest.mark.parametrize(
+    'name', ['rexmonde_bundle_cart.js', 'rexmonde_basket_check.js', 'rexmonde_price_read.js', 'checkout_enter_rexmonde.js']
+)
+def test_script_fits_app_limit(name: str) -> None:
+    """앱 저장 상한 8000자."""
+    assert len((SCRIPTS / name).read_text(encoding='utf-8')) <= 8000
+
+
+# 쇼핑백 가짜 — 줄마다 즉시할인 라디오(적용·적용 안 함), 누르면 고른 쪽이 value="on". 'N원 결제하기' 누르면 주문서로 바뀐다
+BASKET_RUNNER = r"""
+const fs = require('fs')
+const [file, argsJson, stateJson] = process.argv.slice(2)
+const src = fs.readFileSync(file, 'utf8')
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+const fn = new AsyncFunction('args', 'page', 'tabs', 'sleep', src)
+const S = JSON.parse(stateJson)
+const clicks = []
+let url = 'https://www.rexmonde.com/baskets/basket_view'
+const ids = {}
+const tree = () => {
+  const L = []
+  let n = 10
+  for (const r of S.rows) {
+    ids[++n] = { row: r, v: 'on' }; L.push(`[${n}] radio "적용" name=discount_apply_${r}${S.sel[r] === 'on' ? ' value="on"' : ''}`)
+    ids[++n] = { row: r, v: 'off' }; L.push(`[${n}] radio "적용 안 함" name=discount_apply_${r}${S.sel[r] === 'off' ? ' value="on"' : ''}`)
+  }
+  L.push(`[55] link "${S.total.toLocaleString('en-US')}원 결제하기" href=#`)
+  return L.join('\n') + '\nPAGE TEXT: ' + S.text
+}
+const page = {
+  get: async () => ({ tree: tree() }), waitFor: async () => true, url: async () => url, title: async () => '',
+  click: async id => { clicks.push(id); if (id === 55) { url = 'https://www.rexmonde.com/baskets/order_view'; return } const x = ids[id]; if (x && !S.stuck) S.sel[x.row] = x.v },
+}
+const tabs = { list: async () => [{ id: 'b1', url, active: true }], switch: async () => {}, close: async () => {} }
+fn(JSON.parse(argsJson), page, tabs, async () => {}).then(r => console.log(JSON.stringify({ r, clicks, sel: S.sel })), e => console.log(JSON.stringify({ thrown: String(e) })))
+"""
+
+SHORT = (
+    '상품 정찰가 할인가 회원 혜택 옵션별 비고 120,000 117,600 0 0 즉시할인 적용 적용 안 함 총액 117,600 '
+    '선택한 상품 (1) 할인가 117,600 총 할인금액 0 옵션별 비고 0 배송비 +4,000 최종 결제금액 121,600 121,600원 결제하기 '
+    '55,920원 이상의 상품 추가 시 회원 전용 할인 & 무료배송 혜택이 제공됩니다.'
+)
+MET = (
+    '즉시할인 적용 적용 안 함 선택한 상품 (2) 할인가 217,600 총 할인금액 43,520 옵션별 비고 0 배송비 0 '
+    '최종 결제금액 174,080 174,080원 결제하기'
+)
+
+
+def _basket(tmp_path: Path, args: dict, state: dict) -> dict:
+    runner = tmp_path / 'basket.js'
+    runner.write_text(BASKET_RUNNER, encoding='utf-8')
+    out = subprocess.run(
+        [NODE, str(runner), str(SCRIPTS / 'rexmonde_basket_check.js'), json.dumps(args), json.dumps(state, ensure_ascii=False)],
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        check=False,
+    )
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_basket_short_reads_need_more_and_does_not_go(tmp_path: Path) -> None:
+    """실기 쇼핑백 문구 — 55,920원 추가 필요·배송비 4,000·할인 0. '적용' 은 고르되 주문서로 가지 않는다."""
+    o = _basket(tmp_path, {'tab': 'b1', 'go': True}, {'rows': ['1'], 'sel': {'1': 'off'}, 'total': 121600, 'text': SHORT})
+    r = o['r']
+    assert r['ok'] is True and r['need_more'] == 55920 and r['discount'] == 0 and r['ship_fee'] == 4000
+    assert r['sale'] == 117600 and r['total'] == 121600 and r['went'] is False
+    assert o['sel'] == {'1': 'on'} and 55 not in o['clicks']
+
+
+def test_basket_met_selects_apply_and_goes_to_order_form(tmp_path: Path) -> None:
+    o = _basket(
+        tmp_path, {'tab': 'b1', 'go': True}, {'rows': ['1', '2'], 'sel': {'1': 'off', '2': 'on'}, 'total': 174080, 'text': MET}
+    )
+    r = o['r']
+    assert r['ok'] is True and r['went'] is True and r['order_tab'] == 'b1', r
+    assert r['need_more'] is None and r['discount'] == 43520 and r['ship_fee'] == 0
+    assert o['sel'] == {'1': 'on', '2': 'on'} and o['clicks'][-1] == 55
+
+
+def test_basket_apply_not_selected_stops(tmp_path: Path) -> None:
+    """'적용' 을 눌러도 안 바뀌면(되읽기 실패) 주문서로 가지 않는다."""
+    o = _basket(
+        tmp_path, {'tab': 'b1', 'go': True}, {'rows': ['1'], 'sel': {'1': 'off'}, 'stuck': True, 'total': 174080, 'text': MET}
+    )
+    assert o['r']['ok'] is False and o['r']['error'] == 'discount_not_applied'
+    assert 55 not in o['clicks']
+
+
+def test_basket_go_false_never_clicks_order(tmp_path: Path) -> None:
+    o = _basket(tmp_path, {'tab': 'b1'}, {'rows': ['1'], 'sel': {'1': 'on'}, 'total': 174080, 'text': MET})
+    assert o['r']['ok'] is True and o['r']['went'] is False and 55 not in o['clicks']
 
 
 def _checkout(tmp_path: Path, args: dict, text: str) -> dict:

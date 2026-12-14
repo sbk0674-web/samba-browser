@@ -8,12 +8,19 @@
 
 흐름
 - 구매(buyer)가 렉스몬드 주문을 받으면 단독으로 사지 않는다. 결제 전(status=pending·매입번호 없음) 렉스몬드 주문을 모두 모아
-  예상 매입액(맞춤가 × 수량) 합계가 15만원 미만이면 '묶음 대기'(FailReason.REXMONDE_WAIT → 작업 상태 waiting)로 끝낸다.
+  할인가 × 수량 합계가 15만원 미만이면 '묶음 대기'(FailReason.REXMONDE_WAIT → 작업 상태 waiting)로 끝낸다.
   대기 중에는 취소중·가격X·재고X·마진 미달 취소를 하지 않는다. 삼바 메모는 주문당 한 번.
 - 접수기(intake)가 waiting 작업을 30분마다 다시 큐에 넣는다(intake_waiting). 새 렉스몬드 주문이 들어와도 그 작업이 같은 판정을 한다.
 - 합계가 15만원 이상이면 그 작업이 대기 중인 모든 주문을 장바구니에 한꺼번에 담아 사무실로 한 번 결제한다(묶음 계획 plan).
   결제(payer)는 계획의 품목 전부를 주문서와 대조하고, 기록(recorder)은 같은 렉스몬드 주문번호를 모든 주문에 배분 원가로 적는다.
 - 대기 48시간이 지나면 슬랙에 한 번만 알린다(단독 구매·취소 안 함, 사람이 판단). 묶음에는 계속 넣는다.
+
+판정 기준(실기 2026-12-14 18:5x 쇼핑백 문구로 바꿈)
+- 맞춤가(회원 전용 할인)와 무료배송은 '어떤 금액 이상' 담아야 함께 붙는다. 그 기준은 우리 추정(15만원)과 다를 수 있다
+  (할인가 117,600원 1건 쇼핑백에 "55,920원 이상의 상품 추가 시 회원 전용 할인 & 무료배송 혜택" 문구).
+- 그래서 대기/구매 판정은 '할인가' 합계로 한다(맞춤가 합으로 15만원을 넘었다고 사러 가면 쇼핑백에서 혜택 미달이 된다).
+  문턱(FREE_SHIP_MIN)은 상수지만 최종 판정은 쇼핑백 문구다 — 문구가 보이면 결제하지 않고 쇼핑백을 비운 뒤 계속 대기(알림 없음),
+  문구가 없고 총 할인금액 > 0·배송비 0 일 때만 주문서로 간다.
 
 상태 파일(REXMONDE_BUNDLE.json, 하네스 폴더) — 대기 시작 시각·메모/알림 여부·배운 맞춤가·묶음 계획·보낼 알림. 운영 DB 가 아니다.
 """
@@ -40,7 +47,7 @@ log = logging.getLogger(__name__)
 SOURCE_ID = 'REXMONDE'
 # 소싱처 표기 — sources.yaml id 와 화면 이름 둘 다(삼바가 한글로 줄 때도 있다)
 SOURCE_NAMES = frozenset({'REXMONDE', '렉스몬드', '렉스몽드'})
-# 이 금액 이상 결제면 무료배송(미만이면 배송비 4,000원)
+# 할인가 합계가 이 금액 이상이면 사러 간다(무료배송·맞춤가 추정 문턱 — 최종 판정은 쇼핑백 문구)
 FREE_SHIP_MIN = 150_000
 SINGLE_SHIP_FEE = 4_000
 WAIT_ERROR = str(FailReason.REXMONDE_WAIT)
@@ -60,8 +67,9 @@ WAIT_MEMO = (
     '[하네스] 렉스몬드 묶음 대기 — 15만원(무료배송) 채워지면 다른 렉스몬드 주문과 함께 사무실(까대기)로 발주. '
     '대기 중 취소·가격X 처리 안 함'
 )
-# 저장 스크립트 — 장바구니·주문서(cart/read), 상품 화면 맞춤가 읽기(읽기 전용)
+# 저장 스크립트 — 장바구니(cart/clear/read), 쇼핑백 즉시할인·혜택 판정·주문서 가기, 상품 화면 맞춤가 읽기(읽기 전용)
 CART_SCRIPT = 'rexmonde_bundle_cart'
+BASKET_SCRIPT = 'rexmonde_basket_check'
 PRICE_SCRIPT = 'rexmonde_price_read'
 
 _AGENT_ROOT = Path(__file__).resolve().parents[3]
@@ -155,12 +163,13 @@ def ineligible(detail: object) -> str | None:
 
 @dataclass
 class Member:
-    """묶음 후보 주문 하나. unit 은 1개 예상 매입가(맞춤가) — 모르면 None."""
+    """묶음 후보 주문 하나. unit 은 1개 예상 매입가(맞춤가), sale 은 1개 할인가(대기/구매 판정 기준) — 모르면 None."""
 
     order: OrderRef
     unit: float | None = None
     # 예상가를 어디서 얻었는가(맞춤가·수집원가·할인가)
     basis: str = ''
+    sale: float | None = None
 
     @property
     def key(self) -> str:
@@ -169,6 +178,13 @@ class Member:
     @property
     def est(self) -> float | None:
         return None if self.unit is None else float(self.unit) * self.order.qty
+
+    @property
+    def sale_est(self) -> float | None:
+        """할인가 × 수량. 할인가를 모르면 맞춤가 예상(할인가보다 작다 — 대기 쪽으로 기운다)."""
+        if self.sale is not None:
+            return float(self.sale) * self.order.qty
+        return self.est
 
 
 def collect(wave: object, current: OrderRef, days: int = COLLECT_DAYS) -> tuple[list[Member], list[tuple[str, str]]]:
@@ -199,12 +215,16 @@ def collect(wave: object, current: OrderRef, days: int = COLLECT_DAYS) -> tuple[
 
 
 def apply_learned_prices(members: Iterable[Member], data: dict[str, dict] | None = None) -> None:
-    """상품 화면에서 배운 맞춤가가 있으면 그것을 예상가로 쓴다(삼바 원가보다 우선 — 지금 화면 값이다)."""
+    """상품 화면에서 배운 맞춤가가 있으면 그것을 예상가로 쓴다(삼바 원가보다 우선 — 지금 화면 값이다). 할인가도 함께 넣는다."""
     prices = (data or load()).get('prices', {})
     for m in members:
         got = prices.get(product_no(m.order))
-        if isinstance(got, dict) and isinstance(got.get('custom'), int | float) and got['custom'] > 0:
+        if not isinstance(got, dict):
+            continue
+        if _pos(got.get('custom')):
             m.unit, m.basis = float(got['custom']), '맞춤가(상품 화면)'
+        if _pos(got.get('sale')):
+            m.sale = float(got['sale'])
 
 
 def learn_prices(rows: Iterable[dict[str, object]]) -> None:
@@ -230,8 +250,34 @@ def _pos(v: object) -> float | None:
 
 
 def estimate_total(members: Iterable[Member]) -> float:
-    """예상 매입액 합계 — 예상가를 모르는 주문은 0 으로 친다(대기 판정이 결제 쪽으로 기울지 않게)."""
-    return float(sum(m.est or 0 for m in members))
+    """대기/구매 판정 합계 — 할인가 × 수량(할인가를 모르면 맞춤가 예상, 둘 다 모르면 0: 결제 쪽으로 기울지 않게).
+
+    맞춤가 합으로 판정하지 않는다 — 사이트 혜택 문턱은 할인가 기준으로 보인다(실기 2026-12-14 쇼핑백 문구).
+    """
+    return float(sum(m.sale_est or 0 for m in members))
+
+
+def basket_verdict(check: dict[str, object]) -> tuple[str, str]:
+    """쇼핑백 판정 결과 → ('go'|'short'|'stop', 까닭). 사이트 문구가 최종 판정이다.
+
+    short: "N원 이상의 상품 추가 시 회원 전용 할인" 문구 — 혜택 미달(쇼핑백 비우고 계속 대기, 알림 없음).
+    go: 문구 없음·총 할인금액 > 0·배송비 0 이고 주문서(order_tab)까지 갔다.
+    stop: 그 밖(라디오 못 고름·값 못 읽음·할인 0 인데 문구도 없음 등) — 결제하지 않고 대기 + 알림.
+    """
+    err = check.get('error')
+    if err:
+        return 'stop', f'쇼핑백 판정 실패({err}{": " + str(check.get("why"))[:80] if check.get("why") else ""})'
+    need = check.get('need_more')
+    if isinstance(need, int | float) and not isinstance(need, bool):
+        return 'short', f'쇼핑백 혜택 미달 — {need:,.0f}원 더 담아야 회원 전용 할인·무료배송(할인가 {check.get("sale")})'
+    disc, ship = check.get('discount'), check.get('ship_fee')
+    if not (isinstance(disc, int | float) and disc > 0):
+        return 'stop', f'쇼핑백 총 할인금액 {disc} — 회원 전용 할인 미확인'
+    if ship != 0 or isinstance(ship, bool):
+        return 'stop', f'쇼핑백 배송비 {ship} — 무료배송 미확인'
+    if not check.get('went') or not check.get('order_tab'):
+        return 'stop', '쇼핑백 혜택은 맞는데 주문서로 못 갔다'
+    return 'go', f'쇼핑백 할인 {disc:,.0f}원·배송비 0'
 
 
 # ---------------------------------------------------------------------------
@@ -405,6 +451,18 @@ def allocate(total: int, weights: list[float]) -> list[int]:
     out = [round(total * max(0.0, w) / s) for w in weights[:-1]]
     out.append(int(total) - sum(out))
     return out
+
+
+def custom_price_check(goods: float, members: list[Member], basket: dict[str, object] | None) -> str | None:
+    """맞춤가 반영 확인 — 쇼핑백의 실제 할인(할인가 합 − 총 할인금액)을 읽었으면 그것을 근거로, 아니면 예상 맞춤가 합으로."""
+    sale = _pos((basket or {}).get('sale'))
+    disc = _pos((basket or {}).get('discount'))
+    if sale and disc:
+        expected = sale - disc
+        if goods > expected + PRICE_TOLERANCE:
+            return f'맞춤가 미반영 — 주문서 금액 {goods:,.0f}원 > 쇼핑백 할인 반영가 {expected:,.0f}원(할인가 {sale:,.0f} − 할인 {disc:,.0f})'
+        return None
+    return custom_price_problem(goods, members)
 
 
 def custom_price_problem(goods: float, members: list[Member]) -> str | None:

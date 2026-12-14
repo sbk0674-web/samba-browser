@@ -6305,10 +6305,11 @@ try {
             raise rb.wait_failure(blocked)
         rb.apply_learned_prices(members)
         account: str | None = None
-        if any(m.unit is None for m in members):
-            # 예상가를 모르는 주문 — 상품 화면에서 맞춤가를 한 번 읽어 배운다(장바구니·주문서는 열지 않는다)
+        unknown = [m for m in members if m.unit is None or m.sale is None]
+        if unknown:
+            # 할인가(판정 기준)·맞춤가를 모르는 주문 — 상품 화면에서 한 번 읽어 배운다(장바구니·주문서는 열지 않는다)
             account = self._rexmonde_login(a)
-            self._rexmonde_learn_prices([m for m in members if m.unit is None], account)
+            self._rexmonde_learn_prices(unknown, account)
             rb.apply_learned_prices(members)
             prices = rb.load()['prices']
             for m in members:
@@ -6320,14 +6321,17 @@ try {
         self.note(
             '묶음 판정',
             mask_text(
-                f'결제 전 렉스몬드 {len(members)}건 예상 {total:,.0f}원(기준 {rb.FREE_SHIP_MIN:,}원) — '
-                + ', '.join(f'{m.order.order_no} {m.est or 0:,.0f}({m.basis or "예상가 없음"})' for m in members)
+                f'결제 전 렉스몬드 {len(members)}건 할인가 합계 {total:,.0f}원(기준 {rb.FREE_SHIP_MIN:,}원, 최종은 쇼핑백 문구) — '
+                + ', '.join(
+                    f'{m.order.order_no} 할인가 {m.sale_est or 0:,.0f}·예상 {m.est or 0:,.0f}({m.basis or "예상가 없음"})'
+                    for m in members
+                )
             )[:600],
         )
         rb.mark_waiting(members, getattr(wave, 'add_memo', None))
         if total < rb.FREE_SHIP_MIN:
             raise rb.wait_failure(
-                f'예상 합계 {total:,.0f}원 < {rb.FREE_SHIP_MIN:,}원({len(members)}건) — 결제하지 않고 모은다'
+                f'할인가 합계 {total:,.0f}원 < {rb.FREE_SHIP_MIN:,}원({len(members)}건) — 결제하지 않고 모은다'
             )
         return self._rexmonde_bundle_buy(a, members, account or self._rexmonde_login(a))
 
@@ -6412,21 +6416,46 @@ try {
             )
             members = [m for m in members if m not in bad]
             if rb.estimate_total(members) < rb.FREE_SHIP_MIN:
-                raise rb.wait_failure('못 담은 주문을 빼니 15만원 미만 — 결제하지 않음')
+                raise rb.wait_failure('못 담은 주문을 빼니 할인가 합계 15만원 미만 — 결제하지 않음')
         if not any(m.key == a.order.wave_key for m in members):  # type: ignore[attr-defined]
             raise rb.wait_failure('이 주문을 장바구니에 못 담았다 — 결제하지 않음')
-        if cart.get('error') or not cart.get('order_tab'):
+        if cart.get('error') or not cart.get('basket_tab'):
             raise self._rexmonde_bundle_stop(
                 f'cart:{cart.get("error")}',
-                f'묶음 주문서를 못 열었다({cart.get("error")}: {str(cart.get("note") or "")[:120]})',
+                f'묶음 쇼핑백을 못 만들었다({cart.get("error")}: {str(cart.get("note") or "")[:120]})',
                 members,
             )
+        # 쇼핑백 판정 — 줄마다 즉시할인 '적용' 을 고르고 되읽은 뒤 회원 혜택 문구·할인·배송비를 본다(사이트 문구가 최종 판정)
+        basket = self.json_tool(
+            'run_script',
+            name=rb.BASKET_SCRIPT,
+            args=json.dumps({'tab': str(cart['basket_tab']), 'profile': account, 'go': True}, ensure_ascii=False),
+        )
+        verdict, why = rb.basket_verdict(basket)
+        self.note('쇼핑백 판정', mask_text(f'{verdict} — {why}')[:300])
+        if verdict == 'short':
+            # 혜택 미달은 정상 대기 — 결제하지 않고 쇼핑백을 비운다(알림·메모 없음, 모자란 금액은 이 노트·작업 사유에만)
+            cleared = self.json_tool(
+                'run_script',
+                name=rb.CART_SCRIPT,
+                args=json.dumps({'mode': 'clear', 'profile': account}, ensure_ascii=False),
+            )
+            if not cleared.get('ok'):
+                self.note('쇼핑백 비우기', f'실패({cleared.get("error")}) — 다음 담기 때 다시 비운다')
+            raise rb.wait_failure(f'{why} — 결제하지 않고 모은다')
+        if verdict != 'go':
+            raise self._rexmonde_bundle_stop(f'basket:{why[:60]}', why, members)
         ok_lines = [status[m.key] for m in members]  # type: ignore[attr-defined]
-        problem = rb.match_form(ok_lines, list(cart.get('items') or []), int(cart.get('cnt') or 0))
+        order_tab = str(basket['order_tab'])
+        form0 = self.json_tool(
+            'run_script',
+            name=rb.CART_SCRIPT,
+            args=json.dumps({'mode': 'read', 'tab': order_tab, 'profile': account}, ensure_ascii=False),
+        )
+        problem = rb.match_form(ok_lines, list(form0.get('items') or []), int(form0.get('cnt') or 0))
         if problem:
             raise self._rexmonde_bundle_stop('form:' + problem[:60], f'주문서 불일치 — {problem}', members)
-        order_tab = str(cart['order_tab'])
-        snap: dict[str, object] = {'order_tab': order_tab, 'methods': cart.get('methods') or []}
+        snap: dict[str, object] = {'order_tab': order_tab, 'methods': form0.get('methods') or []}
         self._bundle_kkadaegi = True
         try:
             self._set_shipping(a, snap, account)
@@ -6435,7 +6464,7 @@ try {
                 name=rb.CART_SCRIPT,
                 args=json.dumps({'mode': 'read', 'tab': order_tab, 'profile': account}, ensure_ascii=False),
             )
-            return self._rexmonde_bundle_result(a, members, ok_lines, form, account, order_tab)
+            return self._rexmonde_bundle_result(a, members, ok_lines, form, account, order_tab, basket)
         finally:
             self._bundle_kkadaegi = False
 
@@ -6447,8 +6476,12 @@ try {
         form: dict[str, object],
         account: str,
         order_tab: str,
+        basket: dict[str, object] | None = None,
     ) -> AgentResult:
-        """배송지 반영 뒤 주문서 값으로 결제 조건을 확인하고 원가를 배분해 결제 단계로 넘긴다."""
+        """배송지 반영 뒤 주문서 값으로 결제 조건을 확인하고 원가를 배분해 결제 단계로 넘긴다.
+
+        결제액 문턱(15만원)은 여기서 보지 않는다 — 회원 할인 뒤 결제액은 문턱보다 작을 수 있고, 혜택 여부는 쇼핑백 문구로 이미 판정했다.
+        """
         from samba_agent.ops import rexmonde_bundle as rb
 
         problem = rb.match_form(ok_lines, list(form.get('items') or []), int(form.get('cnt') or 0))
@@ -6457,12 +6490,13 @@ try {
         total = int(_as_float(form.get('total')))
         ship = form.get('ship_fee')
         sig = f'{",".join(sorted(m.key for m in members))}:{total}'  # type: ignore[attr-defined]
-        if total < rb.FREE_SHIP_MIN:
-            raise self._rexmonde_bundle_stop(f'under:{sig}', f'주문서 결제액 {total:,}원 < {rb.FREE_SHIP_MIN:,}원', members)
+        if total <= 0:
+            raise self._rexmonde_bundle_stop(f'total:{sig}', f'주문서 결제액을 못 읽었다({form.get("total")})', members)
         if not isinstance(ship, int | float) or isinstance(ship, bool) or ship != 0:
             raise self._rexmonde_bundle_stop(f'ship:{sig}', f'무료배송 미확인(주문서 배송비 {ship})', members)
         goods = _as_float(form.get('goods')) or float(total)
-        custom = rb.custom_price_problem(goods, members)  # type: ignore[arg-type]
+        # 쇼핑백에서 읽은 실제 할인을 우선 근거로 쓴다(없으면 예상 맞춤가 합계)
+        custom = rb.custom_price_check(goods, members, basket)  # type: ignore[arg-type]
         if custom:
             discount = str(form.get('discount_text') or '')[:200]
             raise self._rexmonde_bundle_stop(
