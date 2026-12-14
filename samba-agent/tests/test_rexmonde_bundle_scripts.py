@@ -55,7 +55,8 @@ def test_script_fits_app_limit(name: str) -> None:
     assert len((SCRIPTS / name).read_text(encoding='utf-8')) <= 8000
 
 
-# 쇼핑백 가짜 — 줄마다 즉시할인 라디오(적용·적용 안 함), 누르면 고른 쪽이 value="on". 'N원 결제하기' 누르면 주문서로 바뀐다
+# 쇼핑백 가짜 — 실기 트리 모양: 줄마다 따옴표 이름 없는 즉시할인 라디오 둘(value 는 고정, on=적용·off=적용 안 함).
+# 'N원 결제하기' 누르면 주문서로 바뀐다
 BASKET_RUNNER = r"""
 const fs = require('fs')
 const [file, argsJson, stateJson] = process.argv.slice(2)
@@ -70,8 +71,9 @@ const tree = () => {
   const L = []
   let n = 10
   for (const r of S.rows) {
-    ids[++n] = { row: r, v: 'on' }; L.push(`[${n}] radio "적용" name=discount_apply_${r}${S.sel[r] === 'on' ? ' value="on"' : ''}`)
-    ids[++n] = { row: r, v: 'off' }; L.push(`[${n}] radio "적용 안 함" name=discount_apply_${r}${S.sel[r] === 'off' ? ' value="on"' : ''}`)
+    ids[++n] = { row: r, v: 'on' }; L.push(`[${n}] radio name=discount_apply_${r} value="on"`)
+    ids[++n] = { row: r, v: 'off' }; L.push(`[${n}] radio name=discount_apply_${r} value="off"`)
+    L.push(`[${++n}] label "적용 안 함"`)
   }
   L.push(`[55] link "${S.total.toLocaleString('en-US')}원 결제하기" href=#`)
   return L.join('\n') + '\nPAGE TEXT: ' + S.text
@@ -128,12 +130,11 @@ def test_basket_met_selects_apply_and_goes_to_order_form(tmp_path: Path) -> None
     assert o['sel'] == {'1': 'on', '2': 'on'} and o['clicks'][-1] == 55
 
 
-def test_basket_apply_not_selected_stops(tmp_path: Path) -> None:
-    """'적용' 을 눌러도 안 바뀌면(되읽기 실패) 주문서로 가지 않는다."""
-    o = _basket(
-        tmp_path, {'tab': 'b1', 'go': True}, {'rows': ['1'], 'sel': {'1': 'off'}, 'stuck': True, 'total': 174080, 'text': MET}
-    )
-    assert o['r']['ok'] is False and o['r']['error'] == 'discount_not_applied'
+def test_basket_zero_discount_without_need_more_stops(tmp_path: Path) -> None:
+    """추가 금액 문구가 없는데 총 할인금액이 0 이면 적용 실패로 보고 주문서로 가지 않는다."""
+    text = MET.replace('총 할인금액 43,520', '총 할인금액 0')
+    o = _basket(tmp_path, {'tab': 'b1', 'go': True}, {'rows': ['1'], 'sel': {'1': 'off'}, 'total': 174080, 'text': text})
+    assert o['r']['ok'] is False and o['r']['error'] == 'discount_not_applied', o
     assert 55 not in o['clicks']
 
 
