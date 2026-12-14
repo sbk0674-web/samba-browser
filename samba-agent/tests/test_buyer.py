@@ -3325,6 +3325,22 @@ def test_사이트가_쿠폰_불가라고_알린_계정은_AI_지적으로_다�
     assert list(flags) == ['a']
 
 
+@pytest.mark.parametrize(('left', 'rechecked'), [(100.0, []), (900.0, ['a', 'b']), (None, ['a', 'b'])])
+def test_남은_시간이_모자라면_견적을_다시_확인하지_않는다(reg, monkeypatch, left, rechecked):
+    # 실기 2026-12-14 20261214104243919: ABC 6계정이 모두 '쿠폰 받았는데 0원'으로 지적돼 6번 다시 견적하다
+    # 작업 시간 상한(20분)을 넘겼다 — 다시 확인은 덤이라 남은 시간이 모자라면 첫 견적으로 산다
+    buyer = agent(reg, lambda *_a, **_k: None)
+    calls = []
+    quotes = [('a', {'cost': 44600}), ('b', {'cost': 44600})]
+    monkeypatch.setattr('samba_agent.agents.buyer.job_time_left', lambda: left)
+    monkeypatch.setattr(buyer, '_quote_flags', lambda *_a, **k: {} if k else {'a': 'AI', 'b': 'AI'})
+    monkeypatch.setattr(buyer, '_quote', lambda _a, acc: calls.append(acc) or {'cost': 39900})
+    monkeypatch.setattr(buyer, 'note', lambda *_: None)
+    out = buyer._audit_quotes(assignment(reg), quotes)
+    assert calls == rechecked
+    assert [acc for acc, _ in out] == ['a', 'b']
+
+
 @respx.mock
 def test_결제수단_후보가_하나면_모델에게_묻지_않는다(reg):
     """렉스몬드처럼 견적 없이 후보가 하나만 남으면 그 수단으로 산다 — 모델 '판단 불가' 정지(실기 2026-12-14) 방지."""

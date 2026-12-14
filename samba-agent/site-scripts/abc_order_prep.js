@@ -21,18 +21,8 @@ const w = words(exp.name), n = w.filter(x => hay.includes(x.toLowerCase())).leng
 return !w.length || n >= Math.max(Math.min(2, w.length), w.length * 0.6)
 }
 const text = async sel => ((await page.get(sel ? { selector: sel } : {})).tree.split('PAGE TEXT:')[1] || '').replace(/\s+/g, ' ')
-const popText = async () => (await text('#tabPopupCoupon1')).slice(0, 200)
 const cbs = async () => lines(await page.get({ selector: '#tabPopupCoupon1', interactive: true }))
 const waitCb = async ms => { for (const end = Date.now() + ms; Date.now() < end; await sleep(200)) { await focus(); if ((await cbs()).some(l => /\] combobox/.test(l))) return true } return false }
-async function korName() {
-let t = await popText()
-if (t.trim() || !(exp.name || exp.option)) return t
-const b = await page.idOf('쿠폰적용')
-if (b < 0) return ''
-await page.click(b)
-for (let i = 0; i < 20 && !(t = await popText()).trim(); i++) await sleep(200)
-return t
-}
 let seen = 0, tabId = null
 const hit = []
 for (const t of ((await tabs.list()) || []).filter(t => isOrderUrl(t.url) && (!oTab || t.id === oTab))) {
@@ -40,7 +30,7 @@ await tabs.switch(t.id)
 if (profile && valOf(lines(await page.get({ selector: 'input[name=buyerEmailAddrText]' }))[0]).toLowerCase().split('@')[0] !== profile) continue
 seen++
 const p = productOf(await text())
-if (matches(p, await korName())) hit.push({ id: t.id, product: p })
+if (matches(p, await text('#tabPopupCoupon1'))) hit.push({ id: t.id, product: p })
 }
 if (hit.length !== 1) return { ok: false, note: hit.length ? `탭 ${hit.length}개(${profile})` : seen ? 'form mismatch' : `주문서 탭 없음(${profile})` }
 tabId = hit[0].id
@@ -77,12 +67,20 @@ if (!c || !(await clickId(parseInt(c.slice(1))))) return false
 for (let k = 0; k < 15; k++) { if ((await opts()).length) return true; await sleep(150) }
 return false
 }
+// 숨은 탭(화면 0)은 진짜 클릭 불가 → 합성 클릭. 첫 클릭은 활성 항목을 다시 골라 사본을 차례로 누른다
+const dom = async (ls, label, n) => {
+for (const l of ls) {
+await page.click(parseInt(l.slice(1))); await sleep(400)
+if ((await text('#tabPopupCoupon1')).includes(`${LABEL[n]} ${label}`)) return true
+}
+return false
+}
 // 같은 쿠폰 사본 최대 2개까지 앞에서부터. 해당 칸 금액이 생겨야 성공
 const pick = async (label, n) => {
-const ls = (await opts()).filter(x => x.includes(`"${label}"`)).slice(0, 2)
+const ls = (await opts()).filter(x => x.includes(`"${label}"`))
 if (!ls.length) return false
-for (const l of ls) {
-await focus(); await page.clickNative(parseInt(l.slice(1)))
+for (const l of ls.slice(0, 2)) {
+await focus(); if (/fail|not/.test(await page.clickNative(parseInt(l.slice(1))))) return dom(ls, label, n)
 if (label === '적용안함') { await sleep(300); return true }
 for (let k = 0; k < 6; k++) {
 await sleep(250)

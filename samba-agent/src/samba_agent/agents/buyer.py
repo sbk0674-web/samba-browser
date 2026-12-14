@@ -21,6 +21,7 @@ from samba_agent.agents.base import (
     AgentBase,
     AgentFailure,
     Decision,
+    job_time_left,
     run_agent,
     split_page_dialogs,
 )
@@ -2057,6 +2058,8 @@ def own_snapshot_problem(snap: dict[str, object]) -> str | None:
 # 실기 2026-10-01 노스페이스 비니: 나의 할인가 27,590 인데 주문서 쿠폰 0원 37,440 으로 결제됐다(9/28~ 83건 의심)
 COUPON_GAP_MIN_WON = 3000
 COUPON_GAP_RATE = 0.05
+# 견적 다시 확인은 덤이다 — 작업 시간이 이만큼 남지 않으면 건너뛰고 배송지·결제 단계에 시간을 남긴다
+AUDIT_RESERVE_S = 7 * 60
 
 
 # 계정마다 다른 건 쿠폰뿐이고 상품 화면 '나의 할인가'가 쿠폰을 반영한다(사용자 2026-11-03) — 계정 전부의 주문서를
@@ -5126,6 +5129,11 @@ try {
         for account, snap in quotes:
             if account not in flagged:
                 out.append((account, snap))
+                continue
+            left = job_time_left()
+            if left is not None and left < AUDIT_RESERVE_S:
+                # 빼 두었다가, 다시 확인한 계정이 하나도 없으면 아래 `out or quotes` 가 첫 견적을 그대로 쓴다
+                self.note('견적 검증', f'{account}: 남은 시간 {left:.0f}초 — 다시 확인하지 않는다')
                 continue
             low = min(_as_float(o.get('cost')) for acc, o in quotes if acc != account)
             self._expect_cost = {**getattr(self, '_expect_cost', {}), account: low}
