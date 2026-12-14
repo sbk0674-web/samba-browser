@@ -8,7 +8,8 @@ from samba_agent.failures import FailReason
 from samba_agent.ops.masking import mask_value
 
 Stage = Literal['buy', 'pay', 'record', 'verify', 'done']
-Outcome = Literal['done', 'failed', 'needs_ai', 'cancelled']
+# waiting — 실패가 아닌 대기(렉스몬드 묶음 대기). 접수기가 때가 되면 다시 큐에 넣는다
+Outcome = Literal['done', 'failed', 'needs_ai', 'cancelled', 'waiting']
 
 # 애초에 state/체크포인트/승인 요약에 담기면 안 되는 키 — 있으면 저장을 거부한다
 # 단어 경계로 본다 — 'pin' 을 부분 문자열로 찾으면 'shipping_set' 이 걸려 정상 구매 결과가 거부됐다(실기)

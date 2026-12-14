@@ -37,11 +37,13 @@ def _stop(state: RunState, name: str, result: AgentResult) -> RunState:
     results = {**state.get('results', {}), name: sanitize_result(result)}
     # 불변조건: status != 'ok' 인 AgentResult 는 fail_reason 이 반드시 있다
     # (AgentResult._check_fail_reason 모델 검증기가 보장한다). None 폴백은 필요 없다.
+    # 렉스몬드 묶음 대기는 실패가 아니다 — 'waiting' 으로 끝내 AI 수리·자동 취소·needs_ai 보고에 타지 않게 한다
+    waiting = result.fail_reason is FailReason.REXMONDE_WAIT
     return {
         **state,
         'results': results,
         'stage': 'done',
-        'outcome': 'needs_ai',
+        'outcome': 'waiting' if waiting else 'needs_ai',
         'fail_reason': result.fail_reason,
     }
 

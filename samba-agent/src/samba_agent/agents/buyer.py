@@ -36,7 +36,7 @@ from samba_agent.failures import FailReason
 from samba_agent.ops.masking import mask_text
 from samba_agent.profiles import profile_of, same_profile
 from samba_agent.sources import Source, default_sources
-from samba_agent.supervisor.policy import is_poison_seller
+from samba_agent.supervisor.policy import is_poison_seller, margin_ok
 from samba_agent.wave.client import WaveError
 
 logger = logging.getLogger(__name__)
@@ -2775,7 +2775,13 @@ class BuyerAgent(AgentBase):
                 self.note('배송 종류', mask_text(f'{e.reason} — 직배 주문서로 다시 연다'))
                 return self._buy(assignment)
 
-        return run_agent(attempt, lambda: self.evidence, self.failure_shot(assignment))
+        shot = self.failure_shot(assignment)
+
+        def shot_unless_waiting(reason: str) -> list[str]:
+            # 렉스몬드 묶음 대기는 실패가 아니다 — 30분마다 화면을 찍어 쌓지 않는다
+            return [] if reason.startswith('렉스몬드 묶음 대기') else shot(reason)
+
+        return run_agent(attempt, lambda: self.evidence, shot_unless_waiting)
 
     def tool(self, name: str, /, **args: object) -> str:
         """dry_run 이면 부수효과 도구는 허용 목록에 있어도 아예 부르지 않는다(불변조건)."""
@@ -5826,6 +5832,13 @@ try {
                 FailReason.UNKNOWN,
             )
         self._coupon_gap_off = False
+        if source_of(self.spec.name).id == 'REXMONDE':
+            # 렉스몬드는 단독으로 사지 않는다 — 15만원(무료배송)을 채울 때까지 모았다가 사무실로 묶어 산다(김성준 2026-12-14).
+            # 단독 경로의 마진 미달 자동 취소도 여기서 막힌다(대기는 실패가 아니다)
+            self._ship_key = ''
+            self._ship_resolved = ''
+            self._ship_districts = []
+            return self._rexmonde_bundle(a)
         self._already_bought(a)
         # 결제 직전 주소 대조 열쇠 — 앞 주문 것이 남아 이 주문을 엉뚱하게 통과·차단하지 않게 매번 비운다
         self._ship_key = ''
@@ -6259,6 +6272,296 @@ try {
             evidence=tuple(self.evidence),
         )
 
+    # ------------------------------------------------------------------
+    # 렉스몬드 묶음 구매(ops/rexmonde_bundle.py) — 김성준 2026-12-14
+    # ------------------------------------------------------------------
+
+    # 삼바웨이브 클라이언트(미이행 목록·주문 상세·메모). factory 가 꽂는다 — 없으면 묶음 판정을 못 해 대기로 둔다
+    wave_client: object | None = None
+
+    def _rexmonde_bundle(self, a: Assignment) -> AgentResult:
+        """렉스몬드 주문 — 결제 전 렉스몬드 주문을 모두 모아 예상 합계가 15만원 미만이면 대기, 이상이면 묶어 산다.
+
+        대기는 AgentFailure(REXMONDE_WAIT) 로 끝난다 — 감독자가 작업을 'waiting' 으로 닫고, 취소·가격X·AI 수리를 하지 않는다.
+        """
+        from samba_agent.ops import rexmonde_bundle as rb
+
+        wave = self.wave_client
+        if wave is None:
+            raise rb.wait_failure('삼바 클라이언트가 없어 묶음 판정을 못 함(결제 안 함)')
+        try:
+            members, dropped = rb.collect(wave, a.order)
+        except WaveError as e:
+            raise rb.wait_failure(mask_text(f'삼바 조회 실패 — 다음 판정 때 다시({e})')[:200]) from e
+        if dropped:
+            self.note('묶음 제외', mask_text('; '.join(f'{n} {w}' for n, w in dropped))[:300])
+        if not any(m.key == a.order.wave_key for m in members):
+            why = next((w for n, w in dropped if n == a.order.order_no), '결제 전 아님')
+            raise rb.wait_failure(f'이 주문은 묶음 대상이 아니다({why}) — 결제하지 않음')
+        blocked = rb.inflight_block(members)
+        if blocked:
+            rb.queue_alert(f'inflight:{blocked[:80]}', f'렉스몬드 묶음 멈춤 — {blocked}')
+            rb.mark_waiting(members, getattr(wave, 'add_memo', None))
+            raise rb.wait_failure(blocked)
+        rb.apply_learned_prices(members)
+        account: str | None = None
+        if any(m.unit is None for m in members):
+            # 예상가를 모르는 주문 — 상품 화면에서 맞춤가를 한 번 읽어 배운다(장바구니·주문서는 열지 않는다)
+            account = self._rexmonde_login(a)
+            self._rexmonde_learn_prices([m for m in members if m.unit is None], account)
+            rb.apply_learned_prices(members)
+            prices = rb.load()['prices']
+            for m in members:
+                sale = (prices.get(rb.product_no(m.order)) or {}).get('sale')
+                if m.unit is None and isinstance(sale, int | float) and sale > 0:
+                    # 맞춤가를 못 읽었으면 할인가로 대기 판정만 한다 — 결제 직전 맞춤가 대조가 이 줄을 '미확인'으로 막는다
+                    m.unit, m.basis = float(sale), '할인가(맞춤가 못 읽음)'
+        total = rb.estimate_total(members)
+        self.note(
+            '묶음 판정',
+            mask_text(
+                f'결제 전 렉스몬드 {len(members)}건 예상 {total:,.0f}원(기준 {rb.FREE_SHIP_MIN:,}원) — '
+                + ', '.join(f'{m.order.order_no} {m.est or 0:,.0f}({m.basis or "예상가 없음"})' for m in members)
+            )[:600],
+        )
+        rb.mark_waiting(members, getattr(wave, 'add_memo', None))
+        if total < rb.FREE_SHIP_MIN:
+            raise rb.wait_failure(
+                f'예상 합계 {total:,.0f}원 < {rb.FREE_SHIP_MIN:,}원({len(members)}건) — 결제하지 않고 모은다'
+            )
+        return self._rexmonde_bundle_buy(a, members, account or self._rexmonde_login(a))
+
+    def _rexmonde_login(self, a: Assignment) -> str:
+        """렉스몬드 구매 계정(키마스터 첫 계정)으로 로그인한다."""
+        accounts = self._candidate_accounts(a)
+        if not accounts:
+            raise AgentFailure('needs_ai', '렉스몬드 구매 계정이 없다(키마스터)', FailReason.PERMISSION_DENIED)
+        account = accounts[0]
+        self._login_as(account)
+        self.note('계정 선택', f'{account} — 렉스몬드 묶음 구매 계정')
+        return account
+
+    def _rexmonde_learn_prices(self, members: list[object], account: str) -> None:
+        """상품 화면의 맞춤가·할인가를 읽어 상태 파일에 배운다(결제 없음·장바구니 안 건드림)."""
+        from samba_agent.ops import rexmonde_bundle as rb
+
+        lines = [
+            {'key': m.key, 'sku': rb.product_no(m.order) or (m.order.product_url or '')}  # type: ignore[attr-defined]
+            for m in members
+        ]
+        out = self.json_tool(
+            'run_script',
+            name=rb.PRICE_SCRIPT,
+            args=json.dumps({'lines': lines, 'profile': account}, ensure_ascii=False),
+        )
+        if out.get('error') == 'login_required':
+            raise AgentFailure('needs_ai', '렉스몬드 로그인 필요(맞춤가 읽기)', FailReason.PERMISSION_DENIED)
+        rows = [r for r in out.get('prices') or [] if isinstance(r, dict)]
+        rb.learn_prices(rows)
+        self.note(
+            '맞춤가 읽기',
+            ', '.join(f'{r.get("product_no")} 맞춤가 {r.get("custom")} 할인가 {r.get("sale")}' for r in rows)[:300],
+        )
+
+    def _rexmonde_bundle_stop(self, sig: str, why: str, members: list[object]) -> AgentFailure:
+        """묶음 결제를 멈춘다 — 주문들은 계속 대기(취소 금지), 슬랙에 한 번 알린다."""
+        from samba_agent.ops import rexmonde_bundle as rb
+
+        nos = ', '.join(m.order.order_no for m in members)  # type: ignore[attr-defined]
+        rb.queue_alert(sig, mask_text(f'렉스몬드 묶음 결제 보류 — {why} · 대상 {nos} · 대기 유지(취소 안 함)')[:1200])
+        return rb.wait_failure(f'묶음 결제 보류: {why}')
+
+    def _rexmonde_bundle_buy(self, a: Assignment, members: list[object], account: str) -> AgentResult:
+        """대기 중인 렉스몬드 주문을 장바구니에 한꺼번에 담아 사무실 배송 주문서까지 만들고, 금액·맞춤가·마진을 확인한다.
+
+        결제는 결제 단계가 한 번 한다(카카오페이 고정). 하나라도 안 맞으면 결제하지 않고 대기 + 알림.
+        """
+        from samba_agent.ops import rexmonde_bundle as rb
+
+        lines = [
+            {
+                'key': m.key,  # type: ignore[attr-defined]
+                'sku': rb.product_no(m.order) or (m.order.product_url or ''),  # type: ignore[attr-defined]
+                'size': m.order.option or '',  # type: ignore[attr-defined]
+                'qty': m.order.qty,  # type: ignore[attr-defined]
+            }
+            for m in members
+        ]
+        self.step('렉스몬드 묶음: 장바구니 담기·주문서')
+        self._close_order_tabs(account)
+        cart = self.json_tool(
+            'run_script',
+            name=rb.CART_SCRIPT,
+            args=json.dumps({'mode': 'cart', 'lines': lines, 'profile': account}, ensure_ascii=False),
+        )
+        if cart.get('error') == 'login_required':
+            raise AgentFailure('needs_ai', '렉스몬드 로그인 필요(묶음 장바구니)', FailReason.PERMISSION_DENIED)
+        status = {str(x.get('key')): x for x in cart.get('lines') or [] if isinstance(x, dict)}
+        bad = [m for m in members if not status.get(m.key, {}).get('ok')]  # type: ignore[attr-defined]
+        if bad:
+            # 못 담은 줄(품절·옵션 없음) — 취소하지 않는다. 묶음에서 빼고 사람에게 알린다
+            rb.queue_alert(
+                'cart_line:' + ','.join(sorted(m.key for m in bad)),  # type: ignore[attr-defined]
+                mask_text(
+                    '렉스몬드 묶음 — 장바구니에 못 담은 주문(취소 안 함, 사람 확인): '
+                    + '; '.join(
+                        f'{m.order.order_no} {status.get(m.key, {}).get("why") or "결과 없음"}'  # type: ignore[attr-defined]
+                        for m in bad
+                    )
+                )[:1200],
+            )
+            members = [m for m in members if m not in bad]
+            if rb.estimate_total(members) < rb.FREE_SHIP_MIN:
+                raise rb.wait_failure('못 담은 주문을 빼니 15만원 미만 — 결제하지 않음')
+        if not any(m.key == a.order.wave_key for m in members):  # type: ignore[attr-defined]
+            raise rb.wait_failure('이 주문을 장바구니에 못 담았다 — 결제하지 않음')
+        if cart.get('error') or not cart.get('order_tab'):
+            raise self._rexmonde_bundle_stop(
+                f'cart:{cart.get("error")}',
+                f'묶음 주문서를 못 열었다({cart.get("error")}: {str(cart.get("note") or "")[:120]})',
+                members,
+            )
+        ok_lines = [status[m.key] for m in members]  # type: ignore[attr-defined]
+        problem = rb.match_form(ok_lines, list(cart.get('items') or []), int(cart.get('cnt') or 0))
+        if problem:
+            raise self._rexmonde_bundle_stop('form:' + problem[:60], f'주문서 불일치 — {problem}', members)
+        order_tab = str(cart['order_tab'])
+        snap: dict[str, object] = {'order_tab': order_tab, 'methods': cart.get('methods') or []}
+        self._bundle_kkadaegi = True
+        try:
+            self._set_shipping(a, snap, account)
+            form = self.json_tool(
+                'run_script',
+                name=rb.CART_SCRIPT,
+                args=json.dumps({'mode': 'read', 'tab': order_tab, 'profile': account}, ensure_ascii=False),
+            )
+            return self._rexmonde_bundle_result(a, members, ok_lines, form, account, order_tab)
+        finally:
+            self._bundle_kkadaegi = False
+
+    def _rexmonde_bundle_result(
+        self,
+        a: Assignment,
+        members: list[object],
+        ok_lines: list[dict[str, object]],
+        form: dict[str, object],
+        account: str,
+        order_tab: str,
+    ) -> AgentResult:
+        """배송지 반영 뒤 주문서 값으로 결제 조건을 확인하고 원가를 배분해 결제 단계로 넘긴다."""
+        from samba_agent.ops import rexmonde_bundle as rb
+
+        problem = rb.match_form(ok_lines, list(form.get('items') or []), int(form.get('cnt') or 0))
+        if problem:
+            raise self._rexmonde_bundle_stop('form2:' + problem[:60], f'배송지 반영 뒤 주문서 불일치 — {problem}', members)
+        total = int(_as_float(form.get('total')))
+        ship = form.get('ship_fee')
+        sig = f'{",".join(sorted(m.key for m in members))}:{total}'  # type: ignore[attr-defined]
+        if total < rb.FREE_SHIP_MIN:
+            raise self._rexmonde_bundle_stop(f'under:{sig}', f'주문서 결제액 {total:,}원 < {rb.FREE_SHIP_MIN:,}원', members)
+        if not isinstance(ship, int | float) or isinstance(ship, bool) or ship != 0:
+            raise self._rexmonde_bundle_stop(f'ship:{sig}', f'무료배송 미확인(주문서 배송비 {ship})', members)
+        goods = _as_float(form.get('goods')) or float(total)
+        custom = rb.custom_price_problem(goods, members)  # type: ignore[arg-type]
+        if custom:
+            discount = str(form.get('discount_text') or '')[:200]
+            raise self._rexmonde_bundle_stop(
+                f'custom:{sig}', f'{custom}' + (f' · 주문서 할인 칸: {discount}' if discount else ''), members
+            )
+        # 품목별 결제액 비율로 배분 — 주문서에서 줄 금액을 못 읽으면 예상 맞춤가 비율
+        amounts = {str(k): _as_float(v) for k, v in dict(form.get('line_amounts') or {}).items()}
+        weights = [
+            amounts.get(m.key) or float(m.est or 0)  # type: ignore[attr-defined]
+            for m in members
+        ]
+        # 지금 작업 주문을 맨 앞에 두지 않는다 — 끝전은 마지막 줄(계획 순서 그대로)
+        allocs = rb.allocate(total, weights)
+        rows: list[dict[str, object]] = []
+        bad: list[str] = []
+        sum_base = sum_cost = 0.0
+        for m, alloc in zip(members, allocs, strict=True):
+            order: OrderRef = m.order  # type: ignore[attr-defined]
+            fee = margin_shipping_fee_for(order, 'kkadaegi')
+            pct = self._margin(order, alloc + fee, 0.0)
+            won = margin_won_of(order, alloc + fee)
+            base = order.revenue if order.revenue > 0 else order.sale_price
+            sum_base += base
+            sum_cost += alloc + fee
+            if base <= 0 or not margin_ok(pct, order.seller, won):
+                bad.append(f'{order.order_no} 원가 {alloc:,}+배송 {fee:,.0f} → {pct}%·{won}원')
+            line = next(x for x in ok_lines if str(x.get('key')) == m.key)  # type: ignore[attr-defined]
+            rows.append(
+                {
+                    'wave_key': m.key,  # type: ignore[attr-defined]
+                    'order_no': order.order_no,
+                    'alloc': alloc,
+                    'qty': order.qty,
+                    'name': line.get('name'),
+                    'label': line.get('label'),
+                    'margin_pct': pct,
+                    'margin_won': won,
+                }
+            )
+        if sum_base - sum_cost <= 0:
+            bad.append(f'전체 합계 마진 {sum_base - sum_cost:,.0f}원')
+        if bad:
+            raise self._rexmonde_bundle_stop(f'margin:{sig}', '마진 미달 — ' + '; '.join(bad), members)
+        methods = [str(x) for x in (form.get('methods') or [])]
+        card = next((x for x in methods if '카카오' in x), None)
+        if card is None:
+            raise self._rexmonde_bundle_stop(f'card:{sig}', f'카카오페이가 결제수단에 없다({methods[:6]})', members)
+        mine = next(r for r in rows if r['wave_key'] == a.order.wave_key)
+        rb.save_plan(
+            a.order.wave_key,
+            {
+                'trigger_order_no': a.order.order_no,
+                'trigger_wave_id': a.order.wave_id,
+                'total': total,
+                'members': rows,
+                'lines': [{'name': r['name'], 'label': r['label'], 'qty': r['qty']} for r in rows],
+                'account': account,
+                'order_tab': order_tab,
+            },
+        )
+        self.note(
+            '묶음 구매',
+            mask_text(
+                f'{len(rows)}건 결제액 {total:,}원(무료배송) — '
+                + ', '.join(f'{r["order_no"]} {r["alloc"]:,}원' for r in rows)
+            )[:600],
+        )
+        self.step(f'{self.spec.name}: 묶음 결제 직전까지 준비 완료')
+        cost = float(mine['alloc'])  # type: ignore[arg-type]
+        return AgentResult(
+            status='ok',
+            reason=(
+                f'렉스몬드 묶음 {len(rows)}건 결제액 {total:,}원(무료배송·사무실), 이 주문 배분 원가 {cost:,.0f}원, '
+                f'마진 {mine["margin_pct"]}%, 카드 {card}'
+            ),
+            payload={
+                'option': str(mine['label'] or ''),
+                'account': account,
+                'buy_source': 'REXMONDE',
+                'accounts_compared': 1,
+                'shipping_set': True,
+                **({'ship_key': self._ship_key} if getattr(self, '_ship_key', '') else {}),
+                **({'ship_districts': self._ship_districts} if getattr(self, '_ship_districts', None) else {}),
+                'order_type': 'kkadaegi',
+                'shipping_fee': shipping_fee_for(a.order, 'kkadaegi'),
+                'card': card,
+                'cost': cost,
+                'margin_pct': mine['margin_pct'],
+                **({'margin_won': mine['margin_won']} if mine['margin_won'] is not None else {}),
+                'paid': float(total),
+                'selected': str(mine['label'] or ''),
+                'order_tab': order_tab,
+                **({'product_no': rb.product_no(a.order)} if rb.product_no(a.order) else {}),
+                'product_name': str(mine['name'] or ''),
+                'bundle_count': len(rows),
+            },
+            evidence=tuple(self.evidence),
+        )
+
     def _margin(self, order: OrderRef, cost: float, snap_margin: float) -> float:
         """마진율(플레이북 §3) = (SAMBA 정산금 − 원가) ÷ SAMBA 매출 × 100.
 
@@ -6313,6 +6616,9 @@ try {
         미국 주소를 무신사 우편번호 찾기에 넣다 '저장 안 됨: 폼 유지'로 멈췄다(실기 2026-11-30 23-15473-14721).
         규칙이 이미 까대기면 배송지를 읽지 않는다(까대기는 공급자를 부르지 않는다 — 플레이북 §4).
         """
+        if getattr(self, '_bundle_kkadaegi', False):
+            # 렉스몬드 묶음 구매 — 판매처와 상관없이 모두 사무실(까대기)로 받는다(김성준 2026-12-14)
+            return 'kkadaegi'
         kind = self._order_type_by_rules(order, snap)
         if kind in ('direct', 'gift') and self._is_overseas(order):
             if self._overseas_noted != order.order_no:

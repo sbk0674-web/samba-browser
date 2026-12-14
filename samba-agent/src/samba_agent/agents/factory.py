@@ -49,6 +49,8 @@ def build_agents(
             agent.set_shipping_provider(shipping_fn)
             agent.compare_accounts_max = compare_accounts_max
             agent.order_lookup = wave.get_order if wave is not None else None
+            # 렉스몬드 묶음 판정 — 미이행 목록·상세·메모(ops/rexmonde_bundle.py)
+            agent.wave_client = wave
         elif isinstance(agent, PayerAgent | RecorderAgent | VerifierAgent):
             agent.set_wave(wave)
             if isinstance(agent, PayerAgent):

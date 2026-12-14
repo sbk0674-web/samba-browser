@@ -486,6 +486,14 @@ class RecorderAgent(AgentBase):
         덮어쓰지 않고 사람에게 넘긴다.
         """
         sourcing_no = str(values.get('source_order_no') or '').strip()
+        from samba_agent.ops import rexmonde_bundle
+
+        if rexmonde_bundle.is_rexmonde(str(a.handoff.get('buy_source') or a.order.source)):
+            plan = rexmonde_bundle.plan_for(a.order.wave_key, max_age_s=None)
+            if plan is not None:
+                # 렉스몬드 묶음 — 같은 렉스몬드 주문번호를 묶음의 모든 주문에 배분 원가로 적는다(주문 상세 원가 읽기 없음:
+                # 상세의 결제액은 묶음 전체라 한 주문 원가로 쓰면 틀린다)
+                return rexmonde_bundle.record_plan(self, a, values, plan, memo_reason)
         if not sourcing_no:
             # 결제 단계가 번호를 못 넘겼다 — 사람에게 넘기기 전에 주문내역(ABC·그랜드스테이지·29CM)에서 한 번 더 찾는다
             # (실기 2026-09-27 job 262: ABC 결제 완료인데 번호 없이 멈춤)

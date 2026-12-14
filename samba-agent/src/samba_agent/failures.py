@@ -22,4 +22,7 @@ class FailReason(StrEnum):
     AFTER_HOURS = 'after_hours'
     # 카카오페이 사람 승인을 3번 요청했는데 안 됨 — 결제창을 닫고 결제 안 됨을 확인했다. 카카오페이 빼고 다시 산다
     KAKAO_UNAPPROVED = 'kakao_unapproved'
+    # 렉스몬드 묶음 대기 — 15만원(무료배송)을 채울 때까지 결제하지 않고 모아 둔다(김성준 2026-12-14).
+    # 실패가 아니다: 작업은 'waiting' 으로 끝나고 접수기가 30분마다 다시 판정한다(ops/rexmonde_bundle.py)
+    REXMONDE_WAIT = 'rexmonde_wait'
     UNKNOWN = 'unknown'

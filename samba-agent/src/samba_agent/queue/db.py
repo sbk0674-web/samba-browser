@@ -23,7 +23,8 @@ from samba_agent.queue import pay_guard
 
 from samba_agent.failures import FailReason
 
-JobState = Literal['queued', 'running', 'done', 'failed', 'needs_ai', 'cancelled']
+# waiting — 실패도 needs_ai 도 아닌 대기(렉스몬드 묶음 대기). 살아 있는 상태가 아니라 접수기가 다시 넣을 때 되살아난다
+JobState = Literal['queued', 'running', 'done', 'failed', 'needs_ai', 'cancelled', 'waiting']
 # 살아 있는 상태 — 이 중 하나면 같은 주문의 새 요청을 거절한다
 LIVE_STATES: tuple[JobState, ...] = ('queued', 'running', 'needs_ai')
 # 최초 1회 + 재시도 1회(스펙 §4.3-4)

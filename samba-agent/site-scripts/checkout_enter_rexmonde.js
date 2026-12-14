@@ -2,7 +2,8 @@
 // 안전장치: 시험(dryRun·dry_run 참)은 결제하기 직전에서 멈춘다. 실결제는 expect(옵션 또는 상품명)·amount·tab 이 없으면 누르지 않는다.
 //  주문서 품목은 하나여야 하고 옵션(selected)·상품명 낱말이 맞아야 한다(주문서엔 상품번호가 없다). 최종 결제금액 > amount 면 멈춤, 누르기 직전 재대조
 //  '결제수단 다음에도 이용' 저장 칸은 켜지 않는다. 별도 동의 칸 없음(실기)
-// args: card(네이버페이·카카오페이·토스페이·페이코·삼성페이·렉스몬드페이·신용카드·계좌이체·무통장·휴대폰), profile, dryRun, expect{name,option,selected,product_no}, amount, tab
+//  묶음 구매(2026-12-14)는 expect.items 로 여러 품목을 하나씩 대조한다 — items 없이 여러 품목이면 결제하지 않는다
+// args: card(네이버페이·카카오페이·토스페이·페이코·삼성페이·렉스몬드페이·신용카드·계좌이체·무통장·휴대폰), profile, dryRun, expect{name,option,selected,product_no,items?}, amount, tab
 // 반환 {ok,method,popup_url,dry?,total,order_tab,order_item,pay_button?,note,why?}
 const OV = /rexmonde\.com\/baskets\/order_view/
 const num = s => parseInt(String(s || '').replace(/[^\d]/g, ''), 10) || 0
@@ -39,7 +40,19 @@ async function formInfo() {
   const items = [...tx.matchAll(/(\[[^\]]+\][^[]*?) 옵션 : (.+?) 수량 : (\d+)개/g)].map(m => ({ name: m[1].trim(), option: m[2].trim(), qty: num(m[3]) }))
   return { items, cnt: num((tx.match(/주문\/결제\((\d+)품목\)/) || [])[1]), total: num((tx.match(/최종 결제금액 ([\d,]+)/) || [])[1]), item: items.map(i => `${i.name} 옵션 ${i.option} 수량 ${i.qty}`).join(' / ') }
 }
+// 묶음 구매(2026-12-14): expect.items [{name, option, qty}] 를 주면 주문서 품목이 그 목록과 하나씩 정확히 같아야 한다(이름·옵션·수량)
+const want = Array.isArray(e.items) ? e.items.filter(x => x && x.name) : []
 function mismatch(f) {
+  if (want.length) {
+    if (f.items.length !== want.length || f.cnt !== want.length) return `bundle items ${f.items.length}/${f.cnt} != ${want.length}`
+    const left = f.items.slice()
+    for (const w of want) {
+      const k = left.findIndex(it => norm(it.name) === norm(w.name) && norm(it.option) === norm(w.option) && it.qty === Number(w.qty))
+      if (k < 0) return `bundle item missing: ${w.name} / ${w.option} x ${w.qty}`
+      left.splice(k, 1)
+    }
+    return null
+  }
   if (f.items.length !== 1 || f.cnt !== 1) return `order items ${f.items.length}/${f.cnt}`
   const it = f.items[0]
   if (opt && norm(it.option) !== norm(opt) && !norm(it.option).includes(norm(opt))) return `option ${it.option} != ${opt}`

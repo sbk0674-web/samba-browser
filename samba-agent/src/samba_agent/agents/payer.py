@@ -2903,6 +2903,14 @@ class PayerAgent(AgentBase):
                 else {}
             ),
         }
+        # 렉스몬드 묶음 구매 — 주문서에 여러 품목이 담긴다. 묶음 계획의 품목 전부를 결제 진입 스크립트가 대조한다
+        # (계획이 없거나 오래됐으면 넘기지 않는다 — 스크립트는 여러 품목 주문서를 품목 목록 없이 결제하지 않는다)
+        from samba_agent.ops import rexmonde_bundle
+
+        if rexmonde_bundle.is_rexmonde(str(a.handoff.get('buy_source') or a.order.source)):
+            plan = rexmonde_bundle.plan_for(a.order.wave_key)
+            if plan is not None:
+                payload['expect']['items'] = rexmonde_bundle.checkout_items(plan)  # type: ignore[index]
         # 결제수단 견적이 고른 카드사(SSGPAY 안의 '현대카드' 등) — 결제 진입 스크립트가 등록 카드를 고른다.
         # 카드사를 모르면 스크립트가 추측하지 않고 멈춘다(checkout_enter_ssg)
         if a.handoff.get('card_issuer'):

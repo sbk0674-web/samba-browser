@@ -159,12 +159,12 @@
   {
     "name": "checkout_enter_rexmonde",
     "host": "rexmonde.com",
-    "description": "렉스몬드 주문서에서 품목·옵션·금액을 대조하고 결제수단 라디오를 고른 뒤 'N원 결제하기'로 결제창을 연다. dryRun 이면 결제하기 직전 멈춤. 실결제는 expect·amount·tab 필수.",
+    "description": "렉스몬드 주문서에서 품목·옵션·금액을 대조하고 결제수단 라디오를 고른 뒤 'N원 결제하기'로 결제창을 연다. dryRun 이면 결제하기 직전 멈춤. 실결제는 expect·amount·tab 필수. 묶음 구매는 expect.items 의 품목 전부를 하나씩 대조한다.",
     "params": [
       "card — 네이버페이·카카오페이·토스페이·페이코·삼성페이·렉스몬드페이·신용카드·계좌이체·무통장·휴대폰",
       "profile — 탭 프로필",
       "dryRun — 참이면 결제하기 직전 멈춤",
-      "expect — {name, option, selected, product_no}",
+      "expect — {name, option, selected, product_no, items?:[{name, option, qty}]}",
       "amount — 예상 결제금액(넘으면 멈춤)",
       "tab — 주문서 탭 id"
     ]
@@ -891,6 +891,26 @@
     "description": "진단용: 네이버페이 로그인 여부만 본다(입력 없음)",
     "params": [
       "profile"
+    ]
+  },
+  {
+    "name": "rexmonde_bundle_cart",
+    "host": "rexmonde.com",
+    "description": "렉스몬드 묶음 구매(결제 없음): mode=cart 는 쇼핑백을 비우고 여러 줄(상품·옵션·수량)을 담아 전체 주문으로 주문서까지 가서 items/cnt/total/ship_fee/methods/order_tab/lines(줄별 ok·why·name·label) 를 돌려준다. mode=read 는 열린 주문서(tab)를 다시 읽는다.",
+    "params": [
+      "mode — cart · read",
+      "lines — [{key, sku(상품번호·URL), size(옵션 글자), qty}]",
+      "profile — 탭 프로필",
+      "tab — read 에서 주문서 탭 id"
+    ]
+  },
+  {
+    "name": "rexmonde_price_read",
+    "host": "rexmonde.com",
+    "description": "렉스몬드 상품 화면에서 맞춤가(회원 등급 추가할인)·할인가를 읽는다(읽기 전용). {ok, prices:[{key, product_no, name, custom, sale}]}",
+    "params": [
+      "lines — [{key, sku(상품번호·URL)}]",
+      "profile — 탭 프로필"
     ]
   },
   {

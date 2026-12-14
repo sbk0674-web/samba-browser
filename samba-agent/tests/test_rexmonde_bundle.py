@@ -1,0 +1,428 @@
+"""렉스몬드 묶음 구매(김성준 2026-12-14) — 15만원 미만 대기 · 15만원 이상 묶음 구매 · 결제 뒤 배분 기록 · 접수기 재판정.
+
+사고 재현: KT알파 20261213104169221:001(Rab 텍톤 후디 829571 SIZE 10)을 단독으로 사려다 배송비 4,000원 + 맞춤가 빠진
+금액으로 마진 미달 자동 취소. 이제 단독으로 사지 않고 대기하며, 대기 중에는 취소·가격X 를 하지 않는다.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from samba_agent.agents.base import AgentFailure
+from samba_agent.agents.buyer import BuyerAgent
+from samba_agent.agents.contracts import AgentResult, Assignment, OrderRef
+from samba_agent.agents.registry import Registry
+from samba_agent.bridge.client import BridgeClient
+from samba_agent.failures import FailReason
+from samba_agent.ops import rexmonde_bundle as rb
+from samba_agent.queue.db import JobQueue
+from samba_agent.settings import DEFAULT_ROOT
+from samba_agent.supervisor.graph import build_supervisor
+from samba_agent.wave.client import WaveOrder, WaveOrderDetail
+
+URL = 'http://127.0.0.1:47811'
+TEKTON = 'https://www.rexmonde.com/products/view?no=829571'
+KINETIC = 'https://www.rexmonde.com/products/view?no=900001'
+
+
+@pytest.fixture(autouse=True)
+def state_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(rb, 'STATE_FILE', tmp_path / 'REXMONDE_BUNDLE.json')
+    monkeypatch.setattr(rb, '_latest_pay_state', lambda order_no, wave_id: None)
+    return tmp_path / 'REXMONDE_BUNDLE.json'
+
+
+def row(i: int, url: str, option: str, *, qty: int = 1, sale: float = 120000, revenue: float = 106720, status: str = 'pending', **kw):
+    return {
+        'id': f'ord_{i}',
+        'order_number': f'R{i}',
+        'source_site': 'REXMONDE',
+        'source_url': url,
+        'product_name': f'Rab 상품 {i}',
+        'product_option': option,
+        'quantity': qty,
+        'sale_price': sale,
+        'revenue': revenue,
+        'seller': 'KT알파',
+        'status': status,
+        **kw,
+    }
+
+
+class FakeWave:
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = {r['id']: dict(r) for r in rows}
+        self.memos: list[tuple[str, str]] = []
+        self.recorded: list[tuple[str, dict]] = []
+        self.cancelled: list[str] = []
+        self.fail_record: set[str] = set()
+
+    def pending_orders(self, days: int = 7, limit: int = 100):
+        return [WaveOrder.model_validate(r) for r in self.rows.values() if not r.get('sourcing_order_number')]
+
+    def get_order(self, key: str, order_type=None, sourcing_order_number=None):
+        return WaveOrderDetail.model_validate(self.rows[key])
+
+    def add_memo(self, key: str, line: str) -> bool:
+        self.memos.append((key, line))
+        return True
+
+    def set_cancel_requested(self, key, reason, flag=None):  # 대기 중에는 절대 불리면 안 된다
+        self.cancelled.append(key)
+        return True
+
+    def record_sourcing(self, key: str, **kw):
+        from samba_agent.wave.client import WaveError
+
+        if key in self.fail_record:
+            raise WaveError(FailReason.UNKNOWN, 'boom', status=500)
+        self.recorded.append((key, kw))
+        self.rows[key].update(sourcing_order_number=kw['sourcing_order_number'], cost=kw['cost'], shipping_fee=kw['shipping_fee'])
+        return WaveOrder.model_validate(self.rows[key])
+
+    def sourcing_account_id(self, site, username, raise_transient=False):
+        return 'acc_rex'
+
+
+@pytest.fixture()
+def reg():
+    return Registry.load(DEFAULT_ROOT)
+
+
+def make_buyer(reg, wave: FakeWave, scripts: dict) -> tuple[BuyerAgent, list]:
+    spec = reg['buyer.rexmonde']
+    ag = BuyerAgent(spec, BridgeClient(URL, 'a' * 64, allowed=spec.tools, busy_wait_s=0.0), lambda p, m: None)
+    ag.wave_client = wave
+    calls: list = []
+
+    def json_tool(tool_name, **kw):
+        args = json.loads(kw.get('args') or '{}')
+        calls.append((kw.get('name'), args))
+        key = kw.get('name') + (':' + args['mode'] if 'mode' in args else '')
+        out = scripts[key]
+        return out(args) if callable(out) else out
+
+    ag.json_tool = json_tool  # type: ignore[method-assign]
+    ag.tool = lambda name, **kw: ''  # type: ignore[method-assign]
+    ag._candidate_accounts = lambda a: ['rexmode']  # type: ignore[method-assign]
+    ag._login_as = lambda acc: None  # type: ignore[method-assign]
+    ag._close_order_tabs = lambda acc: None  # type: ignore[method-assign]
+
+    def set_shipping(a, snap, account):
+        assert ag.order_type_of(a.order, snap) == 'kkadaegi'  # 묶음은 판매처와 상관없이 사무실
+        ag._ship_key = '사무실열쇠'
+
+    ag._set_shipping = set_shipping  # type: ignore[method-assign]
+    ag.failure_shot = lambda a: (lambda reason: [])  # type: ignore[method-assign]
+    return ag, calls
+
+
+def assign(reg, wave: FakeWave, key: str) -> Assignment:
+    spec = reg['buyer.rexmonde']
+    order = wave.get_order(key).to_order_ref()
+    return Assignment(order=order, allowed_tools=spec.tools, rules='', dry_run=True)
+
+
+def form(items, total, ship=0, methods=('카카오페이', '네이버페이')):
+    return {'ok': True, 'items': items, 'cnt': len(items), 'total': total, 'ship_fee': ship, 'methods': list(methods), 'order_tab': 'tab9'}
+
+
+# ---------------------------------------------------------------------------
+# A. 대기
+# ---------------------------------------------------------------------------
+
+
+def test_single_order_under_150k_waits_not_cancels(reg) -> None:
+    """사고 건: 맞춤가 94,080원 1건 — 15만원 미만이라 결제·취소 없이 대기, 메모 한 번."""
+    wave = FakeWave([row(1, TEKTON, 'SIZE 10', cost=94080)])
+    ag, calls = make_buyer(reg, wave, {})
+    r = ag(assign(reg, wave, 'ord_1'))
+    assert r.status == 'needs_ai' and r.fail_reason is FailReason.REXMONDE_WAIT
+    assert '94,080' in r.reason and '150,000' in r.reason
+    assert calls == []  # 브라우저(장바구니) 안 건드림
+    assert wave.memos == [('ord_1', rb.WAIT_MEMO)]
+    assert wave.cancelled == []
+    # 다시 판정해도 메모는 한 번만
+    ag(assign(reg, wave, 'ord_1'))
+    assert len(wave.memos) == 1
+
+
+def test_unknown_price_reads_custom_price_then_waits(reg) -> None:
+    wave = FakeWave([row(1, TEKTON, 'SIZE 10')])
+    scripts = {'rexmonde_price_read': {'ok': True, 'prices': [{'key': 'ord_1', 'product_no': '829571', 'custom': 94080, 'sale': 117600}]}}
+    ag, calls = make_buyer(reg, wave, scripts)
+    r = ag(assign(reg, wave, 'ord_1'))
+    assert r.fail_reason is FailReason.REXMONDE_WAIT
+    assert rb.load()['prices']['829571']['custom'] == 94080
+    # 배운 값은 다음 판정 때 다시 읽지 않는다
+    calls.clear()
+    ag(assign(reg, wave, 'ord_1'))
+    assert calls == []
+
+
+def test_cancel_requested_order_is_excluded(reg) -> None:
+    wave = FakeWave([row(1, TEKTON, 'SIZE 10', cost=94080), row(2, KINETIC, 'Black-L', cost=80000, status='cancel_requested')])
+    ag, _ = make_buyer(reg, wave, {})
+    r = ag(assign(reg, wave, 'ord_1'))
+    assert r.fail_reason is FailReason.REXMONDE_WAIT and '1건' in r.reason
+
+
+def test_graph_ends_waiting_not_needs_ai() -> None:
+    reg = Registry.load(DEFAULT_ROOT)
+    order = OrderRef(order_no='R1', source='REXMONDE', seller='KT알파', sku='x')
+
+    def buyer(a):
+        return AgentResult(status='needs_ai', reason='렉스몬드 묶음 대기 — x', fail_reason=FailReason.REXMONDE_WAIT)
+
+    agents = {s.name: buyer for s in reg.of_kind('buyer')}
+    out = build_supervisor(reg, agents).invoke({'order': order, 'options': {}, 'dry_run': True})
+    assert out['outcome'] == 'waiting' and out['fail_reason'] is FailReason.REXMONDE_WAIT
+
+
+# ---------------------------------------------------------------------------
+# B. 묶음 구매
+# ---------------------------------------------------------------------------
+
+ITEMS = [
+    {'name': '[Rab] 텍톤 후디 우먼', 'option': 'SIZE 10', 'qty': 1},
+    {'name': '[Rab] 키네틱 재킷', 'option': 'Black-L', 'qty': 1},
+]
+LINES = [
+    {'key': 'ord_1', 'ok': True, 'name': '[Rab] 텍톤 후디 우먼', 'label': 'SIZE 10', 'qty': 1},
+    {'key': 'ord_2', 'ok': True, 'name': '[Rab] 키네틱 재킷', 'label': 'Black-L', 'qty': 1},
+]
+
+
+def bundle_wave() -> FakeWave:
+    return FakeWave(
+        [
+            row(1, TEKTON, 'SIZE 10', cost=94080),
+            row(2, KINETIC, 'Black-L', cost=80000, sale=110000, revenue=98000, seller='포이즌'),
+        ]
+    )
+
+
+def test_bundle_over_150k_prepares_one_payment_to_office(reg) -> None:
+    wave = bundle_wave()
+    scripts = {
+        'rexmonde_bundle_cart:cart': {**form(ITEMS, 174080), 'lines': LINES},
+        'rexmonde_bundle_cart:read': form(ITEMS, 174080),
+    }
+    ag, calls = make_buyer(reg, wave, scripts)
+    r = ag(assign(reg, wave, 'ord_2'))
+    assert r.status == 'ok', r.reason
+    p = r.payload
+    assert p['order_type'] == 'kkadaegi' and p['card'] == '카카오페이' and p['paid'] == 174080
+    # 배분: 합계가 결제액과 정확히 같다(끝전은 마지막 줄)
+    plan = rb.plan_for('ord_2')
+    assert plan is not None
+    allocs = {m['wave_key']: m['alloc'] for m in plan['members']}
+    assert sum(allocs.values()) == 174080
+    assert allocs == {'ord_1': 94080, 'ord_2': 80000}
+    assert p['cost'] == 80000
+    want = [{'name': x['name'], 'option': x['label'], 'qty': 1} for x in LINES]
+    assert sorted(rb.checkout_items(plan), key=lambda x: x['name']) == sorted(want, key=lambda x: x['name'])
+    cart_args = next(a for n, a in calls if n == 'rexmonde_bundle_cart' and a.get('mode') == 'cart')
+    assert sorted(ln['sku'] for ln in cart_args['lines']) == ['829571', '900001']
+    assert wave.cancelled == []
+
+
+def test_bundle_custom_price_missing_stops_and_alerts(reg) -> None:
+    """맞춤가가 안 들어간 주문서(할인가 합계) — 결제하지 않고 대기 + 알림(fail-closed)."""
+    wave = bundle_wave()
+    scripts = {
+        'rexmonde_bundle_cart:cart': {**form(ITEMS, 205600), 'lines': LINES},
+        'rexmonde_bundle_cart:read': {**form(ITEMS, 205600), 'discount_text': '쿠폰 선택'},
+    }
+    ag, _ = make_buyer(reg, wave, scripts)
+    r = ag(assign(reg, wave, 'ord_1'))
+    assert r.fail_reason is FailReason.REXMONDE_WAIT and '맞춤가 미반영' in r.reason
+    assert rb.plan_for('ord_1') is None
+    alerts = rb.load()['alerts']
+    assert any('맞춤가 미반영' in v['text'] for v in alerts.values())
+
+
+def test_bundle_shipping_fee_stops(reg) -> None:
+    wave = bundle_wave()
+    scripts = {
+        'rexmonde_bundle_cart:cart': {**form(ITEMS, 174080), 'lines': LINES},
+        'rexmonde_bundle_cart:read': form(ITEMS, 174080, ship=4000),
+    }
+    ag, _ = make_buyer(reg, wave, scripts)
+    r = ag(assign(reg, wave, 'ord_1'))
+    assert r.fail_reason is FailReason.REXMONDE_WAIT and '무료배송' in r.reason
+
+
+def test_bundle_margin_fail_keeps_waiting(reg) -> None:
+    wave = FakeWave(
+        [
+            row(1, TEKTON, 'SIZE 10', cost=94080),
+            row(2, KINETIC, 'Black-L', cost=80000, sale=80000, revenue=70000),
+        ]
+    )
+    scripts = {
+        'rexmonde_bundle_cart:cart': {**form(ITEMS, 174080), 'lines': LINES},
+        'rexmonde_bundle_cart:read': form(ITEMS, 174080),
+    }
+    ag, _ = make_buyer(reg, wave, scripts)
+    r = ag(assign(reg, wave, 'ord_1'))
+    assert r.fail_reason is FailReason.REXMONDE_WAIT and '마진 미달' in r.reason and 'R2' in r.reason
+    assert wave.cancelled == []
+
+
+def test_bundle_form_mismatch_stops(reg) -> None:
+    wave = bundle_wave()
+    wrong = [ITEMS[0], {**ITEMS[1], 'qty': 2}]
+    scripts = {'rexmonde_bundle_cart:cart': {**form(wrong, 174080), 'lines': LINES}}
+    ag, _ = make_buyer(reg, wave, scripts)
+    r = ag(assign(reg, wave, 'ord_1'))
+    assert r.fail_reason is FailReason.REXMONDE_WAIT and '주문서 불일치' in r.reason
+
+
+def test_paid_previous_bundle_blocks_rebuy(reg, monkeypatch) -> None:
+    """앞 묶음의 결제 시도가 결제됨/미해결이면 같은 주문을 다시 묶어 사지 않는다(중복 결제 방지)."""
+    wave = bundle_wave()
+    rb.save_plan('ord_1', {'trigger_order_no': 'R1', 'trigger_wave_id': 'ord_1', 'members': [{'wave_key': 'ord_1'}, {'wave_key': 'ord_2'}]})
+    monkeypatch.setattr(rb, '_latest_pay_state', lambda order_no, wave_id: 'paid')
+    ag, calls = make_buyer(reg, wave, {})
+    r = ag(assign(reg, wave, 'ord_2'))
+    assert r.fail_reason is FailReason.REXMONDE_WAIT and '재결제 금지' in r.reason
+    assert calls == []
+
+
+def test_unpaid_previous_plan_is_voided() -> None:
+    rb.save_plan('ord_1', {'trigger_order_no': 'R1', 'members': [{'wave_key': 'ord_1'}]})
+    m = rb.Member(OrderRef(order_no='R1', wave_id='ord_1', source='REXMONDE', seller='x', sku='x'), 1.0)
+    assert rb.inflight_block([m]) is None
+    assert rb.load()['plans']['ord_1']['state'] == 'void'
+
+
+def test_allocate_exact_total_remainder_last() -> None:
+    assert sum(rb.allocate(150001, [1, 1, 1])) == 150001
+    assert rb.allocate(100, [1, 1, 1]) == [33, 33, 34]
+    assert rb.allocate(0, []) == []
+
+
+# ---------------------------------------------------------------------------
+# C. 기록
+# ---------------------------------------------------------------------------
+
+
+class FakeRecorder:
+    mark_status = True
+
+    def __init__(self, wave):
+        self._wave = wave
+        self.marked: list[str] = []
+
+    def _bought_account_id(self, a):
+        return 'acc_rex'
+
+    def _mark_waiting_ship(self, a, no):
+        self.marked.append(a.order.wave_key)
+
+    def _refresh_wave_listing(self, a):
+        pass
+
+
+def _plan_and_assignment(reg, wave):
+    rb.save_plan(
+        'ord_2',
+        {
+            'trigger_order_no': 'R2',
+            'trigger_wave_id': 'ord_2',
+            'total': 174080,
+            'members': [
+                {'wave_key': 'ord_1', 'order_no': 'R1', 'alloc': 94080, 'qty': 1},
+                {'wave_key': 'ord_2', 'order_no': 'R2', 'alloc': 80000, 'qty': 1},
+            ],
+            'lines': [],
+        },
+    )
+    a = assign(reg, wave, 'ord_2').model_copy(update={'handoff': {'account': 'rexmode', 'card': '카카오페이', 'paid': 174080.0}})
+    return rb.plan_for('ord_2', max_age_s=None), a
+
+
+def test_record_plan_writes_same_number_to_all(reg, monkeypatch) -> None:
+    monkeypatch.setattr('samba_agent.ops.crosscheck.note_recorded', lambda *a, **k: None)
+    wave = bundle_wave()
+    plan, a = _plan_and_assignment(reg, wave)
+    rec = FakeRecorder(wave)
+    out = rb.record_plan(rec, a, {'source_order_no': 'RX123', 'account': 'rexmode'}, plan, '테스트')
+    assert out.status == 'ok'
+    assert [k for k, _ in wave.recorded] == ['ord_1', 'ord_2']
+    assert {kw['sourcing_order_number'] for _, kw in wave.recorded} == {'RX123'}
+    assert [kw['cost'] for _, kw in wave.recorded] == [94080, 80000]
+    assert all(kw['order_type'] == 'kkadaegi' for _, kw in wave.recorded)
+    # 까대기 배송비 규칙 그대로: KT알파 2,300 · 포이즌 0
+    assert [kw['shipping_fee'] for _, kw in wave.recorded] == [2300.0, 0.0]
+    assert rec.marked == ['ord_1', 'ord_2']
+    assert rb.load()['plans']['ord_2']['state'] == 'recorded'
+
+
+def test_record_plan_failure_stops_without_repay(reg, monkeypatch) -> None:
+    monkeypatch.setattr('samba_agent.ops.crosscheck.note_recorded', lambda *a, **k: None)
+    monkeypatch.setattr('samba_agent.agents.recorder.RECORD_RETRY_WAIT_S', 0)
+    wave = bundle_wave()
+    wave.fail_record.add('ord_1')
+    plan, a = _plan_and_assignment(reg, wave)
+    with pytest.raises(AgentFailure) as e:
+        rb.record_plan(FakeRecorder(wave), a, {'source_order_no': 'RX123'}, plan, '테스트')
+    assert e.value.fail_reason is FailReason.PAY_INTERRUPTED and '재결제 금지' in e.value.reason
+    assert [k for k, _ in wave.recorded] == ['ord_2']  # 나머지는 적었다
+    data = rb.load()
+    assert data['plans']['ord_2']['state'] == 'record_failed'
+    assert any('기록 실패' in v['text'] for v in data['alerts'].values())
+    # 기록이 덜 된 묶음은 다음 판정에서 다시 사지 않는다
+    m = rb.Member(OrderRef(order_no='R1', wave_id='ord_1', source='REXMONDE', seller='x', sku='x'), 1.0)
+    assert '기록이 덜 됐다' in (rb.inflight_block([m]) or '')
+
+
+# ---------------------------------------------------------------------------
+# 접수기 — 30분 재판정 · 48시간 알림
+# ---------------------------------------------------------------------------
+
+
+def _waiting_job(tmp_path: Path, minutes_ago: float, created_hours_ago: float = 1):
+    q = JobQueue(tmp_path / 'jobs.sqlite')
+    job, _ = q.enqueue('R1', 'intake', {}, 'ts1', wave_id='ord_1')
+    q.finish(job.id, 'waiting', error=rb.WAIT_ERROR)
+    upd = (datetime.now(UTC) - timedelta(minutes=minutes_ago)).isoformat(timespec='seconds')
+    crt = (datetime.now(UTC) - timedelta(hours=created_hours_ago)).isoformat(timespec='seconds')
+    q._db.execute('UPDATE jobs SET updated_at=?, created_at=? WHERE id=?', (upd, crt, job.id))
+    return q, q.get_by_id(job.id)
+
+
+def test_intake_requeues_waiting_after_30_minutes(tmp_path) -> None:
+    q, job = _waiting_job(tmp_path, 10)
+    assert rb.intake_waiting(job, q, None) is True
+    assert q.get_by_id(job.id).state == 'waiting'
+    q, job = _waiting_job(tmp_path / 'b', 31) if (tmp_path / 'b').mkdir() is None else (None, None)
+    rb.intake_waiting(job, q, None)
+    assert q.get_by_id(job.id).state == 'queued'
+
+
+def test_intake_alerts_once_after_48_hours(tmp_path) -> None:
+    q, job = _waiting_job(tmp_path, 5, created_hours_ago=49)
+    posted: list[str] = []
+    rb.intake_waiting(job, q, posted.append)
+    rb.intake_waiting(job, q, posted.append)
+    assert len(posted) == 1 and '렉스몬드 묶음 대기' in posted[0] and 'R1' in posted[0]
+
+
+def test_intake_class_routes_waiting_job(tmp_path, monkeypatch) -> None:
+    """접수기 본체: waiting·rexmonde_wait 작업은 _already_queued 에서 rexmonde_bundle 로 넘긴다."""
+    from samba_agent.queue import intake as intake_mod
+
+    q, job = _waiting_job(tmp_path, 40)
+    seen: list = []
+    monkeypatch.setattr(rb, 'intake_waiting', lambda j, queue, post: seen.append(j.id) or True)
+    it = intake_mod.Intake.__new__(intake_mod.Intake)
+    it._queue = q
+    it._post_new = lambda line: None
+    assert it._requeue_safe_needs_ai(job) is True
+    assert seen == [job.id]

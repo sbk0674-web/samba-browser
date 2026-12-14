@@ -518,6 +518,11 @@ class Intake:
 
         품절·마진·검증불일치·결제중단은 결론이거나 결제 위험이 있어 여기서 재시도하지 않는다.
         """
+        if job.state == 'waiting' and job.error == 'rexmonde_wait':
+            # 렉스몬드 묶음 대기(김성준 2026-12-14) — 30분마다 다시 판정, 48시간 넘으면 한 번 알림, 쌓인 알림 전송
+            from samba_agent.ops import rexmonde_bundle
+
+            return rexmonde_bundle.intake_waiting(job, self._queue, self._post_new)
         if job.state == 'needs_ai' and job.error == 'kakao_unapproved':
             # 미승인 결제창은 닫고 대기한다. 다른 수단으로 바꾸지 않고, 1시간 뒤 같은 카카오페이로 다시 요청한다.
             # 삼바 주문 메모에 한 번 남긴다(사용자 2026-11-08)
