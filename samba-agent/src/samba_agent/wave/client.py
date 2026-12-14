@@ -42,6 +42,21 @@ _STATUS_REASON = {
 NO_OPTION_VALUES = frozenset({'선택안함', '옵션없음', '단일상품', '단일옵션'})
 _OPTION_PREFIX = re.compile(r'(?:^|(?<=/))\s*옵션\d*\s*[:：]\s*')
 
+# 소싱처 상품의 색 이름이 주문 색과 낱말부터 달라 글자로는 못 고르는 상품 — {(소싱처 상품 주소 끝, 주문의 한글 색): 색 이름}.
+# 실제로 사서 확인된 것만 넣는다(짐작 금지). 무신사 4457111 락피쉬 윈터 부츠는 CHESTNUT·COCOA 뿐이고 포이즌 주문은
+# '브라운' — 같은 옵션 앞선 2건이 CHESTNUT 구매·구매확정(2026-11-23·12-02). 12-14 8218 이 '옵션 불일치 []' 로 멈췄다
+_PRODUCT_COLOR_NAMES = {('musinsa.com/products/4457111', '브라운'): 'CHESTNUT'}
+
+
+def product_color_name(product_url: str | None, option: str) -> str:
+    """상품별 색 이름이 있으면 주문 옵션의 색 낱말 뒤에 덧붙인다. 주문의 한글 색이 그 낱말 하나뿐일 때만."""
+    url = (product_url or '').split('?')[0].rstrip('/')
+    words = set(re.findall(r'[가-힣]+', option))
+    for (tail, ko), name in _PRODUCT_COLOR_NAMES.items():
+        if url.endswith(tail) and words == {ko} and name not in option:
+            return option.replace(ko, f'{ko} {name}', 1)
+    return option
+
 OrderType = Literal['direct', 'kkadaegi', 'gift']
 
 # 삼바웨이브 플래그 토큰(action_tag, DB 실측) → 사람이 읽는 이름. 모르는 토큰은 그대로 보인다
@@ -316,6 +331,8 @@ class WaveOrder(BaseModel):
     def to_order_ref(self) -> OrderRef:
         """감독자 배정에 쓰는 OrderRef. 개인정보는 애초에 이 모델에 없다."""
         option = self.option
+        if option:
+            option = product_color_name(self.source_url, option)
         name = (self.product_name or '').strip()
         sku = f'{name} [{option}]' if (name and option) else (name or self.order_number)
         return OrderRef(

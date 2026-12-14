@@ -3,6 +3,7 @@ import httpx
 import pytest
 import respx
 
+from samba_agent.agents.order_identity import paid_option_matches
 from samba_agent.failures import FailReason
 from samba_agent.wave.client import WaveClient, WaveError, WaveOrder, wave_fields
 
@@ -453,3 +454,30 @@ def test_shipping_from_detail_response_is_tidied():
     assert detail.shipping.name == '홍길동'
     assert detail.shipping.address == '서울 중구 시험로 47'
     assert 'phone' not in detail.shipping.to_script_args()
+
+
+def test_rockfish_brown_boots_resolves_to_chestnut():
+    """무신사 4457111 은 색이 CHESTNUT·COCOA 뿐 — 주문 '브라운'은 CHESTNUT(앞선 구매 2건, 2026-12-14 8218)."""
+    ref = WaveOrder(
+        order_number='A1',
+        source_url='https://www.musinsa.com/products/4457111',
+        product_option='EU 브라운 EU 38 · KR 240',
+    ).to_order_ref()
+    assert ref.option == 'EU 브라운 CHESTNUT EU 38 · KR 240'
+    assert paid_option_matches(ref.option, 'CHESTNUT · 240')
+
+
+@pytest.mark.parametrize(
+    ('url', 'option'),
+    [
+        # 다른 상품의 '브라운'은 건드리지 않는다
+        ('https://www.musinsa.com/products/4457181', 'EU 브라운 EU 38 · KR 240'),
+        ('https://www.musinsa.com/products/44571110', 'EU 브라운 EU 38 · KR 240'),
+        # 색 낱말이 '브라운' 하나가 아니면 다른 색일 수 있다
+        ('https://www.musinsa.com/products/4457111', 'EU 다크 브라운 EU 38 · KR 240'),
+        ('https://www.musinsa.com/products/4457111', 'EU 코코아 EU 38 · KR 240'),
+    ],
+)
+def test_color_alias_leaves_other_options_alone(url, option):
+    ref = WaveOrder(order_number='A1', source_url=url, product_option=option).to_order_ref()
+    assert ref.option == option
