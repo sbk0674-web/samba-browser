@@ -54,15 +54,25 @@ if (cb) {
 t = await get({ interactive: 1 })
 const ct = t.match(/^\[(\d+)\] textbox "쿠폰을 선택해주세요" value="([^"]*)"/m)
 if (ct && !ct[2]) {
+  // 창을 열기 전의 radio(결제수단 등)는 쿠폰이 아니다
+  const before = new Set([...t.matchAll(/^\[(\d+)\] radio /gm)].map(m => m[1]))
   await page.click(+ct[1])
-  await safe(() => page.waitFor('할인 적용', 3000))
-  t = await get({ interactive: 1 })
-  const rs = [...t.matchAll(/^\[(\d+)\] radio "[^"]*?([\d,]+)원 할인 적용"/gm)].map(m => ({ id: +m[1], v: num(m[2]) })).sort((a, b) => b.v - a.v)
-  if (rs[0]) {
-    await page.click(rs[0].id)
-    await sleep(300)
-    const ok = idOf(await get({ interactive: 1 }), /^\[(\d+)\] button "(?:확인|적용하기)"/m)
-    if (ok) { await page.click(ok); await safe(() => page.waitFor('총 결제 금액', 5000)) }
+  await safe(() => page.waitFor('적용하기', 3000))
+  let best = null, on = 0
+  for (const m of [...(await get({ interactive: 1 })).matchAll(/^\[(\d+)\] radio "([^"]*)"/gm)].filter(m => !before.has(m[1])).slice(0, 8)) {
+    let v = num((m[2].match(/([\d,]+)원 할인 적용$/) || [])[1])
+    if (!v) {
+      // 쿠폰 이름에 금액이 없는 창 — 고른 뒤 아래 버튼('1,860원 할인 적용하기')에 나온다. 고른 것('취소' 표시)을 또 누르면 풀린다
+      if (on || !/취소/.test(m[2])) { await page.click(+m[1]); await sleep(500) }
+      on = +m[1]
+      v = num(((await get({ interactive: 1 })).match(/^\[\d+\] button "([\d,]+)원 할인 적용하기"/m) || [])[1])
+    }
+    if (v > (best ? best.v : 0)) best = { id: +m[1], v }
+  }
+  if (best) {
+    if (on !== best.id) { await page.click(best.id); await sleep(300) }
+    const ok = idOf(await get({ interactive: 1 }), /^\[(\d+)\] button "(?:확인|(?:[\d,]+원 할인 )?적용하기)"/m)
+    if (ok) { await page.click(ok); await sleep(1500); await safe(() => page.waitFor('총 결제 금액', 5000)) }
   } else await safe(() => page.dismissOverlay())
 }
 {
