@@ -2155,6 +2155,8 @@ CONFIRMED_SOLD_OUT = '확정 품절'
 
 # 품절 줄 끝에 붙은 값('[품절] L 43,600 품절' 의 43,600). 사이즈 숫자(270·095)는 쉼표가 없어 걸리지 않는다
 _SOLD_OUT_PRICE_TAIL_RE = re.compile(r'(?<=\S)\s+\d{1,3}(?:,\d{3})+\s*원?\s*$')
+# 코드와 글자 사이즈를 같이 적은 선택지('093(S)') — 괄호 안이 글자 사이즈다
+_CODE_LETTER_OPTION_RE = re.compile(r'\d{2,3}\s*\(\s*([A-Za-z0-9]{1,4})\s*\)')
 
 
 def sold_out_option_matches(options: list[str], wanted: str | None) -> list[str]:
@@ -2174,9 +2176,16 @@ def sold_out_option_matches(options: list[str], wanted: str | None) -> list[str]
     if found:
         return found
     pieces = {_norm(t) for t in re.split(r'[\s/]+', wanted.strip()) if _norm(t)}
+    # '093(S)' 처럼 코드와 글자 사이즈를 같이 적은 줄은 괄호 안 글자가 사이즈다. 주문에 사이즈 숫자가 있으면 숫자가
+    # 사이즈라 보지 않고, 여성용 'WS' 는 S 가 아니다(실기 2026-12-15 롯데온 21315238792883299 '블루 S' ↔ '093(S)' 품절)
+    letters = set() if size_numbers(wanted) else real_size_letters(wanted)
     same: dict[str, str] = {}
     for o, bare in marked.items():
         name = _SOLD_OUT_PRICE_TAIL_RE.sub('', bare).strip()
+        coded = _CODE_LETTER_OPTION_RE.fullmatch(name)
+        if coded and len(letters) == 1 and size_letters(coded.group(1)) == letters:
+            same[o] = next(iter(letters))
+            continue
         # 값이 붙어 있던 줄만 본다 — 값 없는 줄은 위에서 이미 맞춰 봤다
         if name and name != bare and _norm(name) in pieces and not color_code_conflict(wanted, name):
             same[o] = _norm(name)

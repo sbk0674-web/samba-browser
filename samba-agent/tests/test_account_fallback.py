@@ -232,3 +232,24 @@ def test_품절_표시_항목은_목록_뒤쪽에_있어도_그대로_보인다(
     assert sold_out_option_matches(options, '260') == ['260 품절']
     # 목록에 아예 없는 옵션은 품절 확증이 아니다
     assert sold_out_option_matches(['240', '250 품절'], '260') == []
+
+
+def test_코드와_글자를_같이_적은_품절_줄을_글자_사이즈로_확정한다() -> None:
+    """실기 2026-12-15 롯데온 21315238792883299 — 주문 '블루 S' ↔ '[품절] 093(S)' 를 못 맞춰 '선택지에 없다'로 멈췄다."""
+    options = [
+        '085(WS) 35,280 3개 남음 (품절임박)',
+        '085(WS)',
+        '35,280',
+        '090(WM) 35,280 7개 남음',
+        '[품절] 092(WL) 35,280 재입고 알림',
+        '[품절] 093(S) 35,280 품절',
+        '[품절] 095(M) 35,280 품절',
+        '[품절] 110(XXL) 35,280 품절',
+    ]
+    assert sold_out_option_matches(options, '블루 S') == ['[품절] 093(S) 35,280 품절']
+    assert sold_out_option_matches(options, '블루 2XL') == ['[품절] 110(XXL) 35,280 품절']
+    # 여성용(WS·WL)은 S·L 이 아니고, 목록에 없는 사이즈는 품절 확증이 아니다
+    assert sold_out_option_matches(['[품절] 085(WS) 35,280 품절'], '블루 S') == []
+    assert sold_out_option_matches(options, '블루 L') == []
+    # 숫자 사이즈가 같이 적힌 주문은 숫자가 사이즈다 — 글자로 확정하지 않는다
+    assert sold_out_option_matches(options, '블루 85 S') == []
