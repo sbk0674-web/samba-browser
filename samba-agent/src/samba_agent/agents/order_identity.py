@@ -289,6 +289,10 @@ def colors_in(text: object) -> set[str]:
     # 블랙 페퍼콘스(Black Peppercorn)는 언더아머의 짙은 갈색 이름이다 — 블랙이 아니라 브라운이다
     # (실기 2026-12-08 29CM 언더아머 크로스백 로우 21315235910273299: 색 칸이 'Brown' 하나뿐인 상품에 '블랙 페퍼콘스 MD' 주문이 색 불일치로 세 계정 모두 불가)
     t = re.sub(r'블랙\s*페퍼콘스?|black\s*peppercorns?', ' 브라운 ', t)
+    # 샌드스톤(Sandstone, 크록스 색코드 0LH)은 황갈색 계열 이름이다 — 판매처마다 샌드·베이지·브라운으로 적는다
+    # (실기 2026-12-14 21315238610113299: 품번 211380-0LH 주문 '샌드스톤'을 롯데백화점 '브라운' 상품에서 담았는데
+    # '샌드'로만 읽어 색 불일치로 결제를 막았다)
+    t = re.sub(r'샌드\s*스톤|sand\s*stone', ' 샌드 베이지 브라운 ', t)
     out = {c for ko, c in _KO_COLOR.items() if ko in t and c in _EN_COLORS}
     out |= {c for c in _EN_COLORS if re.search(r'(?<![a-z])' + c + r'(?![a-z])', t)}
     out |= {_COLOR_CODES[m] for m in re.findall(r'(?<![a-z])([a-z]{3})\d(?![a-z0-9])', t) if m in _COLOR_CODES}
