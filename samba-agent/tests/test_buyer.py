@@ -3290,3 +3290,30 @@ def test_사이트가_쿠폰_불가라고_알린_계정은_AI_지적으로_다�
     pricey = {**quote, 'cost': 70000}
     flags = buyer._quote_flags(assignment(reg), [('a', pricey), ('b', dict(quote))])
     assert list(flags) == ['a']
+
+
+@respx.mock
+def test_결제수단_후보가_하나면_모델에게_묻지_않는다(reg):
+    """렉스몬드처럼 견적 없이 후보가 하나만 남으면 그 수단으로 산다 — 모델 '판단 불가' 정지(실기 2026-12-14) 방지."""
+    respx.post(f'{URL}/tool/run_script').mock(
+        side_effect=route_run_script(
+            {
+                'musinsa_product_snapshot': {**SNAPSHOT_OK, 'methods': ['현대']},
+                'musinsa_set_shipping': SHIPPING_ECHO,
+            }
+        )
+    )
+    respx.post(f'{URL}/tool/get_page').mock(return_value=page('결제수단 선택'))
+    respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
+    mock_accounts()
+    mock_fill_secret()
+
+    def decide(prompt, model):
+        if '결제수단 후보' in prompt:
+            return model(choice='판단 불가', reason='견적 없음')
+        return model(choice='260', reason='주문 사이즈와 일치')
+
+    a = assignment(reg).model_copy(update={'options': {}})
+    out = agent(reg, decide)(a)
+    assert out.status == 'ok', out.reason
+    assert out.payload['card'] == '현대'

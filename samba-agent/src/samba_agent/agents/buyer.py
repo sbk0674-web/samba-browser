@@ -6156,6 +6156,10 @@ try {
         elif not card and any(quote_provider(m) == 'site' for m in methods):
             card = next(m for m in methods if quote_provider(m) == 'site')
             self.note('수단 선택', f'{card} — 견적 없음, 사이트 머니 기본(무신사머니)')
+        elif not card and len(methods) == 1:
+            # 고를 게 하나뿐인데 모델에게 물으면 '판단 불가'로 멈춘다(실기 2026-12-14 렉스몬드)
+            card = methods[0]
+            self.note('수단 선택', f'{card} — 후보가 하나')
         elif not card:
             chosen = self.decide_once(
                 f'{a.rules}\n\n결제수단 후보 {methods} 중 원가 규칙에 가장 맞는 것을 고르라.',
