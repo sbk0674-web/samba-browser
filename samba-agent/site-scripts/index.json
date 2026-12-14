@@ -896,7 +896,7 @@
   {
     "name": "rexmonde_bundle_cart",
     "host": "rexmonde.com",
-    "description": "렉스몬드 묶음 구매(결제 없음): mode=cart 는 쇼핑백을 비우고 여러 줄(상품·옵션·수량)을 담아 쇼핑백 탭을 열어 두고 lines(줄별 ok·why·name·label)/in_basket/basket_tab 를 돌려준다. mode=clear 는 쇼핑백 비우기만. mode=read 는 열린 주문서(tab)를 읽는다(items/cnt/total/ship_fee/methods).",
+    "description": "렉스몬드 묶음 구매(결제 없음): mode=cart 는 쇼핑백을 비우고 여러 줄(상품·옵션·수량)을 담아 쇼핑백 탭을 열어 두고 lines(줄별 ok·why·name·label)/in_basket/basket_tab 를 돌려준다(in_basket 이 요청 줄 수와 다르면 ok:false, error basket_count). mode=clear 는 쇼핑백 비우기만. mode=read 는 열린 주문서(tab)를 읽는다(items/cnt/total/ship_fee/methods).",
     "params": [
       "mode — cart · clear · read",
       "lines — [{key, sku(상품번호·URL), size(옵션 글자), qty}]",

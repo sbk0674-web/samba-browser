@@ -108,4 +108,5 @@ for (const ln of L) {
 // 3) 쇼핑백을 다시 열어 둔다(혜택 판정·주문서는 rexmonde_basket_check)
 await basket()
 const inBag = [...(await tree()).matchAll(/name=BasketPrdQty\[(\d+)\]/g)].length
-return { ok: true, mode, lines: res, in_basket: inBag, cleared, basket_tab: bt }
+// 담긴 줄 수가 요청과 다르면 실패(구매 한도로 안 담겨도 줄은 ok 로 남는다)
+return { ok: inBag === L.length, error: inBag === L.length ? undefined : 'basket_count', mode, lines: res, in_basket: inBag, cleared, basket_tab: bt }

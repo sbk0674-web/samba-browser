@@ -6419,10 +6419,18 @@ try {
                 raise rb.wait_failure('못 담은 주문을 빼니 할인가 합계 15만원 미만 — 결제하지 않음')
         if not any(m.key == a.order.wave_key for m in members):  # type: ignore[attr-defined]
             raise rb.wait_failure('이 주문을 장바구니에 못 담았다 — 결제하지 않음')
-        if cart.get('error') or not cart.get('basket_tab'):
+        # 스크립트의 basket_count 는 못 담은 줄까지 센 값이다 — 뺀 뒤의 담을 줄 수로 다시 대조한다
+        error = None if cart.get('error') == 'basket_count' else cart.get('error')
+        if not error and cart.get('basket_tab') and cart.get('in_basket') != len(members):
             raise self._rexmonde_bundle_stop(
-                f'cart:{cart.get("error")}',
-                f'묶음 쇼핑백을 못 만들었다({cart.get("error")}: {str(cart.get("note") or "")[:120]})',
+                'cart:basket_count',
+                f'쇼핑백 줄 수 {cart.get("in_basket")} ≠ 담을 줄 수 {len(members)}(구매 한도·담기 실패 확인)',
+                members,
+            )
+        if error or not cart.get('basket_tab'):
+            raise self._rexmonde_bundle_stop(
+                f'cart:{error}',
+                f'묶음 쇼핑백을 못 만들었다({error}: {str(cart.get("note") or "")[:120]})',
                 members,
             )
         # 쇼핑백 판정 — 줄마다 즉시할인 '적용' 을 고르고 되읽은 뒤 회원 혜택 문구·할인·배송비를 본다(사이트 문구가 최종 판정)

@@ -1,8 +1,8 @@
 // 렉스몬드 쇼핑백 판정(결제 없음, 2026-12-14 실기). 줄마다 즉시할인 '적용' 라디오를 누르고 회원 혜택 문구·할인·배송비를 읽는다.
-// 적용 확인은 금액으로 한다(트리로는 고른 상태를 알 수 없다): 추가 금액 문구가 없는데 총 할인금액이 0 이면 discount_not_applied
+// 적용 확인은 금액으로 한다(트리로는 고른 상태를 알 수 없다): 추가 금액 문구가 없으면 총 할인금액>0 이고 줄마다 '회원 등급 추가 할인'>0 이어야 한다(아니면 discount_not_applied)
 // args.tab(쇼핑백 탭), profile, go — go 참이고 혜택 조건(추가 금액 문구 없음·총 할인금액>0·배송비 0)이 모두 맞을 때만
 //  'N원 결제하기' 링크(결제가 아니라 주문서 order_view 로 가는 버튼)를 누른다. 혜택 미달이면 누르지 않는다(비우기는 호출부가 cart mode=clear)
-// 반환 {ok, rows, need_more, discount, sale, ship_fee, total, selected, went, order_tab, error?, why?}
+// 반환 {ok, rows, need_more, discount, sale, ship_fee, total, line_discounts, applied, selected, went, order_tab, error?, why?}
 const num = s => parseInt(String(s || '').replace(/[^\d]/g, ''), 10) || 0
 const tree = async () => String((await page.get({})).tree)
 const lines = async () => (await tree()).split('PAGE TEXT')[0].split('\n').filter(l => /^\[\d+\]/.test(l))
@@ -34,22 +34,28 @@ for (const k of rows) {
 await sleep(500)
 // 할인 반영이 늦을 수 있어 할인금액이나 추가 금액 문구가 보일 때까지 잠깐 기다린다
 const NEED = /([\d,]+)\s*원\s*이상의 상품 추가 시 회원 전용 할인/
+// 할인은 '-45,080' 처럼 음수 부호(-, −)가 붙어 나온다 — 절대값으로 읽는다
+const DISC = /총 할인금액\s*[-−]?\s*([\d,]+)/
+const lineDisc = t => [...t.matchAll(/회원 등급 추가 할인\s*:\s*[-−]?\s*([\d,]+)/g)].map(m => num(m[1]))
+const linesOk = d => d.length === rows.length && d.every(n => n > 0)
 let tx = ''
 for (let i = 0; i < 10; i++) {
   tx = await txt()
-  if (/최종 결제금액 [\d,]+/.test(tx) && (NEED.test(tx) || won(tx, /총 할인금액\s*([\d,]+)/) > 0)) break
+  if (/최종 결제금액 [\d,]+/.test(tx) && (NEED.test(tx) || (won(tx, DISC) > 0 && linesOk(lineDisc(tx))))) break
   await sleep(400)
 }
 const sm = tx.match(/배송비\s*(무료|\+?\s*[\d,]+)\s*(?:원\s*)?최종 결제금액/)
 const R = {
   ok: true, rows: rows.length,
   need_more: won(tx, NEED),
-  discount: won(tx, /총 할인금액\s*([\d,]+)/), sale: won(tx, /선택한 상품 \(\d+\) 할인가\s*([\d,]+)/),
+  discount: won(tx, DISC), sale: won(tx, /선택한 상품 \(\d+\) 할인가\s*([\d,]+)/),
   ship_fee: sm ? (/무료/.test(sm[1]) ? 0 : num(sm[1])) : null, total: won(tx, /최종 결제금액\s*([\d,]+)/),
+  line_discounts: lineDisc(tx), applied: /혜택이 적용되었습니다/.test(tx),
   selected: won(tx, /선택한 상품 \((\d+)\)/), went: false, order_tab: null,
 }
-if (R.need_more === null && !(R.discount > 0)) return { ...R, ok: false, error: 'discount_not_applied', why: 'discount ' + R.discount }
-const benefit = R.need_more === null && R.discount > 0 && R.ship_fee === 0
+if (R.discount === null && R.sale !== null && R.total !== null) R.discount = Math.max(0, R.sale - R.total)
+if (R.need_more === null && !(R.discount > 0 && linesOk(R.line_discounts))) return { ...R, ok: false, error: 'discount_not_applied', why: `discount ${R.discount}, line ${R.line_discounts.filter(n => n > 0).length}/${rows.length}` }
+const benefit = R.need_more === null && R.ship_fee === 0
 if (!args.go || !benefit) return R
 // 주문서로 — 'N원 결제하기' 금액이 최종 결제금액과 같아야 누른다
 const ob = (await lines()).find(l => /\] link "[\d,]+원 결제하기"/.test(l))

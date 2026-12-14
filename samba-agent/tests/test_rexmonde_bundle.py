@@ -380,6 +380,42 @@ def test_basket_unexpected_stops_with_alert(reg, check) -> None:
     assert rb.load()['alerts'] and rb.plan_for('ord_1') is None
 
 
+@pytest.mark.parametrize('cart', [{**CART, 'in_basket': 0}, {**CART, 'ok': False, 'error': 'basket_count', 'in_basket': 1}])
+def test_basket_count_mismatch_waits_with_alert(reg, cart) -> None:
+    """담을 줄 수와 실제 쇼핑백 줄 수가 다르면 결제하지 않고 대기 + 알림."""
+    wave = bundle_wave()
+    ag, calls = make_buyer(reg, wave, {'rexmonde_bundle_cart:cart': cart})
+    r = ag(assign(reg, wave, 'ord_1'))
+    assert r.fail_reason is FailReason.REXMONDE_WAIT and '쇼핑백 줄 수' in r.reason
+    assert not any(n == 'rexmonde_basket_check' for n, _ in calls)
+    assert rb.load()['alerts'] and rb.plan_for('ord_1') is None
+
+
+def test_excluded_line_with_matching_basket_count_proceeds(reg) -> None:
+    """못 담은 줄을 뺀 수와 쇼핑백 줄 수가 같으면 스크립트의 basket_count 는 넘긴다."""
+    wave = FakeWave(
+        [
+            row(1, TEKTON, 'SIZE 10', cost=94080),
+            row(2, KINETIC, 'Black-L', cost=80000, sale=110000, revenue=98000, seller='포이즌'),
+            row(3, KINETIC, 'Black-XL', cost=50000),
+        ]
+    )
+    cart = {
+        **CART,
+        'ok': False,
+        'error': 'basket_count',
+        'lines': [*LINES, {'key': 'ord_3', 'ok': False, 'why': 'sold out'}],
+    }
+    scripts = {
+        'rexmonde_bundle_cart:cart': cart,
+        'rexmonde_basket_check': basket(),
+        'rexmonde_bundle_cart:read': form(ITEMS, 174080),
+    }
+    ag, _ = make_buyer(reg, wave, scripts)
+    r = ag(assign(reg, wave, 'ord_1'))
+    assert r.status == 'ok', r.reason
+
+
 def test_bundle_paid_total_under_150k_after_member_discount_ok(reg) -> None:
     """회원 할인 뒤 결제액이 15만원보다 작아도(혜택은 쇼핑백이 판정) 막지 않는다."""
     wave = FakeWave([row(1, TEKTON, 'SIZE 10'), row(2, KINETIC, 'Black-L', sale=60000, revenue=55000)])

@@ -86,15 +86,79 @@ const tabs = { list: async () => [{ id: 'b1', url, active: true }], switch: asyn
 fn(JSON.parse(argsJson), page, tabs, async () => {}).then(r => console.log(JSON.stringify({ r, clicks, sel: S.sel })), e => console.log(JSON.stringify({ thrown: String(e) })))
 """
 
+CART_RUNNER = r"""
+const fs = require('fs')
+const [file, argsJson] = process.argv.slice(2)
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+const fn = new AsyncFunction('args', 'page', 'tabs', 'sleep', fs.readFileSync(file, 'utf8'))
+const page = { get: async () => ({ tree: 'PAGE TEXT: 담긴 상품이 없습니다' }), waitFor: async () => true }
+const tabs = { list: async () => [], switch: async () => {}, close: async () => {}, open: async () => 'tab b1' }
+fn(JSON.parse(argsJson), page, tabs, async () => {}).then(r => console.log(JSON.stringify(r)), e => console.log(JSON.stringify({ thrown: String(e) })))
+"""
+
 SHORT = (
     '상품 정찰가 할인가 회원 혜택 옵션별 비고 120,000 117,600 0 0 즉시할인 적용 적용 안 함 총액 117,600 '
     '선택한 상품 (1) 할인가 117,600 총 할인금액 0 옵션별 비고 0 배송비 +4,000 최종 결제금액 121,600 121,600원 결제하기 '
     '55,920원 이상의 상품 추가 시 회원 전용 할인 & 무료배송 혜택이 제공됩니다.'
 )
 MET = (
-    '즉시할인 적용 적용 안 함 선택한 상품 (2) 할인가 217,600 총 할인금액 43,520 옵션별 비고 0 배송비 0 '
+    '회원 등급 추가 할인: -21,760 0 삭제 즉시할인 적용 적용 안 함 총액 87,040 '
+    '회원 등급 추가 할인: -21,760 0 삭제 즉시할인 적용 적용 안 함 총액 87,040 선택한 상품 (2) 할인가 217,600 총 할인금액 43,520 옵션별 비고 0 배송비 0 '
     '최종 결제금액 174,080 174,080원 결제하기'
 )
+
+
+# 실기(2026-12-14 19:4x) 2줄 혜택 적용 쇼핑백 — 할인금액에 음수 부호가 붙는다
+REAL = (
+    '[Rab]텍톤 자켓 우먼 (Dark Fig Green) (QFG-91-DFG) 옵션 : Dark Fig Green / SIZE 8 옵션변경 - + 변경 110,000 107,800 '
+    '회원 등급 추가 할인: -21,560 0 삭제 즉시할인 적용 적용 안 함 총액 86,240 품절임박여성 [Rab]텍톤 후디 우먼 (Dark Fig Green) '
+    '(QFG-90-DFG) 옵션 : Dark Fig Green / SIZE 10 옵션변경 - + 변경 120,000 117,600 회원 등급 추가 할인: -23,520 0 삭제 '
+    '즉시할인 적용 적용 안 함 총액 94,080 선택한 상품 (2) 할인가 225,400 총 할인금액 -45,080 추가할인 내역 회원 등급별 추가 할인 '
+    '-45,080 옵션별 비고 0 배송비 0 최종 결제금액 180,320 180,320원 결제하기 회원 전용 할인 & 무료배송 혜택이 적용되었습니다.'
+)
+
+
+def _real(tmp_path: Path, text: str) -> dict:
+    return _basket(tmp_path, {'tab': 'b1', 'go': True}, {'rows': ['1', '2'], 'sel': {}, 'total': 180320, 'text': text})
+
+
+@pytest.mark.parametrize('minus', ['-', '−'])
+def test_basket_real_negative_discount_goes(tmp_path: Path, minus: str) -> None:
+    r = _real(tmp_path, REAL.replace('-', minus) if minus != '-' else REAL)['r']
+    assert r['ok'] is True and r['went'] is True, r
+    assert r['discount'] == 45080 and r['sale'] == 225400 and r['total'] == 180320 and r['ship_fee'] == 0
+    assert r['line_discounts'] == [21560, 23520] and r['applied'] is True
+
+
+def test_basket_discount_falls_back_to_sale_minus_total(tmp_path: Path) -> None:
+    r = _real(tmp_path, REAL.replace('총 할인금액 -45,080', '총 할인금액'))['r']
+    assert r['ok'] is True and r['discount'] == 45080, r
+
+
+@pytest.mark.parametrize('second', ['', '회원 등급 추가 할인: 0 0 삭제'])
+def test_basket_line_without_discount_stops(tmp_path: Path, second: str) -> None:
+    """총 할인금액이 있어도 줄 하나에 회원 할인이 없으면 주문서로 가지 않는다."""
+    o = _real(tmp_path, REAL.replace('회원 등급 추가 할인: -23,520 0 삭제', second))
+    assert o['r']['ok'] is False and o['r']['error'] == 'discount_not_applied', o
+    assert 55 not in o['clicks']
+
+
+@pytest.mark.parametrize(('lines', 'ok'), [([{'key': 'a', 'sku': '', 'qty': 2}], False), ([], True)])
+def test_cart_reports_basket_count_mismatch(tmp_path: Path, lines: list, ok: bool) -> None:
+    """담긴 줄 수가 요청 줄 수와 다르면 ok:false — 실기: 구매 한도로 수량 2가 안 담겼는데 ok:true 였다."""
+    runner = tmp_path / 'cart.js'
+    runner.write_text(CART_RUNNER, encoding='utf-8')
+    out = subprocess.run(
+        [NODE, str(runner), str(SCRIPTS / 'rexmonde_bundle_cart.js'), json.dumps({'mode': 'cart', 'lines': lines})],
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        check=False,
+    )
+    assert out.returncode == 0, out.stderr
+    r = json.loads(out.stdout.strip().splitlines()[-1])
+    assert r['ok'] is ok and r['in_basket'] == 0 and r['basket_tab'] == 'b1', r
+    assert r.get('error') == (None if ok else 'basket_count')
 
 
 def _basket(tmp_path: Path, args: dict, state: dict) -> dict:
@@ -133,13 +197,13 @@ def test_basket_met_selects_apply_and_goes_to_order_form(tmp_path: Path) -> None
 def test_basket_zero_discount_without_need_more_stops(tmp_path: Path) -> None:
     """추가 금액 문구가 없는데 총 할인금액이 0 이면 적용 실패로 보고 주문서로 가지 않는다."""
     text = MET.replace('총 할인금액 43,520', '총 할인금액 0')
-    o = _basket(tmp_path, {'tab': 'b1', 'go': True}, {'rows': ['1'], 'sel': {'1': 'off'}, 'total': 174080, 'text': text})
+    o = _basket(tmp_path, {'tab': 'b1', 'go': True}, {'rows': ['1', '2'], 'sel': {'1': 'off'}, 'total': 174080, 'text': text})
     assert o['r']['ok'] is False and o['r']['error'] == 'discount_not_applied', o
     assert 55 not in o['clicks']
 
 
 def test_basket_go_false_never_clicks_order(tmp_path: Path) -> None:
-    o = _basket(tmp_path, {'tab': 'b1'}, {'rows': ['1'], 'sel': {'1': 'on'}, 'total': 174080, 'text': MET})
+    o = _basket(tmp_path, {'tab': 'b1'}, {'rows': ['1', '2'], 'sel': {'1': 'on', '2': 'on'}, 'total': 174080, 'text': MET})
     assert o['r']['ok'] is True and o['r']['went'] is False and 55 not in o['clicks']
 
 
