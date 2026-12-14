@@ -9,18 +9,19 @@ import json
 import logging
 import re
 from collections.abc import Callable
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import urlparse, urlsplit
 
 from samba_agent import local_aliases
 from samba_agent.agents.base import AgentBase, AgentFailure, run_agent, split_page_dialogs
 from samba_agent.agents.buyer import (
     DIRECT_CARD_METHODS,
-    POINTS_ONLY_METHOD,
     OFFICE_SHIPPING,
+    POINTS_ONLY_METHOD,
     address_districts,
-    product_no_of,
     key_in_text,
+    product_no_of,
     road_key,
     size_letters,
 )
@@ -35,6 +36,7 @@ from samba_agent.failures import FailReason
 from samba_agent.ops.masking import mask_text
 from samba_agent.profiles import profile_of, same_profile
 from samba_agent.queue import pay_guard
+from samba_agent.settings import DEFAULT_ROOT
 from samba_agent.sources import default_sources
 from samba_agent.wave.client import WaveClient, WaveError
 
@@ -986,6 +988,45 @@ def _tabs_list(raw: object) -> list[dict[str, object]]:
 # 사람 승인 요청 횟수 — 2번 요청 뒤에도 안 되면 삼바웨이브 메모 후 멈춘다. 1시간 뒤 큐가 다시 넣는다
 # (사용자 규칙 2026-11-04 3번 → 2026-11-28 "최대 2번, 결제 없으면 1시간 후 큐에 다시" — intake KAKAO_REQUEUE_AFTER)
 KAKAO_HUMAN_ROUNDS = 2
+# 카카오페이 승인 PC 알림은 주문마다 처음 한 번만 띄운다(사용자 2026-12-14 "최초 1회만 — 자리에 없을 때 계속 쌓여만 있다").
+# 1시간마다 다시 시도하고 한 번에 2회 요청해 알림이 쌓였다. 알림을 보낸 주문번호를 이 파일에 남겨 재시작 뒤에도 기억한다
+KAKAO_TOAST_SENT_FILE = DEFAULT_ROOT / 'kakao_toast_sent.json'
+KAKAO_TOAST_KEEP_DAYS = 14
+
+
+def kakao_toast_first_time(order_no: str, path: Path | None = None, now: datetime | None = None) -> bool:
+    """이 주문에 카카오페이 승인 알림을 아직 안 띄웠으면 기록하고 True. 이미 띄웠으면 False.
+
+    파일을 못 읽거나 못 써도 결제 흐름은 막지 않는다 — 읽기 실패면 처음으로 보고 알린다(알림이 빠지는 것보다 낫다).
+    """
+    key = str(order_no or '').strip()
+    if not key:
+        return True
+    target = path or KAKAO_TOAST_SENT_FILE
+    stamp = now or datetime.now(UTC)
+    try:
+        sent = json.loads(target.read_text(encoding='utf-8'))
+        if not isinstance(sent, dict):
+            sent = {}
+    except (OSError, ValueError):
+        sent = {}
+    if key in sent:
+        return False
+    cutoff = stamp - timedelta(days=KAKAO_TOAST_KEEP_DAYS)
+    kept: dict[str, str] = {}
+    for k, v in sent.items():
+        try:
+            if datetime.fromisoformat(str(v)) >= cutoff:
+                kept[str(k)] = str(v)
+        except ValueError:
+            continue
+    kept[key] = stamp.isoformat()
+    try:
+        target.write_text(json.dumps(kept, ensure_ascii=False), encoding='utf-8')
+    except OSError:
+        logging.getLogger(__name__).warning('카카오 알림 기록 실패(무시): %s', target)
+    return True
+
 # 카카오페이 사람 승인 요청 시간(KST). 2026-11-04 업무시간(8~18시)만 → 2026-11-05 사용자 "야근 많으니 그냥 요청해" 로 종일
 KAKAO_WORK_HOURS = (0, 24)
 
@@ -1197,6 +1238,7 @@ class PayerAgent(AgentBase):
         """삼바웨이브 클라이언트를 꽂는다. 배선은 factory 가 한다."""
         self._wave = wave
         import hashlib
+
         from samba_agent.agents.naverpay import NAVER_PREPARE_JS
 
         logging.getLogger(__name__).info(
@@ -1322,10 +1364,12 @@ class PayerAgent(AgentBase):
         amount = _as_won(a.handoff.get('paid'))
         # 사람에게 3번 요청한다(사용자 규칙 2026-11-04) — 회차마다 알림을 다시 띄우고 3분씩 기다린다
         for round_no in range(1, KAKAO_HUMAN_ROUNDS + 1):
-            toast.show(
-                f'카카오페이 결제 승인 요청 {round_no}/{KAKAO_HUMAN_ROUNDS}',
-                f'{a.order.order_no} {amount} — 업무폰 카카오페이 결제요청을 승인해 주세요(3분)',
-            )
+            # PC 알림은 이 주문의 첫 요청 한 번만(사용자 2026-12-14) — 재요청·1시간 재시도는 메모만 남긴다
+            if round_no == 1 and kakao_toast_first_time(a.order.order_no):
+                toast.show(
+                    '카카오페이 결제 승인 요청',
+                    f'{a.order.order_no} {amount} — 업무폰 카카오페이 결제요청을 승인해 주세요',
+                )
             self.note('카카오페이', f'사람 승인 요청 {round_no}/{KAKAO_HUMAN_ROUNDS} — {amount}')
             for _ in range(KAKAO_HUMAN_WAIT_TRIES):
                 page = self._success_page(a)
@@ -1977,6 +2021,7 @@ class PayerAgent(AgentBase):
     def _prepare_naver_card(self, a: Assignment) -> bool:
         """네이버 결제창에서 현대카드를 확인하고 동의 버튼을 누른다. 비밀번호만으로 결제가 끝났으면 True."""
         import hashlib
+
         from samba_agent.agents.naverpay import NAVER_PREPARE_JS
 
         self.note('네이버 카드 검사판', hashlib.sha256(NAVER_PREPARE_JS.encode()).hexdigest()[:12])

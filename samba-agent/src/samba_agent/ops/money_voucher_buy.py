@@ -38,6 +38,7 @@ from typing import Any
 import httpx
 
 from samba_agent.agents.base import PAGE_DIALOGS_KEY, split_page_dialogs
+from samba_agent.agents.buyer import ALREADY_SIGNED_IN, LOGIN_SUBMITTED
 from samba_agent.agents.payer import _LOTTECARD_CODE_JS, _LOTTECARD_DONE_JS, DECLINED_MARKERS
 from samba_agent.bridge.client import BridgeClient, BridgeError
 from samba_agent.ops.masking import mask_text
@@ -77,7 +78,11 @@ COMPLETE_WAIT_S = 40.0  # 폰 승인 'ok' 뒤 주문 완료 화면을 기다리�
 POPUP_CLOSE_WAIT_S = 15.0  # 헥토 창을 닫은 뒤 결제창이 실제로 사라질 때까지 기다리는 최대 초(2026-12-01)
 STATE_KEEP = 50
 
-TOOLS = ('run_js', 'list_tabs', 'close_tab', 'switch_tab', 'phone_approve_payment')
+TOOLS = ('run_js', 'list_tabs', 'close_tab', 'switch_tab', 'phone_approve_payment', 'login')
+# 상품 페이지가 로그아웃이면 삼바브라우저 자동로그인(금고 계정)으로 한 번 들어간다(사용자 2026-12-14 "자동로그인 쓰는데 뭐가 문제냐").
+# 전에는 login 도구가 없어 cheld0623·granddepot 이 로그아웃이면 매번 '로그인 안 됨'으로 중단만 했다
+NOT_SIGNED_IN_WHY = '로그인 안 됨(로그아웃 링크 없음)'
+LOGIN_SETTLE_S = 2.5
 
 # 선물 받는 분 방식 — 옵션 값 → 주문서 라디오 이름
 SEND_VIA = {'contact': '연락처로 보내기', 'kakao': '카카오톡으로 보내기', 'link': '링크로 보내기'}
@@ -1211,9 +1216,35 @@ class Runner:
         return n
 
     # ─ 2. 주문서 ─
+    def auto_login(self, tab: str) -> bool:
+        """로그아웃된 상품 탭에서 삼바브라우저 자동로그인(금고에 저장된 같은 이름 계정)을 부른다.
+
+        비밀번호는 앱이 금고에서 직접 넣는다 — 이 코드는 값을 보지 않는다. 성공이면 True.
+        """
+        try:
+            self.bridge.call('switch_tab', id=tab)
+            out = str(self.bridge.call('login', accountLabel=self.profile).result or '').strip()
+            if out.startswith(LOGIN_SUBMITTED):
+                time.sleep(LOGIN_SETTLE_S)
+                out = str(self.bridge.call('login', accountLabel=self.profile).result or '').strip()
+        except BridgeError as e:
+            log.warning('무신사 자동로그인 실패(%s): %s', self.profile, mask_text(str(e))[:120])
+            self.summary['auto_login'] = f'오류: {mask_text(str(e))[:80]}'
+            return False
+        ok = out.startswith(ALREADY_SIGNED_IN)
+        self.summary['auto_login'] = '성공' if ok else mask_text(out)[:80]
+        log.info('무신사 자동로그인 %s: %s', self.profile, self.summary['auto_login'])
+        return ok
+
     def open_checkout(self) -> OrderForm:
         r = self.js(_js(_OPEN_JS, URL=self.product_url, PROFILE=self.profile))
         self.tab = r.get('tab') or self.tab
+        # 로그아웃이면 자동로그인 한 번 → 상품 페이지를 새로 열어 다시 본다(안 되면 예전처럼 중단)
+        if r.get('ok') is False and r.get('why') == NOT_SIGNED_IN_WHY and self.tab and self.auto_login(str(self.tab)):
+            with contextlib.suppress(BridgeError):
+                self.bridge.call('close_tab', id=str(self.tab))
+            r = self.js(_js(_OPEN_JS, URL=self.product_url, PROFILE=self.profile))
+            self.tab = r.get('tab') or self.tab
         dialogs = r.get(PAGE_DIALOGS_KEY)
         messages = list(dialogs) if isinstance(dialogs, list) else []
         if r.get('ok') is False and isinstance(r.get('product_dialog'), str):

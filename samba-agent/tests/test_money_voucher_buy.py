@@ -1034,3 +1034,82 @@ def test_main_preflight_block_marks_last_step(tmp_path: Path, capsys):
     assert m.main(['--stage', 'pay', '--state', str(st), '--no-slack']) == 2
     s = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert s['result'] == m.R_ABORT and s['last_step'] == 'preflight'
+
+
+# ─── 상품 페이지 로그아웃 → 삼바브라우저 자동로그인(사용자 2026-12-14) ───
+
+
+class LoginBridge:
+    """상품 페이지 열기 스크립트에 차례로 답하고, login 도구 호출을 기록하는 가짜 브릿지."""
+
+    def __init__(self, opens: list[dict], login_replies: list[str]) -> None:
+        self.opens = list(opens)
+        self.login_replies = list(login_replies)
+        self.calls: list[tuple[str, dict]] = []
+
+    def call(self, name: str, **kw: object) -> _Res:
+        import json
+
+        self.calls.append((name, dict(kw)))
+        if name == 'login':
+            return _Res(self.login_replies.pop(0))
+        if name in ('switch_tab', 'close_tab'):
+            return _Res('ok')
+        code = str(kw.get('code') or '')
+        if '로그아웃 링크 없음' in code:
+            return _Res(json.dumps(self.opens.pop(0)))
+        raise AssertionError(f'예상 밖 호출: {name} {code[:60]}')
+
+
+def _login_runner(tmp_path: Path, b: LoginBridge, monkeypatch) -> m.Runner:
+    monkeypatch.setattr(m, 'LOGIN_SETTLE_S', 0)
+    r = m.Runner(
+        b,  # type: ignore[arg-type]
+        'popup',
+        'link',
+        1,
+        m.Notifier(False, None),
+        tmp_path / 'state.json',
+        m._new_run('popup'),
+        sleep=lambda s: None,
+    )
+    r.profile = 'cheld0623'
+    return r
+
+
+def test_로그아웃이면_자동로그인하고_상품페이지를_다시_연다(tmp_path, monkeypatch):
+    b = LoginBridge(
+        [
+            {'ok': False, 'tab': 't1', 'why': m.NOT_SIGNED_IN_WHY},
+            {'ok': False, 'tab': 't2', 'why': '선물하기 (회원 전용) 버튼 없음'},
+        ],
+        ['submitted: login form filled', 'already signed in'],
+    )
+    r = _login_runner(tmp_path, b, monkeypatch)
+    with pytest.raises(m.Abort, match='선물하기'):
+        r.open_checkout()
+    names = [n for n, _ in b.calls]
+    assert names.count('login') == 2
+    assert ('login', {'accountLabel': 'cheld0623'}) in b.calls
+    assert ('close_tab', {'id': 't1'}) in b.calls  # 로그인한 탭은 닫고 새로 연다
+    assert r.summary['auto_login'] == '성공'
+
+
+def test_자동로그인이_안_되면_예전처럼_로그인_안_됨으로_중단한다(tmp_path, monkeypatch):
+    b = LoginBridge(
+        [{'ok': False, 'tab': 't1', 'why': m.NOT_SIGNED_IN_WHY}],
+        ['no saved account for this host'],
+    )
+    r = _login_runner(tmp_path, b, monkeypatch)
+    with pytest.raises(m.Abort, match='로그인 안 됨'):
+        r.open_checkout()
+    assert [n for n, _ in b.calls].count('login') == 1
+    assert not b.opens  # 상품 페이지를 다시 열지 않는다
+
+
+def test_로그인돼_있으면_login을_부르지_않는다(tmp_path, monkeypatch):
+    b = LoginBridge([{'ok': False, 'tab': 't1', 'why': '선물하기 (회원 전용) 버튼 없음'}], [])
+    r = _login_runner(tmp_path, b, monkeypatch)
+    with pytest.raises(m.Abort):
+        r.open_checkout()
+    assert 'login' not in [n for n, _ in b.calls]
