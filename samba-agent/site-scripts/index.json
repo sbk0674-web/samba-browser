@@ -164,7 +164,7 @@
       "card — 네이버페이·카카오페이·토스페이·페이코·삼성페이·렉스몬드페이·신용카드·계좌이체·무통장·휴대폰",
       "profile — 탭 프로필",
       "dryRun — 참이면 결제하기 직전 멈춤",
-      "expect — {name, option, selected, product_no, items?:[{name, option, qty}]}",
+      "expect — {name, option, selected, product_no, items?}",
       "amount — 예상 결제금액(넘으면 멈춤)",
       "tab — 주문서 탭 id"
     ]
