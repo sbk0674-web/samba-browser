@@ -3350,7 +3350,7 @@ try {
         self.step(f'{self.spec.name}: 계정 목록 확인')
         self.tool('new_tab', url=home)
         self.tool('wait', ms=_LOGIN_SETTLE_MS)
-        listed = self.tool('list_accounts', host=host)
+        listed = self._list_accounts_retry(host)
         labels, locked = parse_account_labels(listed)
         if locked or not labels:
             raise AgentFailure(
@@ -3388,7 +3388,7 @@ try {
         self.step(f'{self.spec.name}: 계정 목록 확인')
         self.tool('new_tab', url=home)
         self.tool('wait', ms=_LOGIN_SETTLE_MS)
-        raw = self.tool('list_accounts', host=host)
+        raw = self._list_accounts_retry(host)
         labels, _locked = parse_account_labels(raw)
         out = [first]
         for label in labels:
@@ -3419,12 +3419,31 @@ try {
         big = 10**6
         return sorted(accounts, key=lambda acc: (ranks.get(acc, big), accounts.index(acc)))
 
+    def _list_accounts_retry(self, host: str, tries: int = 3) -> str:
+        """앱 list_accounts 를 부른다. 계정이 하나도 안 읽히면(현재 탭 호스트 모름·다른 탭이 앞에 있음) 그 사이트 탭을
+        앞에 세우고 잠시 기다린 뒤 다시 묻는다 — 새 탭이 덜 떠서 한 번 비어 온 것을 '계정 없음'으로 멈추지 않는다.
+
+        금고 잠김(vaultLocked)은 일시 오류가 아니라서 다시 묻지 않는다.
+        (실기 2026-12-15 21315238989113299: 무신사→29CM 교차 비교로 29CM 를 사는 단계에서 두 번 연속
+        '소싱처 계정 없음/금고 잠김' — 같은 계정 목록이 몇 분 뒤 정상으로 읽혔다)
+        """
+        raw = ''
+        for attempt in range(max(1, tries)):
+            raw = self.tool('list_accounts', host=host)
+            labels, locked = parse_account_labels(raw)
+            if labels or locked or attempt == tries - 1:
+                break
+            self.note('계정 목록', f'{host}: 계정이 안 읽혀 탭을 앞에 세우고 다시 묻는다({attempt + 1}/{tries})')
+            self._focus_host_tab(host)
+            self.tool('wait', ms=_LOGIN_SETTLE_MS)
+        return raw
+
     def _first_account(self, source: Source) -> tuple[list[str], bool]:
         home = self._home()
         host = source.login_host or urlparse(home).hostname or ''
         self.tool('new_tab', url=home)
         self.tool('wait', ms=_LOGIN_SETTLE_MS)
-        labels, locked = parse_account_labels(self.tool('list_accounts', host=host))
+        labels, locked = parse_account_labels(self._list_accounts_retry(host))
         if locked or not labels:
             raise AgentFailure(
                 'needs_ai',

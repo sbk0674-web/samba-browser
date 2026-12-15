@@ -483,10 +483,36 @@ def test_금고가_잠겼거나_계정이_없으면_사람에게_넘긴다(gener
     else:
         mock_accounts()
         respx.post(f'{URL}/tool/list_accounts').mock(return_value=page('[]'))
+        respx.post(f'{URL}/tool/list_tabs').mock(return_value=page('[]'))
     out = agent(reg, lambda p, m: m(choice='260', reason='x'))(assignment(reg))
     assert (out.status, out.fail_reason) == ('needs_ai', FailReason.PERMISSION_DENIED)
     assert '소싱처 계정 없음/금고 잠김: MUSINSA' in out.reason
     assert not snap.called
+
+
+@respx.mock
+def test_계정_목록이_한_번_비어_와도_탭을_앞에_세우고_다시_읽는다(reg):
+    """실기 2026-12-15 21315238989113299: 새 탭이 덜 떠 list_accounts 가 한 번 비어 오면 '계정 없음'으로 멈췄다."""
+    good = json.dumps([{'label': 'acc1', 'payments': ['site']}], ensure_ascii=False)
+    mismatch = json.dumps({'accounts': [], 'note': 'host unknown'})
+    route = respx.post(f'{URL}/tool/list_accounts').mock(
+        side_effect=[page(mismatch), page(good)]
+    )
+    respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
+    respx.post(f'{URL}/tool/list_tabs').mock(
+        return_value=page(json.dumps([{'id': 't1', 'url': 'https://www.musinsa.com/'}]))
+    )
+    switch = respx.post(f'{URL}/tool/switch_tab').mock(return_value=page('ok'))
+    mus = agent(reg, lambda p, m: m(choice='260', reason='x'))
+    raw = mus._list_accounts_retry('www.musinsa.com')
+    assert route.call_count == 2
+    assert switch.called
+    assert 'acc1' in raw
+    # 금고 잠김은 일시 오류가 아니라 다시 묻지 않는다
+    before = route.call_count
+    route.mock(return_value=page(json.dumps({'vaultLocked': True, 'accounts': []})))
+    mus._list_accounts_retry('www.musinsa.com')
+    assert route.call_count == before + 1
 
 
 @respx.mock
