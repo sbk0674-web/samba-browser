@@ -2486,6 +2486,22 @@ def snapshot_sale_scheduled(out: dict[str, object]) -> bool:
     )
 
 
+# 롯데온 상품 페이지의 수량 칸이 '최소 1개, 최대 N개' 로 한 번에 살 수 있는 수를 막는다. 주문 수량이 N 보다 크면
+# 스크립트가 수량 증가를 누르다 "최대 구매 수량은 N개 입니다." 덮개에 막혀 75초 시간 초과로 끝났다
+# (실기 2026-12-15 20261215104283979:003 노스페이스 4개 — 한도 3개). 스크립트가 이 표시를 돌려주고 멈춘다
+QTY_OVER_MAX_NOTE = 'qty over max'
+
+
+def snapshot_qty_over_max(out: dict[str, object]) -> int | None:
+    """스냅샷이 '주문 수량이 사이트의 1회 최대 구매 수량보다 크다'고 멈췄으면 그 최대 수량, 아니면 None."""
+    if not str(out.get('note') or '').startswith(QTY_OVER_MAX_NOTE):
+        return None
+    try:
+        return int(str(out.get('max_qty')))
+    except ValueError:
+        return 0
+
+
 def is_confirmed_sold_out_skip(skip: str) -> bool:
     """계정 견적 건너뜀 사유가 '주문 옵션이 품절 표시로 떠 있다'·'상품 전체 품절 표시'인가."""
     return SOLD_OUT_LISTED_SKIP in skip or SOLD_OUT_PRODUCT_SKIP in skip
@@ -2568,6 +2584,9 @@ def snapshot_problem(
         if snapshot_sold_out(out):
             return None
         if snapshot_sale_scheduled(out):
+            return None
+        # 주문 수량이 1회 최대 구매 수량보다 크다 — 스크립트 잘못이 아니니 고치지 않는다(호출부가 끝낸다)
+        if snapshot_qty_over_max(out) is not None:
             return None
         if option:
             sel = str(out.get('selected') or '').strip()
@@ -3767,6 +3786,16 @@ try {
             check=lambda o: None if pick_failed(o) else base_check(o),
         )
         snap = self._finish_orders_wizard(snap, args)
+        over_max = snapshot_qty_over_max(snap)
+        if over_max is not None:
+            # 한 번에 살 수 있는 수보다 많이 주문됐다 — 결제 전이다. 나눠 사면 소싱 주문번호가 둘이라 삼바에 한 건으로
+            # 기록할 수 없으니 하네스가 임의로 쪼개지 않는다(사람이 정한다)
+            raise AgentFailure(
+                'needs_ai',
+                f'롯데온 한 번에 최대 {over_max}개까지만 살 수 있다 — 주문 수량 {a.order.qty}개는 한 주문서로 못 산다'
+                '(결제 전, 나눠 사기는 사람이 정한다)',
+                FailReason.UNKNOWN,
+            )
         if snapshot_sale_scheduled(snap):
             scheduled = re.sub(r'^\[\d+\] button\s*"?|"$', '', str(snap['sale_scheduled']))
             raise AgentFailure('needs_ai', f'판매 시작 전 — {scheduled}', FailReason.UNKNOWN)
