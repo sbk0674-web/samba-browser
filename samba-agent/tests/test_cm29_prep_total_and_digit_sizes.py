@@ -73,6 +73,25 @@ const page={waitFor:async()=>{throw new Error('timeout')},
     _node(code, 'cm29_order_prep.js')
 
 
+def test_prep_waits_for_total_after_points_and_never_returns_points_only():
+    """[2026-12-15 살로몬 XT 위스퍼] '모두 사용' 뒤 적립금 줄만 먼저 바뀌고 총액이 잠깐 비면, 총액이 다시 뜰 때까지 기다린다.
+    끝내 안 뜨면 실패로 돌려준다 — 총액 없이 적립금만 돌려주면 하네스가 '포인트 전액 결제 5,450원'으로 오판했다."""
+    code = _PREP_HEAD + r"""
+let used=false,n=0;
+const tree=()=>'[56] button "모두 사용"\nPAGE TEXT: 사용 가능 5,450원 / 보유 5,450원 결제 금액 총 주문 금액 230,000원 '
+  +(!used?'최종 결제 금액 228,000원':(++n>3?'ㄴ 보유 적립금 사용 -5,450원 최종 결제 금액 222,550원':'ㄴ 보유 적립금 사용 -5,450원 최종 결제 금액 원'));
+const page={waitFor:async()=>true,get:async()=>({tree:tree()}),click:async()=>{used=true},url:async()=>'https://www.29cm.co.kr/order/checkout'};
+(async()=>{const r=await run({profile:'acc'},tabs,page,async()=>{});
+ assert.equal(r.ok,true,JSON.stringify(r));assert.equal(r.total,222550);assert.equal(r.points_used,5450);
+ // 총액이 끝내 안 뜨면 ok=false
+ used=false;n=-1e9;
+ const r2=await run({profile:'acc'},tabs,page,async()=>{});
+ assert.equal(r2.ok,false,JSON.stringify(r2));assert.equal(r2.note,'적립금 사용 뒤 총 결제금액 못 읽음');
+})().catch(e=>{console.error(e);process.exit(1)});
+"""
+    _node(code, 'cm29_order_prep.js')
+
+
 def test_prep_unreadable_total_leaves_what_was_on_screen():
     """끝내 못 읽으면 화면에 보인 금액 줄 이름·주소·글자 수를 메모에 남긴다(개인정보 없음) — 원인을 바로 알 수 있게."""
     code = _PREP_HEAD + r"""

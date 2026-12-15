@@ -44,9 +44,14 @@ if (avail > 0 && out.points_used < avail) {
   const b = t.match(/^\[(\d+)\] button "모두 사용"/m)
   if (!b) { out.ok = true; out.note = '모두 사용 버튼 없음 — 그대로 둔다'; return out }
   await page.click(+b[1])
-  for (let i = 0; i < 12; i++) { await sleep(400); ({ t, tx } = await text()); read(tx); if (out.points_used > 0) break }
+  // 적립금 줄이 먼저 바뀌고 총 결제금액은 잠깐 비었다 다시 채워진다 — 둘 다 읽힐 때까지 기다린다.
+  // [2026-12-15 살로몬 XT 위스퍼] 적립금 5,450원만 읽고 총액을 못 읽은 채 끝나, 하네스가 '포인트 전액 결제 5,450원'으로
+  // 오판해 무신사(204,710원) 대신 29CM 를 골랐다 — 실제 총액은 222,550원이었다
+  for (let i = 0; i < 20; i++) { await sleep(400); ({ t, tx } = await text()); read(tx); if (out.points_used > 0 && out.total) break }
   if (!(out.points_used > 0)) { out.note = '모두 사용을 눌렀는데 적립금 사용이 0원이다'; return out }
+  // 29CM 은 적립금이 결제액보다 적을 때만 '모두 사용'을 누른다(위 42줄) — 누른 뒤 총액은 반드시 0원보다 크다
+  if (!out.total) { out.note = '적립금 사용 뒤 총 결제금액 못 읽음'; return out }
 }
-out.ok = !!out.total || out.points_used > 0
+out.ok = !!out.total
 out.note = out.points_used ? '적립금 ' + out.points_used + '원 사용' : null
 return out

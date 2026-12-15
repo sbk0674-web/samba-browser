@@ -31,7 +31,9 @@ if (mode === 'read') {
   if (!/order_view/.test(await page.url())) return { ok: false, error: 'not_order_form' }
   return { ok: true, mode, order_tab: args.tab || null, ...(await form()) }
 }
-for (const x of await tabs.list()) if (/order_view/.test(x.url)) await tabs.close(x.id)
+// 지난번에 남긴 주문서·쇼핑백 탭은 닫고 시작한다 — 쇼핑백 탭(basket_tab)은 부른 쪽이 쓰라고 남기는데,
+// 실패·시험 호출이 닫지 않아 2026-12-15 쇼핑백 탭 19개가 쌓였다(사장님 "탭 왜 이렇게 많이 써?")
+for (const x of await tabs.list()) if (/order_view|baskets\/basket_view/.test(x.url)) await tabs.close(x.id)
 // cart 1) 쇼핑백 비우기(남은 줄이 묶음 주문서에 섞이지 않게)
 const W = /쇼핑백\(\d+품목\)|담긴 상품이 없/
 let bt = null
