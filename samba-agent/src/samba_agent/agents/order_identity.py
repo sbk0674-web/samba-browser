@@ -299,6 +299,15 @@ def colors_in(text: object) -> set[str]:
     return out
 
 
+def _mint_as_green(want: set[str], got: set[str]) -> bool:
+    """주문이 '민트' 인데 상품 쪽 색 이름이 'Green' 뿐이면 같은 색의 다른 이름으로 본다(한 방향만).
+
+    실기 2026-12-15 29CM 언더아머 쇼츠 21315238978413299: 마켓 주문 '민트색 LG' 인데 29CM 상품은 대표 사진이 민트색이고
+    색 칸·선택지가 'Green-LG' 하나의 색뿐이라 세 계정 모두 색 불일치로 멈췄다. 그린 주문에 민트 상품은 되지 않는다.
+    """
+    return want == {'mint'} and got == {'green'}
+
+
 def cross_color_conflict(order_text: object, other_text: object) -> tuple[set[str], set[str]] | None:
     """주문 상품의 색과 다른 사이트에서 찾은 상품의 색이 둘 다 있고 하나도 안 겹치면 (주문 색, 찾은 색). 아니면 None.
 
@@ -307,6 +316,8 @@ def cross_color_conflict(order_text: object, other_text: object) -> tuple[set[st
     """
     want, got = colors_in(order_text), colors_in(other_text)
     if want and got and not (want & got):
+        if _mint_as_green(want, got):
+            return None
         return want, got
     return None
 
@@ -327,10 +338,12 @@ def option_color_filter(wanted: object, options: list[str], picked: list[str]) -
     for o in options:
         listed |= colors_in(o)
     keep: list[str] = []
+    # 선택지 전체의 색이 'Green' 하나뿐이면 주문 '민트' 와 같은 색의 다른 이름이다(민트 선택지가 따로 있으면 해당 없음)
+    single_green = _mint_as_green(want, listed)
     for c in picked:
         got = colors_in(c)
         if got:
-            if got & want:
+            if got & want or (single_green and got == {'green'}):
                 keep.append(c)
         elif not listed or (listed & want):
             keep.append(c)
