@@ -2702,6 +2702,9 @@ def test_무신사_한글_색은_영문_선택지_표기로_넘긴다():
     assert musinsa_color_en('EU 코코아 EU 36 · KR 230') == 'EU 코코아 COCOA EU 36 · KR 230'
     assert musinsa_color_en('03브라운 / S') == '03브라운 BROWN / S'
     assert musinsa_color_en('블랙 270') == '블랙 270'
+    # 락피쉬 앵클 부츠: 주문 '초콜렛' 은 무신사 영문 선택지 CHOCO (실기 2026-12-16)
+    assert musinsa_color_en('EU 초콜렛 EU 38 · KR 240') == 'EU 초콜렛 CHOCO EU 38 · KR 240'
+    assert musinsa_color_en('초콜릿 230') == '초콜릿 CHOCO 230'
     order = OrderRef(order_no='C1', source='MUSINSA', seller='쿠팡', sku='클로그', option='코코아 230', qty=1)
     assert json.loads(snapshot_args('buyer.musinsa', order))['size'] == '코코아 COCOA 230'
     assert json.loads(snapshot_args('buyer.lotteon', order))['size'] == '코코아 230'
