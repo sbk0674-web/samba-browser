@@ -20,10 +20,12 @@ from samba_agent.agents.buyer import (
     OFFICE_SHIPPING,
     POINTS_ONLY_METHOD,
     address_districts,
+    join_size_range,
     key_in_text,
     product_no_of,
     road_key,
     size_letters,
+    size_range_conflict,
 )
 from samba_agent.agents.contracts import AgentResult, Assignment
 from samba_agent.agents.order_identity import (
@@ -469,6 +471,11 @@ def order_form_mismatch(
     product_name = product_name.replace('스트리트톡', '스트릿톡')
     site_name = site_name.replace('스트리트톡', '스트릿톡')
     text = re.sub(r'\s+', ' ', page or '').replace('스트리트톡', '스트릿톡')
+    # 범위 사이즈 주문(S-M)은 사이트가 'SM' 으로 붙여 적는다 — 다른 범위(ML)면 막고, 같으면 'S-M' 으로 펴서 대조한다
+    if size_range_conflict(option, selected):
+        return f'옵션 사이즈 [{option}] 주문인데 주문서엔 {selected.strip()} 이 담겼다'
+    selected = join_size_range(option, selected)
+    text = join_size_range(option, text)
     low = text.lower()
     if color_code_conflict(option, selected):
         return '주문 옵션과 선택된 색상 코드가 다르다 — 결제하지 않음'

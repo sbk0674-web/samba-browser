@@ -1437,6 +1437,34 @@ def size_letters(text: str) -> set[str]:
 _SIZE_LETTER_SAME = {'XXL': '2XL', 'XXXL': '3XL', 'XXS': '2XS', 'XXXS': '3XS'}
 
 
+_SIZE_RANGES = (('S', 'M'), ('M', 'L'), ('L', 'XL'))
+
+
+def _size_range_re(low: str, high: str) -> re.Pattern[str]:
+    """범위 표기 'S-M'·'S/M'·'S~M'·'SM' 을 잡는 정규식(대문자만 — 낱말 속 글자는 잡지 않는다)."""
+    return re.compile(rf'(?<![A-Za-z0-9]){low}\s*[-/~]?\s*{high}(?![A-Za-z0-9])')
+
+
+def join_size_range(wanted: str | None, text: str) -> str:
+    """주문 옵션이 사이즈 범위(S-M 등)면 `text` 의 붙여 쓴 표기('SM')를 'S-M' 으로 편다.
+
+    뉴에라 모자는 S-M 사이즈를 'SM' 으로 적는데, 'SM' 을 S(29CM 표기)로 읽어 맞는 주문서를 막았다
+    (실기 2026-12-15 무신사 21315238943353299). 주문에 범위가 없으면 `text` 는 그대로다.
+    """
+    for low, high in _SIZE_RANGES:
+        pattern = _size_range_re(low, high)
+        if pattern.search(wanted or ''):
+            text = pattern.sub(f'{low}-{high}', text)
+    return text
+
+
+def size_range_conflict(wanted: str | None, picked: str) -> bool:
+    """주문은 범위 하나(S-M)인데 고른 옵션은 다른 범위(ML)인가."""
+    ordered = {r for r in _SIZE_RANGES if _size_range_re(*r).search(wanted or '')}
+    chosen = {r for r in _SIZE_RANGES if _size_range_re(*r).search(picked or '')}
+    return bool(ordered and chosen and not (ordered & chosen))
+
+
 def real_size_letters(text: str) -> set[str]:
     """사이즈 글자 — 진짜 사이즈 글자(S·M·L…)와 FREE 가 같이 있으면 FREE 는 뺀다.
 
@@ -5044,7 +5072,7 @@ try {
             letters
             and not sizes
             and not (letters <= {'FREE', 'ONE'})
-            and not (size_letters(selected) & letters)
+            and not (size_letters(join_size_range(wanted, selected)) & letters)
         ):
             return False
         return bool(self._match_options([selected], wanted))
