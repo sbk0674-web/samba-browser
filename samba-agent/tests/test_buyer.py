@@ -3366,3 +3366,46 @@ def test_결제수단_후보가_하나면_모델에게_묻지_않는다(reg):
     out = agent(reg, decide)(a)
     assert out.status == 'ok', out.reason
     assert out.payload['card'] == '현대'
+
+
+def _prep_agent(spec_name: str, output: dict[str, object]):
+    """주문서 정돈 시험용 가짜 에이전트 — 정돈 스크립트가 output 을 그대로 돌려준다(수리 실패와 같은 경로)."""
+    from samba_agent.agents import buyer as buyer_mod
+
+    agent = buyer_mod.BuyerAgent.__new__(buyer_mod.BuyerAgent)
+    agent.evidence = []
+    agent.spec = type('S', (), {'name': spec_name})()
+    agent.step = lambda *_: None
+    agent.note = lambda *_: None
+    agent.script_json = lambda *_, **__: dict(output)
+    return agent
+
+
+@pytest.mark.parametrize('total', [None, '', '못 읽음', '0', False])
+def test_prep_problem_총액을_못_읽으면_포인트_전액으로_보지_않는다(total):
+    """실기 2026-12-15 29CM: total 없이 적립금 5,450 만 읽힌 결과가 '포인트 전액 결제'로 통과했다."""
+    out = {'ok': True, 'total': total, 'points_used': 5450}
+    problem = _prep_agent('buyer.cm29', out)._prep_problem('buyer05', out)
+    assert problem and '포인트 전액 결제로 보지 않는다' in problem
+
+
+def test_order_prep_총액을_못_읽으면_원가를_만들지_않고_멈춘다():
+    """검사에 걸려도 수리를 못 하면 원래 결과가 돌아온다 — 정돈 단계에서도 멈춰야 한다."""
+    agent = _prep_agent('buyer.cm29', {'ok': True, 'total': None, 'points_used': 5450})
+    snap: dict[str, object] = {'cost': 87000}
+    with pytest.raises(AgentFailure) as caught:
+        agent._order_prep('buyer05', snap)
+    assert '포인트 전액 결제로 보지 않는다' in caught.value.reason
+    assert 'points_only' not in snap and snap['cost'] == 87000
+
+
+@pytest.mark.parametrize('total', [0, 0.0])
+def test_order_prep_총액_숫자_0_은_여전히_포인트_전액(total):
+    """ABC·패션플러스의 진짜 포인트 전액 결제(total 숫자 0)는 그대로다."""
+    out = {'ok': True, 'total': total, 'points_used': 30000, 'reward': 100}
+    agent = _prep_agent('buyer.abc', out)
+    assert agent._prep_problem('buyer01', out) is None
+    snap: dict[str, object] = {}
+    agent._order_prep('buyer01', snap)
+    assert snap['points_only'] is True
+    assert snap['cost'] == 29900.0 and snap['pay_amount'] == 0.0

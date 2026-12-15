@@ -1762,6 +1762,26 @@ def _as_float(value: object) -> float:
         return 0.0
 
 
+TOTAL_UNREAD_WITH_POINTS = (
+    '총 결제금액을 못 읽었는데 적립금만 읽힘 — 포인트 전액 결제로 보지 않는다'
+)
+
+
+def _is_zero_total(total: object) -> bool:
+    """주문서 총액이 실제 숫자 0 인가. None·빈 값·문자열은 '못 읽음'이다."""
+    return isinstance(total, int | float) and not isinstance(total, bool) and total == 0
+
+
+def _total_unread_with_points(out: dict[str, object]) -> bool:
+    """총액은 못 읽었고 사용 적립금만 읽힌 정돈 결과인가 — 전액 결제로 오판하면 원가가 가짜가 된다."""
+    total = out.get('total')
+    return (
+        _as_float(out.get('points_used')) > 0
+        and not _is_zero_total(total)
+        and not _as_float(total) > 0
+    )
+
+
 def shipping_set_problem(shipping: dict[str, object]) -> Callable[[dict[str, object]], str | None]:
     """배송지 입력 검증: 되읽은 이름·주소가 같고 전화 칸 번호(1~3개)를 알려야 통과."""
 
@@ -4316,7 +4336,12 @@ try {
 
     def _prep_problem(self, account: str, o: dict[str, object]) -> str | None:
         """주문서 정돈 결과 검사. 다시 확인 중인 계정은 받은 쿠폰이 실제로 적용됐는지도 본다."""
-        points_only = _as_float(o.get('total')) == 0 and _as_float(o.get('points_used')) > 0
+        if _total_unread_with_points(o):
+            return (
+                f'정돈 실패: {TOTAL_UNREAD_WITH_POINTS}'
+                f'(ok={o.get("ok")}, total={o.get("total")}, note={o.get("note")})'
+            )
+        points_only = _is_zero_total(o.get('total')) and _as_float(o.get('points_used')) > 0
         if not (o.get('ok') and (_as_float(o.get('total')) > 0 or points_only)):
             return f'정돈 실패(ok={o.get("ok")}, total={o.get("total")}, note={o.get("note")})'
         # 스크립트가 돌려준 값을 화면 값과 대조한다 — "쿠폰 적용"이라 보고하고 실제로는 안 붙은 경우를 잡는다
@@ -4514,6 +4539,13 @@ try {
                 f'주문서 정돈 실패: {mask_text(str(out.get("note") or "")[:80])}',
                 FailReason.UNKNOWN,
             )
+        # 검사에 걸려도 수리를 못 하면 원래 결과가 돌아온다(script_json) — 여기서 한 번 더 멈춘다
+        if _total_unread_with_points(out):
+            raise AgentFailure(
+                'needs_ai',
+                f'주문서 정돈 실패: {TOTAL_UNREAD_WITH_POINTS}',
+                FailReason.UNKNOWN,
+            )
         used = _as_float(out.get('points_used'))
         snap['points_used'] = used
         # 계정 비교 검증(_audit_quotes)이 보는 값
@@ -4521,7 +4553,7 @@ try {
         snap['points_balance'] = out.get('points_balance')
         snap['coupons_issued'] = list(getattr(self, '_issued', {}).get(account, []))
         total = _as_float(out.get('total'))
-        if total == 0 and used > 0:
+        if _is_zero_total(out.get('total')) and used > 0:
             # 포인트로 전액 결제(ABC 포인트 최대 사용) — 결제창이 없다. 원가 = 사용 포인트 − 사이트 적립
             snap['points_only'] = True
             snap['reward'] = _as_float(out.get('reward'))
