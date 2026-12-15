@@ -80,7 +80,7 @@ def test_success_closes_owned_window_once_after_tabs():
     assert msg.startswith('✅')
     assert '12,000원' in msg
     assert b.closes() == [('close_window', 7)]
-    assert b.tools().count('close_tab') == 2  # 잔액 탭 + 인출 탭
+    assert b.tools().count('close_tab') == 3  # 인출 확인 탭 + 잔액 탭 + 인출 탭
     _close_is_last(b)
 
 

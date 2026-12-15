@@ -63,17 +63,50 @@ if (!av) out.why = '인출 화면 아님'
 return JSON.stringify(out)
 '''
 
+# __AVAILABLE__ 는 인출 화면에서 읽은 인출 가능 금액(원, 정수). stage 로 어디서 멈췄는지 구분한다:
+#   no_button·all_click_failed·amount_mismatch·go_click_rejected = 인출하기를 누르지 않았다
+#   go_click_unknown = 인출하기 클릭 결과 불명(예외, 또는 'clicked but nothing changed') — 다시 누르지 않는다
+#   clicked = 인출하기 클릭을 받아들였다(비밀번호 창은 파이썬이 따로 확인)
+# 주의: 여기서 page.click 을 한 번 부르는 것과 앱(doClick)이 실제로 클릭한 횟수는 다르다. doClick 은 변화가 없으면
+# 내부에서 다시 누를 수 있어, 이 코드가 재호출을 안 해도 '실제 클릭이 정확히 1번'이라고 말할 수 없다.
 CLICK_JS = r'''
-const tr = String((await page.get({interactive:1})).tree||'')
+const AVAILABLE = __AVAILABLE__
+const snap = async () => String((await page.get({interactive:1})).tree||'')
+let tr = await snap()
+// tr 은 화면이 바뀔 때마다 다시 읽는다 — 전액 클릭 뒤 버튼이 교체될 수 있어 옛 번호를 쓰지 않는다
 const idOf = n => { const x = tr.match(new RegExp('^\\[(\\d+)\\] button "'+n+'"','m')); return x ? parseInt(x[1]) : 0 }
-const all = idOf('전액'), go = idOf('인출하기')
-if (!all || !go) return JSON.stringify({ok:false,why:'전액/인출하기 버튼 없음'})
-await page.click(all)
+// page.click 의 거절 반환(error·refused·denied by user·no active tab 등)·예외는 실패로 본다. 반환이 없거나 그 밖의 문자열이면 받아들인 것
+const rejected = r => (r && typeof r === 'object' && (r.ok === false || !!r.error)) || (typeof r === 'string' && /^\s*(error|refused|rejected|failed|blocked|denied|no active tab|not found|no such|stale|invalid)/i.test(r))
+// 'clicked but nothing changed' = 앱이 내부에서 다시 눌렀을 수 있어 실제 클릭 여부·횟수를 알 수 없다
+const nothingChanged = r => typeof r === 'string' && /clicked but nothing changed/i.test(r)
+const say = r => String(typeof r === 'string' ? r : JSON.stringify(r)).slice(0, 80)
+const all = idOf('전액')
+if (!all || !idOf('인출하기')) return JSON.stringify({ok:false,stage:'no_button',why:'전액/인출하기 버튼 없음'})
+let r1
+try { r1 = await page.click(all) } catch (e) { return JSON.stringify({ok:false,stage:'all_click_failed',why:'전액 클릭 실패(예외): '+say(String(e))}) }
+if (rejected(r1)) return JSON.stringify({ok:false,stage:'all_click_failed',why:'전액 클릭 거절: '+say(r1)})
 await sleep(1200)
+// 이전 화면 문구는 번호를 얻기 전에 읽는다 — 번호를 얻은 get 과 인출하기 클릭 사이에 page.get 을 넣지 않는다
 const tx = String((await page.get({})).tree||'').split('PAGE TEXT:')[1] || ''
-await page.click(go)
+tr = await snap()
+const go = idOf('인출하기')
+if (!go) return JSON.stringify({ok:false,stage:'no_button',why:'전액 선택 뒤 인출하기 버튼이 사라짐(누르지 않음)'})
+// 입력칸 금액 — 줄 앞의 [번호] 와 역할 이름을 떼고 숫자만 모은다. 읽을 수 있는데 인출 가능 금액이 없으면 보류
+const vals = []
+for (const ln of tr.split('\n')) {
+  if (!/^\[\d+\]\s*(textbox|input|spinbutton|searchbox|combobox)\b/i.test(ln)) continue
+  for (const m of ln.replace(/^\[\d+\]\s*\S+/, '').matchAll(/\d[\d,]*/g)) vals.push(Number(m[0].replace(/,/g,'')))
+}
+if (vals.length && !vals.includes(AVAILABLE)) {
+  return JSON.stringify({ok:false,stage:'amount_mismatch',why:'입력 금액 '+vals.map(v=>v.toLocaleString('en-US')).join('/')+'원 ≠ 인출 가능 '+AVAILABLE.toLocaleString('en-US')+'원 (인출하기 누르지 않음)'})
+}
+// 여기서부터 인출하기 클릭까지 page.get 없음 — 위 snap() 이 마지막 읽기라 go 번호가 옛 번호가 되지 않는다
+let r2
+try { r2 = await page.click(go) } catch (e) { return JSON.stringify({ok:false,stage:'go_click_unknown',why:'인출하기 클릭 결과 불명(예외): '+say(String(e))}) }
+if (rejected(r2)) return JSON.stringify({ok:false,stage:'go_click_rejected',why:'인출하기 클릭 거절: '+say(r2)})
+if (nothingChanged(r2)) return JSON.stringify({ok:false,stage:'go_click_unknown',why:'인출하기 클릭 결과 불명(변화 없음 반환 — 앱 내부 재클릭 가능): '+say(r2)})
 await sleep(2500)
-return JSON.stringify({ok:true,before:tx.slice(0,200)})
+return JSON.stringify({ok:true,stage:'clicked',checked:vals.length>0,before:tx.slice(0,200)})
 '''
 
 DONE_JS = r'''
@@ -215,25 +248,51 @@ def _balance_after(c: BridgeClient, account: str) -> str:
                 pass
 
 
+def _available_now(c: BridgeClient, account: str) -> int | None:
+    """인출 화면을 새 탭으로 다시 열어 지금 '인출 가능 금액'을 읽는다(버튼은 누르지 않음). 못 읽으면 None."""
+    t = None
+    try:
+        r = _json(c.call('run_js', code=OPEN_JS.replace('__PROFILE__', json.dumps(account))).result)
+        t = r.get('tab')
+        v = r.get('available')
+        return int(v) if r.get('ok') and isinstance(v, int) and not isinstance(v, bool) else None
+    except Exception:  # noqa: BLE001 — 확인 실패는 '확인 못 함'으로 남길 뿐 결과를 막지 않는다
+        return None
+    finally:
+        if t:
+            try:
+                c.call('close_tab', id=t)
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def withdraw_all(account: str, bridge: BridgeClient | None = None) -> str:
     """한 계정을 전액 인출하고 슬랙에 남길 한 줄 결과를 돌려준다. 예외는 문구로 바꾼다."""
     c = bridge or _bridge()
     tab = None
     window_id: int | None = None
     try:
-        r = _json(c.call('run_js', code=OPEN_JS.replace('__PROFILE__', json.dumps(account))).result)
+        raw_open = c.call('run_js', code=OPEN_JS.replace('__PROFILE__', json.dumps(account))).result
+        r = _json(raw_open)
         # 첫 호출이 전용 창을 만들거나 찾은 직후 번호를 잡아 둔다 — 끝에 바로 이 창만 닫는다
         window_id = _owned_window_id(c)
         tab = r.get('tab')
         if not r.get('ok'):
-            return f'⚠️ {account} 출금 못 함: {r.get("why") or "알 수 없음"}'
+            # [2026-12-15] '출금 못 함: 알 수 없음'만 와서 원인을 못 봤다 — 응답 앞부분을 같이 남긴다
+            why = r.get('why') or f'인출 화면 응답 해석 못 함: {str(raw_open)[:80]}'
+            return f'⚠️ {account} 출금 못 함: {why}'
         avail = r.get('available') or 0
         dest = f'{r.get("bank") or "연결계좌"}({r.get("account_tail") or "?"})'
         if avail <= 0:
             return f'ℹ️ {account} 출금 안 함: 인출 가능 금액 0원 (연결계좌 {dest})'
-        r2 = _json(c.call('run_js', code=CLICK_JS).result)
-        if not r2.get('ok'):
-            return f'⚠️ {account} 출금 못 함: {r2.get("why")}'
+        # 인출하기는 이 호출 한 번에서만 누른다 — 어느 단계에서 멈추든 다시 누르지 않고 사람에게 넘긴다
+        r2 = _json(c.call('run_js', code=CLICK_JS.replace('__AVAILABLE__', str(int(avail)))).result)
+        # [2026-12-15] 클릭 결과 불명(겹친 창 등)·응답 못 읽음도 바로 포기하지 않고 비밀번호 창이 떴는지 본다.
+        # 돈은 비밀번호를 넣어야만 나간다 — 창이 떴으면 클릭은 된 것이라 그대로 진행하고,
+        # 안 떴으면 돈이 안 나간 것이 확실하니 '확인 필요' 대신 '안 나감, 다음 결제 뒤 다시'로 알린다.
+        unsure = (not r2) or r2.get('stage') == 'go_click_unknown'
+        if not unsure and not r2.get('ok'):
+            return f'⚠️ {account} 출금 못 함: {r2.get("why") or "알 수 없음"}'
         # 비밀번호 키패드는 ePAY(niceepay) 팝업 창에 뜬다 — 그 창으로 옮겨 앱이 키패드를 누르게 한다
         popup = None
         for _ in range(20):
@@ -243,7 +302,17 @@ def withdraw_all(account: str, bridge: BridgeClient | None = None) -> str:
                 break
             time.sleep(1)
         if not popup:
-            return f'⚠️ {account} 출금 비밀번호 창이 안 뜸(사람 확인 필요)'
+            if unsure:
+                why = (r2 or {}).get('why') or '클릭 단계 응답을 읽지 못함'
+                return (
+                    f'⚠️ {account} 출금 안 됨(돈 안 나감): {why} → 비밀번호 창이 안 떠 인출되지 않음'
+                    ' · 다음 결제 뒤 다시 시도'
+                )
+            # 클릭은 받아들여졌는데 창이 안 뜬 경우 — 비밀번호를 안 넣었으니 돈은 안 나갔다(다시 누르지 않는다)
+            return (
+                f'⚠️ {account} 출금 비밀번호 창이 안 뜸(인출하기 클릭은 됨 · 비밀번호 안 넣어 돈 안 나감'
+                ' · 다음 결제 뒤 다시 시도)'
+            )
         c.call('switch_tab', id=popup['id'])
         time.sleep(2)
         found = c.call('find_elements', query='가상키패드').result
@@ -265,8 +334,18 @@ def withdraw_all(account: str, bridge: BridgeClient | None = None) -> str:
         r3 = _json(c.call('run_js', code=DONE_JS).result)
         text = str(r3.get('text') or '')
         ok = bool(re.search(r'완료|인출이 (신청|접수)|성공', text))
-        head = '✅' if ok else '❓'
-        tail = '' if ok else ' (완료 문구 확인 못 함 — 이용내역 확인 필요)'
+        # [2026-12-15] 완료 문구·입력칸 금액을 못 읽어 ❓·'이용내역 확인 필요'가 거의 매번 붙었다.
+        # 인출 화면을 다시 열어 '인출 가능 금액'으로 결과를 확정한다(읽기만 함, 누르지 않음).
+        left = _available_now(c, account)
+        if left is not None and left < avail:
+            head, tail = '✅', f' (인출 확인: 인출 가능 금액 {avail:,}원 → {left:,}원)'
+        elif left is not None and left >= avail and not ok:
+            head, tail = '⚠️', f' — 인출 안 된 것으로 보임(인출 가능 금액 {left:,}원 그대로 · 다음 결제 뒤 다시 시도)'
+        else:
+            head = '✅' if ok else '❓'
+            tail = '' if ok else ' (완료 문구 확인 못 함 — 이용내역 확인 필요)'
+            if (r2 or {}).get('checked') is False:
+                tail += ' (입력 금액 확인 못 함 — 이용내역 확인 필요)'
         rest = _balance_after(c, account)
         return f'{head} {account} 무신사머니 {avail:,}원 → {dest} 인출{tail} · 인출 후 잔액 {rest}'
     except BridgeError as e:
