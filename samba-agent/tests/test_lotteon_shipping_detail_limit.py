@@ -306,3 +306,41 @@ def test_trailing_word_missing_from_official_line_is_never_dropped():
     out = run_script(args, {args['address']: [line]})
     assert out['result'].get('error') == 'detail-long'
     assert not any(x[0] == 90 for x in out['typed'])
+
+
+def test_road_address_glued_in_front_of_detail_is_dropped_when_official_line_has_it():
+    """주문 상세주소 앞에 도로명 주소가 공백 없이 붙어 와도 공식 줄에 그 도로명이 있으면 떼고 동·호수만 넣는다.
+
+    실기 2026-12-16 765292611239948: 주소 '광주광역시 북구 문흥동 787-6 우성아파트', 상세 '광주광역시북구호동로99
+    우성102동1105호'(24자) 가 detail-long 으로 멈췄다. 검색 두 줄(호동로 99·호동로 101) 중 상세의 도로명과
+    같은 줄을 골라야 한다.
+    """
+    args = {
+        'name': '테스트',
+        'address': '광주광역시 예시구 예시동 787-6 예시아파트',
+        'address_detail': '광주광역시예시구예시로99 예시102동1105호',
+        'postal_code': '61175',
+    }
+    lines = [
+        '[61175] 광주 예시구 예시동 787-6 예시아파트 도로명 광주 예시구 예시로 101(예시동, 예시아파트)',
+        '[61175] 광주 예시구 예시동 787-6 예시아파트 도로명 광주 예시구 예시로 99(예시동, 예시아파트)',
+    ]
+    out = run_script(args, {'광주광역시 예시구 예시동 787-6': lines})
+    assert out['result'].get('error') is None, out['result']
+    assert out['picked'] == lines[1]
+    assert [90, '예시102동1105호'] in out['typed']
+    assert out['result']['address_detail'] == '예시102동1105호'
+    assert shipping_matches(args, out['result'])
+
+
+def test_road_address_glued_in_front_of_detail_not_in_official_line_still_refused():
+    args = {
+        'name': '테스트',
+        'address': '광주광역시 예시구 예시동 787-6 예시아파트',
+        'address_detail': '광주광역시예시구다른로77 예시102동1105호',
+        'postal_code': '61175',
+    }
+    line = '[61175] 광주 예시구 예시동 787-6 예시아파트 도로명 광주 예시구 예시로 99(예시동, 예시아파트)'
+    out = run_script(args, {'광주광역시 예시구 예시동 787-6': [line]})
+    assert out['result'].get('error') == 'detail-long'
+    assert not any(x[0] == 90 for x in out['typed'])
