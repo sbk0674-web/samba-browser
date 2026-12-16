@@ -102,7 +102,7 @@ def test_lotteon_login_does_not_submit_password(reg, monkeypatch, signed_in):
     else:
         with pytest.raises(AgentFailure):
             b._login_as('test-profile')
-    assert calls == ['run_js']
+    assert calls == (['run_js'] if signed_in else ['run_js', 'wait', 'run_js', 'wait', 'run_js'])
 
 
 # ---- 롯데온: 로그아웃이 확실할 때만 키마스터 로그인 1회(실제 브라우저·로그인·주문 없음, 전부 mock) ----
@@ -178,12 +178,29 @@ def test_lotteon_signed_out_logs_in_once_and_verifies(reg, monkeypatch):
     ],
 )
 def test_lotteon_unknown_state_never_submits(reg, monkeypatch, state):
-    b, calls = lotte_agent(reg, monkeypatch, states=[state])
+    b, calls = lotte_agent(reg, monkeypatch, states=[state] * 3)
     with pytest.raises(AgentFailure) as e:
         b._login_as(LOTTE_ACCOUNT)
     assert e.value.status == 'needs_ai'
     assert '비밀번호 재입력 안 함' in e.value.reason
-    assert names(calls) == ['run_js']
+    # 불명이면 기다렸다 두 번 더 본다 — 그래도 불명이면 멈춘다(로그인 호출 없음)
+    assert names(calls) == ['run_js', 'wait', 'run_js', 'wait', 'run_js']
+
+
+def test_lotteon_unknown_then_signed_in_reuses_session(reg, monkeypatch):
+    # 앱이 바빠 첫 확인이 불명이어도 다음 확인에서 로그인이 보이면 그 세션을 쓴다(실기 2026-12-16)
+    b, calls = lotte_agent(reg, monkeypatch, states=[{'signed_in': False, 'state': 'unknown'}, SIGNED_IN])
+    b._login_as(LOTTE_ACCOUNT)
+    assert names(calls) == ['run_js', 'wait', 'run_js']
+    assert 'login' not in names(calls)
+
+
+def test_lotteon_unknown_then_signed_out_logs_in_once(reg, monkeypatch):
+    b, calls = lotte_agent(
+        reg, monkeypatch, states=[{'signed_in': False, 'state': 'unknown'}, SIGNED_OUT, SIGNED_IN]
+    )
+    b._login_as(LOTTE_ACCOUNT)
+    assert names(calls).count('login') == 1
 
 
 def test_lotteon_probe_failure_never_submits(reg, monkeypatch):

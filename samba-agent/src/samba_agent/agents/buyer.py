@@ -2681,6 +2681,9 @@ ALREADY_SIGNED_IN = 'already signed in'
 LOGIN_SUBMITTED = 'submitted'
 # 페이지 이동·로그인 제출 뒤 화면이 안정되길 기다리는 시간
 _LOGIN_SETTLE_MS = 2500
+# 롯데온 로그인 상태가 불명이면 기다렸다 다시 보는 횟수·간격(실기 2026-12-16 765388169953303)
+_LOTTEON_STATE_TRIES = 3
+_LOTTEON_STATE_RETRY_WAIT_MS = 4000
 # 앱이 바빠 탭이 덜 떴을 때 login 도구가 돌려주는 일시 오류 — 다시 열어 재시도한다.
 # 뒤 두 개는 사이트 JS 가 첫 호출 도중 페이지를 옮길 때(패션플러스 비밀번호 변경 안내로의 리다이렉트, 실기 2026-12-09)
 # 앱이 돌려주는 응답 — 결과 대신 'ok: page navigated' 를 받아 스키마 검증이 깨진다. 덜 떴다고 보고 다시 본다
@@ -3122,12 +3125,14 @@ try {
   if(!existing){
     const opened=String(await tabs.open({url:'https://www.lotteon.com/',profile}));
     owned=(opened.match(/^ok: tab (\S+)/)||[])[1];
-    if(!owned)return {signed_in:false,state:'unknown'};
+    if(!owned)return {signed_in:false,state:'unknown',why:'new_tab'};
   }
-  if(!String(await tabs.switch(existing?.id||owned)).startsWith('ok:'))return {signed_in:false,state:'unknown'};
+  if(!String(await tabs.switch(existing?.id||owned)).startsWith('ok:'))return {signed_in:false,state:'unknown',why:'switch'};
   let out=0;
-  for(let n=0;n<6;n++){
+  let lastUrl='';
+  for(let n=0;n<12;n++){
     const u=String(await page.url());
+    lastUrl=u;
     if(lotto(u)&&!/login/i.test(u)){
       const id=await page.idOf('로그아웃');
       if(typeof id==='number'&&id>=0)return {signed_in:true,state:'signed_in'};
@@ -3136,7 +3141,7 @@ try {
     }else out=0;
     await sleep(500);
   }
-  return {signed_in:false,state:out>=3?'signed_out':'unknown'};
+  return {signed_in:false,state:out>=3?'signed_out':'unknown',why:'url '+lastUrl.slice(0,60)};
 }finally{if(owned)await tabs.close(owned).catch(()=>{});if(previous)await tabs.switch(previous.id).catch(()=>{});}
 """.replace('__PROFILE__', json.dumps(profile_of(account)), 1)
         try:
@@ -3148,7 +3153,24 @@ try {
             return 'signed_in'
         if result.get('signed_in') is False and result.get('state') == 'signed_out':
             return 'signed_out'
+        why = mask_text(str(result.get('why') or '')[:80])
+        if why:
+            self.note('로그인', f'롯데온 로그인 상태 불명({why})')
         return 'unknown'
+
+    def _lotteon_session_state_patient(self, account: str) -> str:
+        """상태 확인이 '불명'이면 잠깐 기다렸다 최대 두 번 더 본다 — 비밀번호는 여전히 'signed_out' 일 때만.
+
+        앱이 바빠(409) 탭 전환·페이지 로딩이 늦으면 한 번 보고 불명이 나와 로그인된 주문이 멈췄다
+        (실기 2026-12-16 765388169953303: 16:43 두 번 409 뒤 불명 → 같은 세션이 로그인 중이었다).
+        """
+        state = 'unknown'
+        for attempt in range(_LOTTEON_STATE_TRIES):
+            state = self._lotteon_session_state(account)
+            if state != 'unknown' or attempt == _LOTTEON_STATE_TRIES - 1:
+                return state
+            self.tool('wait', ms=_LOTTEON_STATE_RETRY_WAIT_MS)
+        return state
 
     def _lotteon_login(self, account: str, opened: list[str]) -> None:
         """롯데온은 주문 프로필의 기존 세션을 쓴다. 로그아웃이 확실할 때만 키마스터 로그인을 한 번 한다.
@@ -3161,7 +3183,7 @@ try {
         제출 뒤: 앱 단계 기록으로 로그인한 호스트·키마스터 라벨이 정확히 그 계정인지 보고, 상태를 다시 확인한다.
         거절·비밀번호 불일치·잠김·추가 인증·캡차는 다시 시도하지 않고 사람에게 넘긴다.
         """
-        state = self._lotteon_session_state(account)
+        state = self._lotteon_session_state_patient(account)
         if state == 'signed_in':
             self.note('로그인', '롯데온 주문 프로필의 기존 로그인 재사용')
             return
