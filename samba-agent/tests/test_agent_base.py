@@ -244,3 +244,39 @@ def test_앱이_바빠_기다린_시간은_작업_상한에서_빼_준다():
         assert left is not None and left <= BUSY_CREDIT_MAX_S
     finally:
         JOB_DEADLINE.reset(token)
+
+
+@respx.mock
+def test_앱이_느려_75초_시간초과로_돌려준_결과는_작업_상한에서_빼_준다(monkeypatch):
+    # 실기 2026-12-16 ABC 20261216061082:1: 계정 견적 75초 시간 초과가 쌓여 20분 상한에 걸렸다
+    import time as _time
+
+    import samba_agent.agents.base as mod
+
+    respx.post(f'{URL}/tool/get_page').mock(
+        return_value=httpx.Response(
+            200, json={'ok': True, 'result': 'Error: timed out after 75000 ms', 'steps': []}
+        )
+    )
+    b = base()
+    credited: list[float] = []
+    monkeypatch.setattr(mod, '_credit_busy_wait', credited.append)
+    with pytest.raises(AgentFailure) as e:
+        b.json_tool('get_page')
+    assert e.value.fail_reason is FailReason.UNKNOWN
+    assert len(credited) == 1 and credited[0] >= 0
+    assert _time.monotonic() > 0
+
+
+@respx.mock
+def test_일반_비JSON_결과는_상한에서_빼_주지_않는다(monkeypatch):
+    import samba_agent.agents.base as mod
+
+    respx.post(f'{URL}/tool/get_page').mock(
+        return_value=httpx.Response(200, json={'ok': True, 'result': 'hello', 'steps': []})
+    )
+    credited: list[float] = []
+    monkeypatch.setattr(mod, '_credit_busy_wait', credited.append)
+    with pytest.raises(AgentFailure):
+        base().json_tool('get_page')
+    assert credited == []

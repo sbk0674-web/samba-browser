@@ -69,6 +69,10 @@ def _credit_busy_wait(seconds: float) -> None:
 on_busy_wait(_credit_busy_wait)
 
 
+# 앱이 느려서 도구가 못 끝낸 결과 머리 — 'Error: timed out after 75000 ms', 'error: page did not respond (busy …'
+_APP_SLOW_RE = re.compile(r'(?:error:\s*)?(?:timed out after \d+ ?ms|page did not respond)', re.IGNORECASE)
+
+
 def job_timed_out() -> bool:
     left = job_time_left()
     return left is not None and left <= 0
@@ -208,6 +212,7 @@ class AgentBase:
         앱은 실행 중 자동으로 닫은 페이지 대화상자(alert)를 결과 앞에 `page dialog: "…"` 줄로
         붙여 준다(실기: 무신사 "옵션을 선택해 주세요") — 근거로 남기고 JSON 만 읽는다.
         """
+        started = time.monotonic()
         raw = self.tool(name, **args)
         body, dialogs = split_page_dialogs(raw)
         for d in dialogs:
@@ -215,6 +220,11 @@ class AgentBase:
         try:
             parsed = json.loads(body)
         except ValueError as e:
+            # 앱이 느려 도구가 제한 시간(75초)에 걸렸거나 페이지가 응답하지 않은 것은 작업이 일한 시간이 아니다 —
+            # 409 busy 대기처럼 상한에서 빼 준다. 실기 2026-12-16 ABC 20261216061082:1: 계정 견적 75초 시간 초과가
+            # 쌓여 견적이 끝난 뒤 주문서 단계에서 상한(20분)에 걸려 'timeout' 으로 멈췄다
+            if _APP_SLOW_RE.match(body.strip()):
+                _credit_busy_wait(time.monotonic() - started)
             # page.get 경합은 스크립트 고장이 아니다. 배송지 저장 등 이미 실행된
             # 동작을 재실행하거나 AI 수리로 보내지 않는다. 결제 이후 단계는
             # bridge_down 자동 재접수 대상이 되지 않도록 결제불명으로 보존한다.
