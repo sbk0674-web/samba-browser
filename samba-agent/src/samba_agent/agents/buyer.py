@@ -3768,6 +3768,13 @@ try {
                 args['ship_name'] = ship['name']
                 args['ship_address'] = ship['address']
         args.update(extra or {})
+        # 롯데온 스냅샷은 경유(15초쯤)까지 하면 저장 스크립트 제한 75초를 넘긴다 — 경유는 여기서 먼저 지난다
+        if (
+            source.key == 'lotteon'
+            and args.get('entry_url')
+            and self._visit_lotteon_entry(str(args['entry_url']), account)
+        ):
+            args.pop('entry_url')
         # 이 실행에서 '롯데백화점몰 전용'으로 확인된 상품(아래 no-sheet 재시도가 기억해 둔다)은 처음부터 롯데백화점몰
         # 주소로 연다 — 옵션 다시 고르기·결제수단을 바꿔 다시 열 때마다 알림 화면을 두 번씩 거치지 않게
         known_sku = str(args.get('sku') or '')
@@ -4378,6 +4385,24 @@ try {
                     self.tool('close_tab', id=str(t.get('id')))
         except (AgentFailure, ValueError) as e:
             self.note('주문서 정리', mask_text(f'{account}: 롯데온 주문서 못 닫음({str(e)[:60]})'))
+
+    def _visit_lotteon_entry(self, entry_url: str, account: str) -> bool:
+        """적립 경유 주소를 그 계정 프로필로 열어 롯데온에 닿을 때까지 기다린다. 못 닿으면 False(스냅샷이 경유한다).
+
+        실기 2026-12-16 3487999214: 스냅샷 안에서 경유하면 앱이 느릴 때 75초를 넘겨 6번 연속 시간 초과했다.
+        """
+        opts = json.dumps({'url': entry_url, 'profile': account}, ensure_ascii=False)
+        code = (
+            f'await tabs.open({opts}); const end = Date.now() + 24000; '
+            'while (Date.now() < end) { '
+            r"if (/^https:\/\/([a-z0-9-]+\.)*lotteon\.com([\/?#]|$)/i.test(await page.url())) "
+            "return 'entry-ok'; await sleep(1000) } return 'entry-wait'"
+        )
+        try:
+            return 'entry-ok' in self.tool('run_js', code=code, safety='no_pay')
+        except AgentFailure as e:
+            self.note('진입 경로', mask_text(f'{account}: 경유를 먼저 못 열었다({e.reason[:60]})'))
+            return False
 
     def _close_product_tabs(self, account: str, product_url: str) -> None:
         """이 레인에 남은 그 상품 탭을 닫는다(같은 스크립트를 재시도했으면 여럿일 수 있다). 못 닫아도 이어 간다."""

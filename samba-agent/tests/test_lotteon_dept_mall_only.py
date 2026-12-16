@@ -89,6 +89,7 @@ def lotteon_buyer(monkeypatch, pages: dict[str, dict[str, object]], order_type: 
     monkeypatch.setattr(b, 'step', lambda *_: None)
     monkeypatch.setattr(b, 'note', lambda _title, text='': notes.append(str(text)))
     monkeypatch.setattr(b, '_close_order_tabs', lambda _account: None)
+    monkeypatch.setattr(b, '_visit_lotteon_entry', lambda *_: False)
     monkeypatch.setattr(b, '_close_product_tabs', lambda _account, url: closed.append(url))
     monkeypatch.setattr(b, '_apply_normal_price', lambda *_: None)
     monkeypatch.setattr(b, 'order_type_of', lambda *_: order_type)
