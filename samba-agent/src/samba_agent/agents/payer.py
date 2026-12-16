@@ -47,9 +47,33 @@ from samba_agent.wave.client import WaveClient, WaveError
 _ART_RECENT_ORDER_JS = (
     'await sleep(4000)\n'
     "const t = ((await page.get({})).tree.split('PAGE TEXT:')[1] || '').replace(/\\s+/g, ' ')\n"
-    'const m = t.match(/주문번호 (\\d{10,}) 주문일시 (\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d) 총 결제금액 ([\\d,]+) 원/)\n'
-    'return JSON.stringify(m ? { no: m[1], at: m[2], amount: m[3] } : {})'
+    "const end = t.indexOf('꼭 읽어', Math.max(0, t.indexOf('주문번호')))\n"
+    'const rows = (end > 0 ? t.slice(0, end) : t).split(/(?=주문번호 \\d{10,} 주문일시)/).map(b => {\n'
+    '  const m = b.match(/^주문번호 (\\d{10,}) 주문일시 (\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d) 총 결제금액 ([\\d,]+) 원/)\n'
+    '  return m ? { no: m[1], at: m[2], amount: m[3], cancelled: /취소완료|취소접수/.test(b) } : null\n'
+    '}).filter(Boolean)\n'
+    'const out = JSON.stringify({ rows })\n'
 )
+# 주문 상세 한 건의 상품 줄 — abc_order_detail 저장 스크립트와 같은 읽기 규칙(상품번호·옵션·수량, 읽기만)
+_ART_ORDER_ITEM_JS = (
+    'await sleep(4000)\n'
+    'const tree = (await page.get({})).tree\n'
+    "const t = (tree.split('PAGE TEXT:')[1] || '').replace(/\\s+/g, ' ')\n"
+    "const area = (t.match(/상품 주문정보\\s+(.+?)(?:주문자 정보|배송지 정보|결제 정보)/) || [])[1] || ''\n"
+    'const opts = [...area.matchAll(/([^\\s/]{1,30})\\s*\\/\\s*(\\d+)\\s*개/g)]\n'
+    'const name = (area.match(/^(.{1,200}?)\\s+[^\\s/]{1,30}\\s*\\/\\s*\\d+\\s*개/) || [])[1] || null\n'
+    "const ids = [...tree.matchAll(/href=javascript:abc\\.goProductDetail\\(['\"](\\d+)['\"]\\)/g)].map(m => m[1])\n"
+    'const one = opts.length === 1 ? opts[0] : null\n'
+    'const out = JSON.stringify({ found: t.includes(NO), lines: opts.length, name,\n'
+    '  option: one && one[1], qty: one && Number(one[2]), product_nos: [...new Set(ids)] })\n'
+)
+# 주문내역 후보가 이보다 많으면 상세를 다 열어 보지 않고 사람에게 넘긴다
+ART_CANDIDATES_MAX = 5
+# 결제를 시작한 시각(주문 행 id → KST). 이보다 먼저 생긴 주문은 이번 결제의 것이 아니다.
+# 기록 단계도 같은 프로세스에서 주문내역을 읽을 때 이 값을 쓴다 — 값이 없으면 번호를 고르지 않는다
+_PAY_STARTED: dict[str, datetime] = {}
+# 소싱처 화면의 주문 시각과 이 PC 시계의 차이 여유
+PAY_CLOCK_SKEW_S = 60
 # 29CM 결제 확인 폴백 — 주문내역에서 방금 생긴 결제완료 주문을 찾는 앱 저장 스크립트(읽기만)
 CM29_RECENT_ORDER_SCRIPT = 'cm29_recent_order'
 # 한국 시간(윈도에 tzdata 가 없어 고정 오프셋)
@@ -1122,10 +1146,64 @@ RESULT_URL_ORDER_NO_RE = re.compile(
 )
 
 
-def _source_order_no(page: str, tabs: str = '') -> str | None:
+# a-rt.com(ABC마트·그랜드스테이지) 완료·상세 주소의 orderNo. 상세는 지난 주문 화면일 수 있어
+# 결제 성공 화면 주소에서만 읽고, 남아 있는 다른 탭에서는 완료 주소만 읽는다
+_ART_DONE_URL_RE = re.compile(
+    r'^https://(?:abcmart|grandstage)\.a-rt\.com/order/complete\?(?:[^#\s]*&)?orderNo=(\d{8,20})'
+)
+_ART_DETAIL_URL_RE = re.compile(
+    r'^https://(?:abcmart|grandstage)\.a-rt\.com/mypage/order/read-order-detail\?'
+    r'(?:[^#\s]*&)?orderNo=(\d{8,20})'
+)
+
+
+def _buy_host(a: Assignment) -> str:
+    """이번에 산 소싱처의 호스트(a-rt.com 등). 소싱처 표에 없으면 빈 글자."""
+    src = default_sources().by_id(str(a.handoff.get('buy_source') or a.order.source or ''))
+    return (src.login_host or '') if src else ''
+
+
+def _on_host(url: str, host: str) -> bool:
+    """주소의 호스트가 host 자신이거나 그 하위 도메인인가(evil-a-rt.com·a-rt.com.evil.com 은 아니다)."""
+    found = _host_of(url)
+    return bool(host) and (found == host or found.endswith(f'.{host}'))
+
+
+def _url_order_no(url: str, *patterns: re.Pattern[str]) -> str | None:
+    for pattern in (RESULT_URL_ORDER_NO_RE, *patterns):
+        m = pattern.search(url)
+        if m:
+            return next((g for g in m.groups() if g), None)
+    return None
+
+
+def _done_number(url: str) -> str | None:
+    """완료·상세 주소 속 주문번호. 없으면 None."""
+    return _url_order_no(url, _ART_DONE_URL_RE, _ART_DETAIL_URL_RE)
+
+
+def _is_done_url(url: str) -> bool:
+    """주문 완료·상세 화면의 주소인가."""
+    return (
+        bool(_PAID_URL_RE.search(url) or ORDER_DONE_URL_RE.search(url))
+        or _done_number(url) is not None
+    )
+
+
+def _page_url(page: str) -> str:
+    """get_page 출력의 'URL:' 줄 주소. 없으면 빈 글자."""
+    head = page.split('PAGE TEXT:', 1)[0].splitlines()
+    line = next((ln for ln in head if ln.startswith('URL:')), '')
+    return line.removeprefix('URL:').strip()
+
+
+def _source_order_no(page: str, tabs: str = '', host: str = '', account: str = '') -> str | None:
     """결제 성공 화면(없으면 주문 완료 탭 주소)에서 소싱처 주문번호를 뽑는다. 못 찾으면 None.
 
     실기: 무신사페이 완료 화면 글자에 '주문번호' 표기가 없어 기록이 멈췄다 — 완료 탭 주소에는 번호가 있다.
+
+    host(산 소싱처)·account(구매 계정)로 확인된 것만 쓴다 — 탭 목록 전체를 훑다가 29CM 완료 탭의 번호를
+    ABC 주문에 기입했다(실기 2026-12-16 20261216J36756). 확인된 번호가 없거나 여럿이면 고르지 않는다.
     """
     # 완료 화면 주소의 번호가 가장 확실하다 — 화면 글자의 '주문번호'는 다른 주문(추천·최근 주문·다른 탭)일 수 있다
     # (실기 2026-09-28 무신사 3474468594: 주소는 …/order/result/202609281237190008 인데 글자에서
@@ -1134,43 +1212,146 @@ def _source_order_no(page: str, tabs: str = '') -> str | None:
     # (실기 2026-12-05 KT알파 20261205103593000:001: 래플 덮개 줄 탓에 본문 속 다른 번호 2026120216262411 을 기입)
     head = page.split('PAGE TEXT:', 1)[0].splitlines() if page.strip() else []
     url_line = next((ln for ln in head if ln.startswith('URL:')), head[0] if head else '')
-    m = RESULT_URL_ORDER_NO_RE.search(url_line)
-    if m:
-        return m.group(1) or m.group(2) or m.group(3)
-    m = SOURCE_ORDER_NO_RE.search(page)
-    if m:
-        return m.group(1)
-    m = RESULT_URL_ORDER_NO_RE.search(tabs)
-    return (m.group(1) or m.group(2) or m.group(3)) if m else None
+    page_url = url_line.removeprefix('URL:').strip()
+    # 화면 주소가 다른 사이트면 그 화면의 주소·글자 모두 쓰지 않는다(지난 탭·타 계정은 호출부가 먼저 거른다)
+    if not (host and url_line.startswith('URL:') and not _on_host(page_url, host)):
+        found = _done_number(page_url)
+        if found:
+            return found
+        m = SOURCE_ORDER_NO_RE.search(page)
+        if m:
+            return m.group(1)
+    numbers: set[str] = set()
+    for t in _tabs_list(tabs):
+        url = str(t.get('url') or '')
+        if t.get('lane') == 'user' or not _on_host(url, host):
+            continue
+        if not account or not same_profile(t.get('profile'), account):
+            continue
+        found = _url_order_no(url, _ART_DONE_URL_RE)
+        if found:
+            numbers.add(found)
+    return numbers.pop() if len(numbers) == 1 else None
+
+
+def _read_art_page(agent: AgentBase, url: str, account: str, body: str) -> dict[str, object] | None:
+    """a-rt.com 마이페이지 한 화면을 계정 프로필로 열어 읽고 닫는다. 못 읽으면 None."""
+    code = (
+        f'const opened = await tabs.open({{ url: {json.dumps(url)}, '
+        f'profile: {json.dumps(account)} }})\n'
+        'const id = (String(opened).match(/tab (\\S+)/) || [])[1]\n'
+        'if (id) await tabs.switch(id)\n'
+        + body
+        + 'if (id) await tabs.close(id).catch(() => {})\n'
+        'return out'
+    )
+    try:
+        raw = agent.tool('run_js', code=code, safety='no_pay')
+        found = json.loads(raw[raw.index('{') :]) if '{' in raw else None
+    except (AgentFailure, ValueError):
+        return None
+    return found if isinstance(found, dict) else None
+
+
+def _squash(value: object) -> str:
+    return re.sub(r'\s+', '', str(value or '')).lower()
+
+
+def _won(value: object) -> int:
+    """'41,800'·41800.0 → 41800. 못 읽으면 0."""
+    try:
+        return round(float(str(value).replace(',', '')))
+    except ValueError:
+        return 0
 
 
 def recent_art_order(agent: AgentBase, a: Assignment) -> str | None:
-    """a-rt.com(ABC마트·그랜드스테이지) 주문내역에서 10분 안에 생긴 결제완료 주문번호. 아니면 None."""
+    """a-rt.com(ABC마트·그랜드스테이지) 주문내역에서 이번 결제와 모두 맞는 주문 하나의 번호. 아니면 None.
+
+    결제 시작 뒤 10분 안 주문 중 총 결제금액(결제액 + 사용 포인트)이 같은 것을 고르고, 상세에서 상품번호(없으면
+    상품명)·옵션·수량을 대조한다. 대조할 값이 없거나, 상세를 못 읽거나, 맞는 주문이 둘 이상이면 고르지 않는다 —
+    첫 주문을 이번 것으로 보면 같은 계정의 다른 주문 번호가 기입된다.
+    """
     source = str(a.handoff.get('buy_source') or a.order.source or '')
     host = {'ABCmart': 'abcmart.a-rt.com', 'GrandStage': 'grandstage.a-rt.com'}.get(source)
     account = str(a.handoff.get('account') or a.order.account or '')
     if not host or not account:
         return None
-    code = (
-        f"await tabs.open({{ url: 'https://{host}/mypage/claim/claim-order-main', "
-        f'profile: {json.dumps(account)} }})\n' + _ART_RECENT_ORDER_JS
+
+    def give_up(why: str) -> None:
+        agent.note('결제 확인(주문내역)', f'번호를 고르지 않음: {why}')
+
+    started = _PAY_STARTED.get(a.order.wave_key)
+    product_url = str(a.order.product_url or '')
+    product_no = str(a.handoff.get('product_no') or '') or (
+        product_no_of(product_url) if _on_host(product_url, 'a-rt.com') else ''
     )
-    try:
-        raw = agent.tool('run_js', code=code, safety='no_pay')
-        found = json.loads(raw[raw.index('{') :]) if '{' in raw else {}
-    except (AgentFailure, ValueError):
+    name = _squash(a.handoff.get('product_name'))
+    option = _squash(a.handoff.get('selected'))
+    paid = _won(a.handoff.get('paid'))
+    total = paid + _won(a.handoff.get('points_used') or 0)
+    points_only = str(a.options.get('card') or a.handoff.get('card') or '') == POINTS_ONLY_METHOD
+    if (
+        started is None
+        or not option
+        or not (product_no or name)
+        or total <= 0
+        or (paid <= 0 and not points_only)
+    ):
+        give_up('결제 시각·상품·옵션·금액 중 대조할 값이 없다')
         return None
-    no, at = str(found.get('no') or ''), str(found.get('at') or '')
-    if not no or not at:
+    base = f'https://{host}/mypage'
+    listed = _read_art_page(agent, f'{base}/claim/claim-order-main', account, _ART_RECENT_ORDER_JS)
+    rows = (listed or {}).get('rows')
+    if not isinstance(rows, list):
+        give_up('주문내역을 읽지 못했다')
         return None
-    try:
-        placed = datetime.strptime(at, '%Y-%m-%d %H:%M:%S').replace(tzinfo=_KST)
-    except ValueError:
+    now = datetime.now(_KST)
+    skew = timedelta(seconds=PAY_CLOCK_SKEW_S)
+    candidates: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get('cancelled') or _won(row.get('amount')) != total:
+            continue
+        try:
+            at = datetime.strptime(str(row.get('at')), '%Y-%m-%d %H:%M:%S').replace(tzinfo=_KST)
+        except ValueError:
+            continue
+        if started - skew <= at <= now + skew and (now - at).total_seconds() <= 600:
+            candidates.append(str(row.get('no') or ''))
+    if len(candidates) > ART_CANDIDATES_MAX:
+        give_up(f'시각·금액이 맞는 주문이 {len(candidates)}건')
         return None
-    if abs((datetime.now(_KST) - placed).total_seconds()) > 600:
+    matched: list[str] = []
+    for no in candidates:
+        if not re.fullmatch(r'\d{10,20}', no):
+            continue
+        item = _read_art_page(
+            agent,
+            f'{base}/order/read-order-detail?orderNo={no}',
+            account,
+            f'const NO = {json.dumps(no)}\n' + _ART_ORDER_ITEM_JS,
+        )
+        if item is None or item.get('found') is not True:
+            # 이 후보가 이번 주문인지 모른다 — 남은 후보가 맞아도 하나라고 할 수 없다
+            give_up(f'{no} 상세를 읽지 못했다')
+            return None
+        same_product = (
+            item.get('product_nos') == [product_no]
+            if product_no
+            else _squash(item.get('name')) == name
+        )
+        if (
+            same_product
+            and item.get('lines') == 1
+            and _squash(item.get('option')) == option
+            and _won(item.get('qty')) == a.order.qty
+        ):
+            matched.append(no)
+    if len(matched) != 1:
+        give_up(f'상품·옵션·수량·금액이 맞는 주문 {len(matched)}건')
         return None
-    agent.note('결제 확인(주문내역)', f'{no} {at} {found.get("amount")}원')
-    return no
+    agent.note('결제 확인(주문내역)', f'{matched[0]} {total:,}원 — 상품·옵션·수량 일치')
+    return matched[0]
 
 
 def recent_cm29_order(agent: AgentBase, a: Assignment) -> str | None:
@@ -1184,7 +1365,8 @@ def recent_cm29_order(agent: AgentBase, a: Assignment) -> str | None:
     account = str(a.handoff.get('account') or a.order.account or '')
     name = str(a.handoff.get('product_name') or '') or expect_name(a)
     option = str(a.handoff.get('selected') or '') or (a.order.option or '')
-    if not account or not name:
+    started = _PAY_STARTED.get(a.order.wave_key)
+    if not account or not name or started is None:
         return None
     args = {'profile': account, 'name': name, 'option': option, 'withinMin': 10}
     try:
@@ -1210,6 +1392,9 @@ def recent_cm29_order(agent: AgentBase, a: Assignment) -> str | None:
     # 스크립트도 보지만 여기서 한 번 더 — 분 단위 표기라 1분 여유를 둔다
     if abs((datetime.now(_KST) - placed).total_seconds()) > 660:
         return None
+    # 결제를 시작하기 전에 생긴 주문(같은 상품을 방금 산 지난 주문)은 이번 것이 아니다
+    if placed < started.replace(second=0, microsecond=0) - timedelta(minutes=1):
+        return None
     method = str(found.get('method') or '')
     agent.note('결제 확인(주문내역)', f'{no} {at} {found.get("paid")}원 {method}'.strip())
     return no
@@ -1226,6 +1411,112 @@ class PayerAgent(AgentBase):
     # 카톡결제 요청 전에 폰 카카오톡이 알림을 받을 수 있게 하는 함수(ops.kakao_wake.make_kakao_wake).
     # __main__ 이 꽂는다 — 없으면(시험 등) 건너뛴다
     kakao_wake: Callable[[], str] | None = None
+    # 이번 결제의 근거를 가려내는 값 — 결제 진입 직전의 탭(id → 주소)·구매 탭·이미 보이던 주문번호.
+    # __call__ 마다 비운다. 스냅샷이 없으면 어떤 완료 탭도 근거로 쓰지 않는다
+    _tab_baseline: dict[str, str] | None = None
+    _purchase_tabs: frozenset[str] = frozenset()
+    _seen_numbers: frozenset[str] = frozenset()
+
+    def _capture_purchase(self, a: Assignment, sheet_tab: str) -> None:
+        """결제 진입 직전 — 지금 열려 있는 탭을 적어 둔다. 이 뒤에 생기거나 바뀐 완료 화면만 이번 것이다."""
+        why, reason = '', FailReason.UNKNOWN
+        try:
+            rows = json.loads(self.tool('list_tabs'))
+        except AgentFailure as e:
+            rows, why, reason = None, f': {e.reason[:80]}', e.fail_reason
+        except ValueError:
+            rows = None
+        if not isinstance(rows, list):
+            # 아직 결제 전이다. 도구 실패 사유(권한 등)는 그대로 남긴다
+            raise AgentFailure(
+                'needs_ai',
+                f'결제 전 탭 목록을 읽지 못해 결제하지 않는다 — 이번 결제의 완료 화면을 가려낼 수 없다{why}',
+                reason,
+            )
+        baseline = {
+            str(t['id']): str(t.get('url') or '')
+            for t in rows
+            if isinstance(t, dict) and t.get('id')
+        }
+        purchase = frozenset(x for x in (str(a.handoff.get('order_tab') or ''), sheet_tab) if x)
+        if any(_is_done_url(baseline.get(x, '')) for x in purchase):
+            raise AgentFailure(
+                'needs_ai',
+                '구매 탭이 결제 전부터 주문 완료 화면이다 — 사람이 확인한다(재결제 금지)',
+                FailReason.PAY_INTERRUPTED,
+            )
+        self._tab_baseline = baseline
+        self._purchase_tabs = purchase
+        self._seen_numbers = frozenset(
+            no for url in baseline.values() if (no := _done_number(url))
+        )
+        _PAY_STARTED[a.order.wave_key] = datetime.now(_KST)
+
+    def _current_tab(self, row: dict[str, object], account: str) -> bool:
+        """이번 결제로 생기거나 바뀐, 구매 계정의 탭·팝업인가. 근거가 하나라도 없으면 False."""
+        baseline = self._tab_baseline
+        tab_id, url = str(row.get('id') or ''), str(row.get('url') or '')
+        if baseline is None or not tab_id or not account:
+            return False
+        if not same_profile(row.get('profile'), account):
+            return False
+        lane = row.get('lane')
+        if lane == 'user' or (lane and tab_id not in self._purchase_tabs):
+            return False
+        if _done_number(url) in self._seen_numbers:
+            return False
+        if tab_id not in baseline:
+            return True
+        if baseline[tab_id] == url:
+            return False
+        if self._purchase_tabs:
+            return tab_id in self._purchase_tabs
+        return not _is_done_url(baseline[tab_id])
+
+    def _done_tab(self, a: Assignment, rows: object, account: str) -> bool:
+        """rows 중에 이번 결제의 주문 완료 탭이 있는가(산 소싱처·구매 계정·결제 뒤 변화)."""
+        host = _buy_host(a)
+        return isinstance(rows, list) and any(
+            isinstance(t, dict)
+            and ORDER_DONE_URL_RE.search(str(t.get('url') or ''))
+            and _on_host(str(t.get('url') or ''), host)
+            and self._current_tab(t, account)
+            for t in rows
+        )
+
+    def _foreign_page(self, a: Assignment, page: str, rows: list[dict[str, object]]) -> bool:
+        """읽은 화면이 이번 결제의 것이 아닌가 — 지난 완료 화면·타 계정·사람 탭."""
+        url = _page_url(page)
+        if not url:
+            return False
+        account = str(a.handoff.get('account') or a.order.account or '')
+        owners = [t for t in rows if str(t.get('url') or '') == url]
+        if _is_done_url(url):
+            return not (
+                _on_host(url, _buy_host(a)) and any(self._current_tab(t, account) for t in owners)
+            )
+
+        def may_be_ours(row: dict[str, object]) -> bool:
+            profile = row.get('profile')
+            if row.get('lane') == 'user':
+                return False
+            if account and profile and not same_profile(profile, account):
+                return False
+            if self._tab_baseline is None or not self._purchase_tabs:
+                return True
+            tab_id = str(row.get('id') or '')
+            return tab_id in self._purchase_tabs or self._tab_baseline.get(tab_id) != url
+
+        return bool(owners) and not any(may_be_ours(t) for t in owners)
+
+    def _paid_screen(self, a: Assignment, page: str) -> bool:
+        """_success_page 가 돌려준 화면이 결제 성공인가.
+
+        a-rt.com 은 주문서(/order)의 버튼·안내에도 '결제 완료' 글자가 있어 완료 주소만 본다(실기 2026-12-16)."""
+        if _buy_host(a) == 'a-rt.com':
+            url = _page_url(page)
+            return _on_host(url, 'a-rt.com') and _is_done_url(url)
+        return any(m in page for m in PAY_SUCCESS_MARKERS)
 
     def _ensure_kakaotalk_reachable(self) -> None:
         """카톡결제 요청을 보내기 전에 폰 카카오톡이 알림을 받을 수 있는지 보고, 강제 종료 상태면 깨운다.
@@ -1261,6 +1552,10 @@ class PayerAgent(AgentBase):
         self._dry_run = assignment.dry_run
         self._naver_payment = None
         self._popup_login_tried = False
+        # 앞 작업의 탭 스냅샷·결제 시각이 남지 않게 비운다(에이전트 재사용)
+        self._tab_baseline = None
+        self._purchase_tabs = self._seen_numbers = frozenset()
+        _PAY_STARTED.pop(assignment.order.wave_key, None)
         self.reset_repairs()
         result = run_agent(
             lambda: self._pay(assignment), lambda: self.evidence, self.failure_shot(assignment)
@@ -1384,7 +1679,7 @@ class PayerAgent(AgentBase):
             self.note('카카오페이', f'사람 승인 요청 {round_no}/{KAKAO_HUMAN_ROUNDS} — {amount}')
             for _ in range(KAKAO_HUMAN_WAIT_TRIES):
                 page = self._success_page(a)
-                if any(m in page for m in PAY_SUCCESS_MARKERS):
+                if self._paid_screen(a, page):
                     return self._confirm_paid(a, card, paid_by='human')
                 self.tool('wait', ms=KAKAO_HUMAN_WAIT_MS)
         # 승인이 끝내 안 오면 방치하지 않는다(사용자 2026-11-05) — 카카오페이 결제창을 닫아 늦은 승인을 막고,
@@ -1398,7 +1693,7 @@ class PayerAgent(AgentBase):
             pass
         self.tool('wait', ms=8000)
         page = self._success_page(a)
-        if any(m in page for m in PAY_SUCCESS_MARKERS):
+        if self._paid_screen(a, page):
             return self._confirm_paid(a, card, paid_by='human')
         if self._wave is not None:
             try:
@@ -2124,10 +2419,7 @@ class PayerAgent(AgentBase):
                     listed = json.loads(str(getattr(self, '_last_listed', '') or '[]'))
                 except ValueError:
                     listed = []
-                if isinstance(listed, list) and any(
-                    isinstance(t, dict) and ORDER_DONE_URL_RE.search(str(t.get('url') or ''))
-                    for t in listed
-                ):
+                if self._done_tab(a, listed, account):
                     self.note(
                         '네이버 비밀번호 입력', '비밀번호 뒤 주문 완료 화면 — 결제 확인으로 간다'
                     )
@@ -2199,13 +2491,10 @@ class PayerAgent(AgentBase):
                     listed = json.loads(str(getattr(self, '_last_listed', '') or '[]'))
                 except ValueError:
                     listed = []
-                if isinstance(listed, list) and any(
-                    isinstance(t, dict)
-                    and t.get('active')
-                    and (not account or same_profile(t.get('profile'), account))
-                    and ORDER_DONE_URL_RE.search(str(t.get('url') or ''))
-                    for t in listed
-                ):
+                active = [
+                    t for t in listed if isinstance(t, dict) and t.get('active')
+                ] if isinstance(listed, list) else []
+                if self._done_tab(a, active, account):
                     self.note(
                         '키패드 입력', '현재 계정 탭이 주문 완료 화면 — 기존 결제 검증으로 진행'
                     )
@@ -2383,7 +2672,7 @@ class PayerAgent(AgentBase):
                         done_tabs = str(self.tool('list_tabs'))
                     except AgentFailure:
                         done_tabs = ''
-                    if ORDER_DONE_URL_RE.search(done_tabs):
+                    if self._done_tab(a, _tabs_list(done_tabs), account):
                         self.note(
                             '키패드 입력', '키패드 없이 결제 완료 화면 — 비밀번호 없는 결제로 본다'
                         )
@@ -2426,15 +2715,17 @@ class PayerAgent(AgentBase):
             self.tool('wait', ms=PAY_RESULT_POLL_WAIT_MS)
             page = self._success_page(a)
         recent_no = None
-        if not any(m in page for m in PAY_SUCCESS_MARKERS):
+        if not self._paid_screen(a, page):
             # ABC마트·그랜드스테이지는 네이버페이 뒤 완료 화면을 못 잡는 일이 있다 — 주문내역에서 방금(10분 안) 생긴
             # 결제완료 주문을 찾아 확인한다(실기 2026-09-25 반스: 결제됐는데 '확인되지 않는다'로 멈춤)
             # 29CM 도 페이코 뒤 완료 화면을 못 잡는 일이 있다(실기 2026-09-27 job 244: 결제됐는데 멈춤)
             recent_no = self._recent_art_order(a) or self._recent_cm29_order(a)
             if recent_no:
                 page = f'결제완료 주문번호 {recent_no}'
-        if not any(m in page for m in PAY_SUCCESS_MARKERS) and not getattr(
-            self, '_naver_fds_done', False
+        if (
+            not recent_no
+            and not self._paid_screen(a, page)
+            and not getattr(self, '_naver_fds_done', False)
         ):
             # 네이버페이가 결제하기 뒤 이상거래 확인(FDS)으로 비밀번호를 한 번 더 묻는다 — 주소 'authentication/pw/check …
             # order_fds_failed'. 결제는 아직 안 끝났다. 그 탭을 앞으로 올려 앱이 키마스터 비밀번호를 한 번 넣게 하고
@@ -2485,7 +2776,7 @@ class PayerAgent(AgentBase):
                 for _ in range(PAY_RESULT_POLL_TRIES):
                     self.tool('wait', ms=PAY_RESULT_POLL_WAIT_MS)
                     page = self._success_page(a)
-                    if any(m in page for m in PAY_SUCCESS_MARKERS) or failed_page(page):
+                    if self._paid_screen(a, page) or failed_page(page):
                         break
                 if failed_page(page):
                     raise AgentFailure(
@@ -2493,10 +2784,15 @@ class PayerAgent(AgentBase):
                         f'네이버 재인증 뒤 결제 실패 화면 — 결제 안 됨({mask_text(page.split(chr(10), 1)[0][:80])})',
                         FailReason.PAY_INTERRUPTED,
                     )
-        if not any(m in page for m in PAY_SUCCESS_MARKERS):
+        if not recent_no and not self._paid_screen(a, page):
+            why = (
+                ' — ABC·그랜드스테이지는 이번 완료 화면이나 상품·옵션·금액이 맞는 주문내역이 있어야 한다'
+                if _buy_host(a) == 'a-rt.com'
+                else ''
+            )
             raise AgentFailure(
                 'needs_ai',
-                '결제됐는지 화면에서 확인되지 않는다 — 사람이 봐야 한다(재결제 금지)',
+                f'결제됐는지 화면에서 확인되지 않는다 — 사람이 봐야 한다(재결제 금지){why}',
                 FailReason.VERIFY_MISMATCH,
             )
         self.note('결제 성공', mask_text(page[:200]))
@@ -2539,7 +2835,13 @@ class PayerAgent(AgentBase):
             tabs_now = self.tool('list_tabs')
         except AgentFailure:
             tabs_now = ''
-        source_order_no = recent_no or _source_order_no(page, tabs_now)
+        account = str(a.handoff.get('account') or a.order.account or '')
+        current = [t for t in _tabs_list(tabs_now) if self._current_tab(t, account)]
+        source_order_no = recent_no or _source_order_no(
+            page, json.dumps(current), host=_buy_host(a), account=account
+        )
+        if source_order_no in self._seen_numbers:
+            source_order_no = None  # 결제 전부터 보이던 번호는 이번 주문이 아니다
         if source_order_no is None:
             # 완료 문구는 봤는데 화면에서 번호를 못 뽑았다 — 주문내역 폴백으로 채운다
             # (실기 2026-09-27 job 262 ABC 네이버페이: 결제됐는데 recorder 가 '기입할 소싱주문번호가 없다'로 멈춤)
@@ -2699,36 +3001,32 @@ class PayerAgent(AgentBase):
     def _recent_cm29_order(self, a: Assignment) -> str | None:
         return recent_cm29_order(self, a)
 
-    def _success_page(self, a: Assignment | None = None) -> str:
-        """결제 뒤 화면 — 주문 완료 탭(…/order/result/…, 29CM …/order/confirmed/…)이 있으면 그 탭에서 읽는다.
+    def _success_page(self, a: Assignment) -> str:
+        """결제 뒤 화면 — 이번 결제의 주문 완료 탭(…/order/result/…, 29CM …/order/confirmed/…)이 있으면 거기서 읽는다.
 
-        다른 레인(사람·다른 세션)이 연 탭은 보지 않는다 — 실기 2026-09-28: 검수용 레인의 무신사 주문 상세 탭을
-        ABC 결제 성공 화면으로 읽어 엉뚱한 소싱주문번호(무신사)를 기입했다. 소싱처 상품 주소와 같은 도메인의
-        탭만 후보로 본다.
+        다른 레인(사람·다른 세션)이 연 탭, 결제 전부터 있던 완료 탭, 다른 계정 탭은 보지 않는다 — 실기 2026-09-28:
+        검수용 레인의 무신사 주문 상세 탭을 ABC 결제 성공 화면으로 읽어 엉뚱한 소싱주문번호(무신사)를 기입했다.
+        읽은 화면이 이번 결제의 것이 아니면 빈 글자를 돌려준다(성공·번호의 근거로 쓰지 않는다).
         """
+        account = str(a.handoff.get('account') or a.order.account or '')
+        host = _buy_host(a)
+        rows: list[dict[str, object]] = []
         try:
-            listed = self.tool('list_tabs')
-            try:
-                tabs = json.loads(listed)
-            except ValueError:
-                tabs = []
-            want = _host_of(str(a.order.product_url or '')) if a is not None else ''
-            want_domain = '.'.join(want.split('.')[-2:]) if want else ''
-            for t in tabs if isinstance(tabs, list) else []:
-                if not isinstance(t, dict) or t.get('lane'):
-                    continue
+            rows = _tabs_list(self.tool('list_tabs'))
+            for t in rows:
                 url = str(t.get('url') or '')
                 # 롯데온 완료 탭은 /p/order/complete/… — 빠져 있어 폰 승인 뒤에도 완료를 못 보고 요청을 3번 다 보냈다
                 # (실기 2026-11-04 750185764110345)
                 if not re.search(r'order/(?:result|confirmed|complete)', url):
                     continue
-                if want_domain and want_domain not in _host_of(url):
+                if not (_on_host(url, host) and self._current_tab(t, account)):
                     continue
                 self.tool('switch_tab', id=str(t.get('id')))
                 break
         except AgentFailure:
             pass
-        return self.tool('get_page')
+        page = self.tool('get_page')
+        return '' if self._foreign_page(a, page, rows) else page
 
     def _dry_run_keypad(self, a: Assignment, card: str, digits: int) -> AgentResult:
         """결제창까지 간 뒤 결제 비밀번호를 `digits` 자리만 눌러 보고 취소한다.
@@ -3052,6 +3350,8 @@ class PayerAgent(AgentBase):
                     )
             except AgentFailure:
                 self._lpoint = 0
+        if not a.dry_run:
+            self._capture_purchase(a, self._sheet_tab)
         self._record_pay_attempt(a)  # 결제 버튼을 누르는 스크립트 직전 — 이 뒤로는 돈이 나갈 수 있다
         raw_enter = self.tool(
             'run_script', name=script, args=json.dumps(payload, ensure_ascii=False)
@@ -3083,10 +3383,7 @@ class PayerAgent(AgentBase):
                     listed = json.loads(self.tool('list_tabs'))
                 except (AgentFailure, ValueError):
                     listed = []
-                if any(
-                    isinstance(t, dict) and ORDER_DONE_URL_RE.search(str(t.get('url') or ''))
-                    for t in listed
-                ):
+                if self._done_tab(a, listed, str(profile or '')):
                     self.note(
                         '결제창', '스크립트 시간 초과 뒤 주문 완료 화면 확인 — 결제 확인으로 간다'
                     )

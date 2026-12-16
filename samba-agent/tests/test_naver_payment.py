@@ -164,7 +164,16 @@ NAVER_READY = {
     'ok': True, 'agree': 7, 'card_issuer': '현대카드', 'payment_kind': 'card',
     'naver_reward': 592, 'payment_verified': True,
 }
-NAVER_ASSIGNMENT = SimpleNamespace(handoff={'paid': 59250, 'account': 'edelvise06'}, order=SimpleNamespace(account=''))
+NAVER_ASSIGNMENT = SimpleNamespace(
+    handoff={'paid': 59250, 'account': 'edelvise06'},
+    order=SimpleNamespace(account='', source='LOTTEON'),
+)
+DONE_TAB = {
+    'id': 't1',
+    'url': 'https://www.lotteon.com/p/order/complete/2026110317437818',
+    'profile': 'edelvise06',
+    'active': True,
+}
 
 
 def test_naver_password_screen_is_filled_once_then_card_is_rechecked():
@@ -184,9 +193,20 @@ def test_naver_password_refused_stops_without_second_entry():
 
 def test_naver_password_that_finishes_payment_goes_to_confirmation():
     payer, keypad = _naver_payer([NAVER_AUTH, {'ok': False, 'error': '네이버페이 결제창 미확인'}], 'filled')
-    payer._last_listed = json.dumps([{'id': 't1', 'url': 'https://www.lotteon.com/p/order/complete/2026110317437818', 'active': True}])
+    payer._tab_baseline = {}  # 결제 전에는 없던 탭
+    payer._last_listed = json.dumps([DONE_TAB])
     assert payer._prepare_naver_card(NAVER_ASSIGNMENT) is True
     assert len(keypad) == 1
+
+
+def test_naver_password_then_old_done_tab_is_not_success():
+    reads = [NAVER_AUTH] + [{'ok': False, 'error': '네이버페이 결제창 미확인'}] * 8
+    payer, _keypad = _naver_payer(reads, 'filled')
+    payer._tab_baseline = {'t1': DONE_TAB['url']}  # 결제 전부터 있던 완료 탭
+    payer._last_listed = json.dumps([DONE_TAB])
+    with pytest.raises(AgentFailure) as e:
+        payer._prepare_naver_card(NAVER_ASSIGNMENT)
+    assert e.value.fail_reason == FailReason.PAY_INTERRUPTED
 
 
 def test_naver_password_then_unknown_screen_never_claims_unpaid():

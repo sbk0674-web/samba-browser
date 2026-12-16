@@ -134,6 +134,7 @@ def test_카드가_없으면_시작도_하지_않는다(reg):
 @respx.mock
 def test_캡차는_사람에게_넘긴다(reg):
     respx.post(f'{URL}/tool/run_script').mock(return_value=page('needs_user: 캡차'))
+    respx.post(f'{URL}/tool/list_tabs').mock(return_value=page('[]'))
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
     out = agent(reg)(assignment(reg, dry_run=False))
@@ -382,6 +383,7 @@ def test_권한_부족이면_재시도_없이_바로_실패한다(reg):
     respx.post(f'{URL}/tool/run_script').mock(
         return_value=httpx.Response(403, json={'error': 'forbidden'})
     )
+    respx.post(f'{URL}/tool/list_tabs').mock(return_value=page('[]'))
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
     out = agent(reg)(assignment(reg, dry_run=False))
@@ -630,6 +632,7 @@ def test_결제창이_아직_없으면_한번_기다렸다_다시_본다(reg):
     wait = respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
     list_tabs = respx.post(f'{URL}/tool/list_tabs').mock(
         side_effect=[
+            list_tabs_page(None),  # 결제 진입 직전 탭 스냅샷
             list_tabs_page(None),  # 결제 전 '이미 결제됐나' 검사
             list_tabs_page(None),
             list_tabs_page(TOSS_POPUP_URL),
@@ -1009,6 +1012,7 @@ def test_결제창_진입_실패면_비밀번호_단계로_가지_않는다(reg)
     respx.post(f'{URL}/tool/run_script').mock(
         return_value=page('{"ok": false, "error": "method-not-found"}')
     )
+    respx.post(f'{URL}/tool/list_tabs').mock(return_value=page('[]'))
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
     fill = respx.post(f'{URL}/tool/fill_secret')
@@ -1051,8 +1055,11 @@ def test_결제_전_검사는_결제창_일반_문구로_멈추지_않는다():
 def test_주문번호는_완료_탭_주소에서도_읽는다():
     from samba_agent.agents.payer import _source_order_no
 
-    tabs = '[{"url":"https://www.musinsa.com/order/result/202609241804480002"}]'
-    assert _source_order_no('결제가 완료되었습니다', tabs) == '202609241804480002'
+    tabs = '[{"url":"https://www.musinsa.com/order/result/202609241804480002","profile":"buyer01"}]'
+    assert (
+        _source_order_no('결제가 완료되었습니다', tabs, host='musinsa.com', account='buyer01')
+        == '202609241804480002'
+    )
     assert _source_order_no('주문번호 A12345', '') == 'A12345'
     assert _source_order_no('결제가 완료되었습니다', '[]') is None
 
@@ -1400,6 +1407,7 @@ def test_active_same_account_completion_skips_password_search(reg, monkeypatch):
     }])))
     fill = respx.post(f'{URL}/tool/fill_secret').mock(return_value=page('unexpected'))
     find = respx.post(f'{URL}/tool/find_elements').mock(return_value=page(''))
+    a._tab_baseline = {}  # 결제 전에는 없던 완료 탭
     assert a._press_keypad(assignment(reg, dry_run=False), 'musinsapay', 'buyer01') == NO_KEYPAD_PAID
     assert not fill.called and not find.called
 
@@ -1455,7 +1463,17 @@ def _cm29_found(minutes_ago: int = 1, order_no: str | None = 'ORD20260927-490297
     return json.dumps(body, ensure_ascii=False)
 
 
+def _paid_two_minutes_ago() -> None:
+    """__call__ 을 거치지 않는 시험 — 결제 진입 때 남는 시각을 대신 넣는다."""
+    from datetime import datetime, timedelta
+
+    from samba_agent.agents import payer as payer_mod
+
+    payer_mod._PAY_STARTED['A1'] = datetime.now(payer_mod._KST) - timedelta(minutes=2)
+
+
 def _mock_confirm(found: str):
+    _paid_two_minutes_ago()
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/list_tabs').mock(return_value=list_tabs_page('https://bill.payco.com/x'))
@@ -1514,7 +1532,8 @@ def test_29CM_완료_탭으로_옮겨_읽고_주소의_order_serial_을_주문�
     tabs = json.dumps(
         [
             {'id': 't1', 'kind': 'tab', 'url': 'https://www.29cm.co.kr/order/checkout'},
-            {'id': 't9', 'kind': 'tab', 'url': confirmed},
+            # 앱 list_tabs 는 탭마다 계정 프로필을 준다 — 번호는 구매 계정의 탭에서만 읽는다
+            {'id': 't9', 'kind': 'tab', 'url': confirmed, 'profile': 'buyer01'},
         ]
     )
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
@@ -1524,7 +1543,9 @@ def test_29CM_완료_탭으로_옮겨_읽고_주소의_order_serial_을_주문�
     respx.post(f'{URL}/tool/get_page').mock(return_value=page('주문이 완료되었습니다 결제완료'))
     run = respx.post(f'{URL}/tool/run_script')
     a = assignment(reg, dry_run=False, handoff=CM29_HANDOFF)
-    out = agent(reg)._confirm_paid(a, '무신사머니')
+    payer = agent(reg)
+    payer._tab_baseline = {}  # 결제 전에는 없던 완료 탭
+    out = payer._confirm_paid(a, '무신사머니')
     assert json.loads(switch.calls.last.request.content)['args']['id'] == 't9'
     assert out.payload['source_order_no'] == 'ORD20260925-3907371'
     assert not run.called
@@ -1540,16 +1561,31 @@ def test_29CM_완료_주소는_이미_결제로_본다():
 
 # ---- 완료 문구는 봤는데 번호를 못 뽑은 경우(실기 2026-09-27 job 262 ABC 네이버페이: recorder 가 번호 없이 멈춤) ----
 
-ABC_HANDOFF = {'buy_source': 'ABCmart', 'account': 'buyer02'}
+ABC_HANDOFF = {
+    'buy_source': 'ABCmart',
+    'account': 'buyer02',
+    'paid': 41800,
+    'selected': '200',
+    'product_no': '1010101010',
+}
 
 
-def _art_found(minutes_ago: int = 1, no: str = '2026092742392') -> str:
+def _art_history(minutes_ago: int = 1, no: str = '2026092742392'):
+    """주문내역 목록·상세를 흉내 내는 run_js — 상세 주소를 읽을 때는 상품 한 줄을 돌려준다."""
     from datetime import datetime, timedelta
 
     from samba_agent.agents.payer import _KST
 
+    _paid_two_minutes_ago()
     at = (datetime.now(_KST) - timedelta(minutes=minutes_ago)).strftime('%Y-%m-%d %H:%M:%S')
-    return json.dumps({'no': no, 'at': at, 'amount': '41,800'})
+    detail = {'found': True, 'lines': 1, 'option': '200', 'qty': 1, 'product_nos': ['1010101010']}
+
+    def read(req):
+        asked = 'orderNo=' in json.loads(req.content)['args']['code']
+        rows = [{'no': no, 'at': at, 'amount': '41,800'}]
+        return page(json.dumps(detail if asked else {'rows': rows}))
+
+    return read
 
 
 @respx.mock
@@ -1558,12 +1594,12 @@ def test_완료_문구만_있고_번호가_없으면_ABC_주문내역에서_번�
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/list_tabs').mock(return_value=list_tabs_page(None))
     respx.post(f'{URL}/tool/get_page').mock(return_value=page('네이버페이 결제가 완료되었습니다 주문완료'))
-    js = respx.post(f'{URL}/tool/run_js').mock(return_value=page(_art_found()))
+    js = respx.post(f'{URL}/tool/run_js').mock(side_effect=_art_history())
     a = assignment(reg, dry_run=False, handoff=ABC_HANDOFF)
     out = agent(reg)._confirm_paid(a, '네이버페이')
     assert out.status == 'ok'
     assert out.payload['source_order_no'] == '2026092742392'
-    code = json.loads(js.calls.last.request.content)['args']['code']
+    code = json.loads(js.calls[0].request.content)['args']['code']
     assert 'abcmart.a-rt.com/mypage/claim/claim-order-main' in code
 
 
@@ -1571,26 +1607,31 @@ def test_완료_문구만_있고_번호가_없으면_ABC_주문내역에서_번�
 def test_완료_문구에서_번호를_뽑았으면_주문내역을_보지_않는다(reg):
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
-    respx.post(f'{URL}/tool/list_tabs').mock(return_value=list_tabs_page(None))
-    respx.post(f'{URL}/tool/get_page').mock(return_value=page('주문완료 주문번호 2026092742392'))
-    js = respx.post(f'{URL}/tool/run_js').mock(return_value=page(_art_found()))
+    done = 'https://abcmart.a-rt.com/order/complete?orderNo=2026092742392'
+    tabs = [{'id': 't1', 'kind': 'tab', 'url': done, 'profile': 'buyer02'}]
+    respx.post(f'{URL}/tool/list_tabs').mock(return_value=page(json.dumps(tabs)))
+    respx.post(f'{URL}/tool/switch_tab').mock(return_value=page('ok'))
+    respx.post(f'{URL}/tool/get_page').mock(return_value=page(f'URL: {done}\nPAGE TEXT:\n주문완료'))
+    js = respx.post(f'{URL}/tool/run_js').mock(side_effect=_art_history())
     a = assignment(reg, dry_run=False, handoff=ABC_HANDOFF)
-    out = agent(reg)._confirm_paid(a, '네이버페이')
+    payer = agent(reg)
+    payer._tab_baseline = {}
+    out = payer._confirm_paid(a, '네이버페이')
     assert out.payload['source_order_no'] == '2026092742392'
     assert not js.called
 
 
 @respx.mock
-def test_완료_문구만_있고_주문내역도_오래된_주문이면_번호_없이_넘긴다(reg):
+def test_완료_문구만_있고_주문내역도_오래된_주문이면_확인_필요로_멈춘다(reg):
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/list_tabs').mock(return_value=list_tabs_page(None))
     respx.post(f'{URL}/tool/get_page').mock(return_value=page('주문완료'))
-    respx.post(f'{URL}/tool/run_js').mock(return_value=page(_art_found(minutes_ago=30)))
+    respx.post(f'{URL}/tool/run_js').mock(side_effect=_art_history(minutes_ago=30))
     a = assignment(reg, dry_run=False, handoff=ABC_HANDOFF)
-    out = agent(reg)._confirm_paid(a, '네이버페이')
-    assert out.status == 'ok'
-    assert 'source_order_no' not in out.payload
+    with pytest.raises(AgentFailure) as e:
+        agent(reg)._confirm_paid(a, '네이버페이')
+    assert e.value.fail_reason == FailReason.VERIFY_MISMATCH
 
 
 def test_order_form_mismatch_띄어쓰기만_다른_고유_단어는_같은_상품():

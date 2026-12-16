@@ -531,11 +531,18 @@ def test_소싱주문번호가_없으면_사람에게_넘기기_전에_ABC_주�
     # 실기 2026-09-27 job 262: ABC 네이버페이 결제는 됐는데 번호가 안 넘어와 '기입할 소싱주문번호가 없다'로 멈춤
     from datetime import datetime, timedelta
 
-    from samba_agent.agents.payer import _KST
+    from samba_agent.agents import payer as payer_mod
 
-    at = (datetime.now(_KST) - timedelta(minutes=2)).strftime('%Y-%m-%d %H:%M:%S')
+    now = datetime.now(payer_mod._KST)
+    # 같은 프로세스에서 결제 단계가 남긴 결제 시작 시각
+    payer_mod._PAY_STARTED['A1'] = now - timedelta(minutes=3)
+    at = (now - timedelta(minutes=2)).strftime('%Y-%m-%d %H:%M:%S')
+    listed = {'rows': [{'no': '2026092742392', 'at': at, 'amount': '41,800'}]}
+    detail = {'found': True, 'lines': 1, 'option': '200', 'qty': 1, 'product_nos': ['1010101010']}
     js = respx.post(f'{URL}/tool/run_js').mock(
-        return_value=page({'no': '2026092742392', 'at': at, 'amount': '41,800'})
+        side_effect=lambda req: page(
+            detail if 'orderNo=' in json.loads(req.content)['args']['code'] else listed
+        )
     )
     put = respx.put(f'{WAVE_API}/orders/A1/sourcing').mock(
         return_value=httpx.Response(200, json={'ok': True, 'order': WAVE_ORDER})
@@ -548,7 +555,13 @@ def test_소싱주문번호가_없으면_사람에게_넘기기_전에_ABC_주�
             reg,
             dry_run=False,
             expected={'real_price': 89000, 'shipping_fee': 0},
-            handoff={'buy_source': 'ABCmart', 'account': 'buyer02'},
+            handoff={
+                'buy_source': 'ABCmart',
+                'account': 'buyer02',
+                'paid': 41800,
+                'selected': '200',
+                'product_no': '1010101010',
+            },
         )
     )
     assert out.status == 'ok'
