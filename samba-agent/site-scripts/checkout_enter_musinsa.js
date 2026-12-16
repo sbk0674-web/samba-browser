@@ -1,4 +1,4 @@
-// 무신사 결제창 진입: 결제하기 직전(또는 결제)까지
+// 무신사 결제창 진입
 // 인자 {card, profile?, dryRun?, expect:{name, option, selected, product_no}, amount?, tab?}
 // dry 면 누르기 직전까지. expect 없으면 결제 안 함
 const nz = s => String(s || '').replace(/\s+/g, ' ').trim()
@@ -23,19 +23,18 @@ const mismatch = (seg, tree) => {
   if (!ex) return null
   const low = lc(seg)
   const words = String(ex.name || '').split(/[\s/()[\],·_:-]+/).filter(w => w && !/^\d+$/.test(w) && !GEN.has(w.toLowerCase()) && !w.startsWith('옵션') && ((/[가-힣]/.test(w) && w.length >= 2) || w.length >= 4))
-  const sizes = (String(ex.option || '') + ' ' + String(ex.selected || '')).match(/(?<![\d.A-Za-z])\d{2,3}(?:\.5)?(?![\d.A-Za-z])/g) || []
+  const kl = String(ex.option || '').match(/\b(x{0,3}[sml]|[2-4]xl)\s*·?\s*kr\s*\d+/i)
+  if (kl && tk(seg).pop() !== lc(kl[1])) return `size ${kl[0]} not in order form`
+  const sizes = kl ? [] : (String(ex.option || '') + ' ' + String(ex.selected || '')).match(/(?<![\d.A-Za-z])\d{2,3}(?:\.5)?(?![\d.A-Za-z])/g) || []
   const segNums = seg.split(/[^\d.]+/).filter(Boolean)
-  const ns = low.replace(/\s/g, '') // 띄어쓰기 무시(4136)
+  const ns = low.replace(/\s/g, '')
   if (words.length && !words.some(w => ns.includes(w.toLowerCase()))) return `name words ${words.slice(0, 5).join(',')} not in order form`
   if (sizes.length && !sizes.some(x => segNums.includes(x))) return `size ${sizes.join('/')} not in order form`
-  // 글자 사이즈는 주문서 줄에 같은 토큰이 있어야
   const ot = tk(ex.selected || ex.option)
   const want = sizes.length ? [] : ot.filter(t => /^(xxs|xs|s|m|l|xl|xxl|xxxl|2xl|3xl|4xl)$/.test(t) || ft(t))
   const st = tk(seg)
   const oc = ot.filter(t => /\d/.test(t) && t.length > 2 && t.length < 5 && !/^\d+$/.test(t))
-  // FREE 대신 옵션 코드(0TU)만 보일 수 있다
   if (want.length && !want.some(l => st.includes(l) || (ft(l) && st.some(ft) || (oc.length && oc.every(c => st.includes(c)))))) return `size ${want.join('/')} not in order form`
-  // 상품 링크가 보이면 그 번호여야
   const pno = String(ex.product_no || '').replace(/\D/g, '')
   if (pno && /products\/\d+/.test(tree) && !new RegExp('products/' + pno + '(?!\\d)').test(tree)) return `product ${pno} not in order form`
   return null
@@ -84,14 +83,13 @@ if (m) {
   await page.click(rid)
   try { await page.waitFor(m + ' 결제', 3000) } catch (e) { await sleep(700) }
   tx = await text()
-  // 화면 아래 '<수단> 결제' 문구로 확인
   if (!tx.includes(m + ' 결제')) return fail('method-not-selected', m + ' not confirmed on screen')
   R.method = m
   if (m === '무신사페이' && !/\(\d{3,4}\*?\)\s*(신용카드|체크카드)/.test(tx.slice(tx.indexOf('결제 수단'), tx.indexOf('결제 금액 상품 금액')))) return fail('no-registered-card', '무신사페이 registered card not found')
   if (m === '무신사머니' && /잔액이 부족|계좌를 (등록|연결)해/.test(tx)) return fail('money-unavailable', '무신사머니 잔액·계좌 확인 필요')
   if (m === '무신사머니') { const bal = num((tx.match(/현재 보유 머니\s*([\d,]+)\s*원/) || [])[1]); const tot = totalOf(tx); if (bal && tot && bal < tot) return fail('money-insufficient', `머니 ${bal} < ${tot}`) }
 }
-// 4) 금액: 수단을 고른 뒤의 화면 총액
+// 4) 총액
 R.total = totalOf(tx)
 if (R.total == null) return fail('total-not-read', '총 결제 금액을 읽지 못함')
 if (pointsOnly && R.total > 0) return fail('not-points-only', `total ${R.total} > 0`)
@@ -103,7 +101,7 @@ const payLine = (t => t.split('\n').find(x => /^\[\d+\] button "[^"]*결제하�
 if (!payLine) return fail('pay-button-not-found')
 const payId = parseInt(payLine.slice(1))
 
-// 5) 시험: 누르기 직전에서 멈춘다
+// 5) 시험 끝
 if (dry) return { ...R, ok: true, dry: true, points_only: pointsOnly || undefined, note: 'dry run — pay button ' + payId + ' not clicked' }
 
 // 6) 결제하기 → 결제창. 늦으면 한 번 더(무신사페이 제외), 새 창이 둘이면 사람에게
