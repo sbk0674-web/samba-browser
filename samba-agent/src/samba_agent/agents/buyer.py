@@ -558,6 +558,9 @@ QUOTE_PROVIDER_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             '스마일',
             'smile',
             '포인트',
+            # 렉스몬드페이 = 렉스몬드에 등록한 카드 + 사이트 결제 비밀번호(키마스터 site 항목, 사용자 2026-12-16)
+            '렉스몬드페이',
+            '렉스몬드 페이',
         ),
     ),
     # 주문서의 '카드'(직접 결제)는 쓰지 않는다 — 결제 가능 수단에 절대 들어가지 않게 표에서 뺀다.
@@ -6678,9 +6681,14 @@ try {
         if bad:
             raise self._rexmonde_bundle_stop(f'margin:{sig}', '마진 미달 — ' + '; '.join(bad), members)
         methods = [str(x) for x in (form.get('methods') or [])]
-        card = next((x for x in methods if '카카오' in x), None)
+        # 소싱처 표에 고정한 결제 제공자(sources.yaml REXMONDE pay_provider)의 수단을 고른다 — 예전엔 카카오페이로 박혀 있어
+        # 렉스몬드페이로 결제할 수 없었다(사용자 2026-12-16)
+        fixed = source_of(self.spec.name).pay_provider or 'site'
+        card = next((x for x in methods if fixed in method_providers(x)), None)
         if card is None:
-            raise self._rexmonde_bundle_stop(f'card:{sig}', f'카카오페이가 결제수단에 없다({methods[:6]})', members)
+            raise self._rexmonde_bundle_stop(
+                f'card:{sig}', f'고정 결제수단({fixed})이 결제수단에 없다({methods[:6]})', members
+            )
         mine = next(r for r in rows if r['wave_key'] == a.order.wave_key)
         rb.save_plan(
             a.order.wave_key,

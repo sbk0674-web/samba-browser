@@ -145,7 +145,7 @@ def assign(reg, wave: FakeWave, key: str) -> Assignment:
     return Assignment(order=order, allowed_tools=spec.tools, rules='', dry_run=True)
 
 
-def form(items, total, ship=0, methods=('카카오페이', '네이버페이')):
+def form(items, total, ship=0, methods=('카카오페이', '네이버페이', '렉스몬드페이')):
     return {'ok': True, 'items': items, 'cnt': len(items), 'total': total, 'ship_fee': ship, 'methods': list(methods), 'order_tab': 'tab9'}
 
 
@@ -256,7 +256,7 @@ def test_bundle_over_150k_prepares_one_payment_to_office(reg) -> None:
     r = ag(assign(reg, wave, 'ord_2'))
     assert r.status == 'ok', r.reason
     p = r.payload
-    assert p['order_type'] == 'kkadaegi' and p['card'] == '카카오페이' and p['paid'] == 174080
+    assert p['order_type'] == 'kkadaegi' and p['card'] == '렉스몬드페이' and p['paid'] == 174080
     # 배분: 합계가 결제액과 정확히 같다(끝전은 마지막 줄)
     plan = rb.plan_for('ord_2')
     assert plan is not None
@@ -583,3 +583,29 @@ def test_intake_class_routes_waiting_job(tmp_path, monkeypatch) -> None:
     it._post_new = lambda line: None
     assert it._requeue_safe_needs_ai(job) is True
     assert seen == [job.id]
+
+
+def test_bundle_stops_when_rexmonde_pay_missing(reg) -> None:
+    """[2026-12-16] 렉스몬드는 렉스몬드페이로 고정 — 주문서에 렉스몬드페이가 없으면 카카오페이로 대신 결제하지 않고 멈춘다."""
+    wave = bundle_wave()
+    scripts = {
+        'rexmonde_bundle_cart:cart': CART,
+        'rexmonde_basket_check': basket(),
+        'rexmonde_bundle_cart:read': form(ITEMS, 174080, methods=('카카오페이', '네이버페이')),
+    }
+    ag, _calls = make_buyer(reg, wave, scripts)
+    r = ag(assign(reg, wave, 'ord_2'))
+    assert r.status != 'ok'
+    assert '렉스몬드페이' not in str(r.payload.get('card') or '')
+    assert 'site' in r.reason
+
+
+def test_rexmonde_pay_is_site_password_provider() -> None:
+    """[2026-12-16] 렉스몬드페이 = 사이트 결제 비밀번호(키마스터 site) — 견적·웹 키패드 모두 site 로 본다."""
+    from samba_agent.agents.buyer import method_providers, source_of
+    from samba_agent.agents.payer import _pay_provider, web_pay_provider
+
+    assert method_providers('렉스몬드페이') == {'site'}
+    assert web_pay_provider('렉스몬드페이') == 'site'
+    assert _pay_provider('렉스몬드페이') is None  # 폰 결제 앱 아님 → 웹 결제창 경로
+    assert source_of('rexmonde').pay_provider == 'site'

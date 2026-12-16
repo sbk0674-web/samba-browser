@@ -218,7 +218,9 @@ sources:
     home: https://www.rexmonde.com/
     login_host: rexmonde.com
     product_id: '[?&]no=(\d+)'
-    pay_provider: kakao  # 2026-12-14 결제수단 4개(PAYCO·네이버·카카오·토스) 중 모델이 "판단 불가"로 멈춤(8212) — 실기 검증한 카카오페이로 고정
+    # 2026-12-14 결제수단 여럿 중 모델이 "판단 불가"로 멈춤(8212) → 카카오페이로 고정했었다.
+    # 2026-12-16 사용자 "카카오페이로 고정돼 렉스몬드페이 결제가 안 됨" → 렉스몬드페이(사이트 결제 비밀번호, 키마스터 site)로 고정
+    pay_provider: site
     status: active  # 2026-12-14 사장님 "렉스몬드도 사라" — 스냅샷·배송지·결제진입(dryRun) 실기 통과
   - id: SMARKET
     key: smarket
