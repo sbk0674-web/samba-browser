@@ -89,9 +89,12 @@ if(args.gift&&!ON(((await GQ('받는 분 주소로 보내기')).tree.match(/radi
 if(args.amount){let m=(await AT()).replace(/\s+/g,' ').match(/총 결제금액.{0,200}?총 ?\d+ ?건 ?([\d,]+)/);if(m&&+m[1].replace(/,/g,'')>args.amount+10)return F('결제액>견적')}let payId=await IO('결제하기');
 if(payId<0)return{ok:false,error:'결제하기?',method};
 let pr=String(await PC(payId));
-let LP=/dialog "L\.PAY 비밀번호/,DN=/order\/complete/;for(let k=0;k<4;k++){
-let T='',h=0;for(let w=0;w<20;w++){await S(1e3);T=await AT();if(LP.test(T)||DN.test(T)||/OVERLAY: "[^"]*(주문할인|할인 결제|혜택이)/.test(T))break}
-if(LP.test(T)||DN.test(T))break;
+// 네이버페이: 결제하기 뒤 네이버 결제창이 같은 탭(주문서 주소를 떠남)이나 팝업으로 뜨면 곧장 넘긴다 — 예전엔 20초를 다 기다려
+// 화면 읽기가 느린 날 75초 상한을 넘겼다(실기 2026-12-16 765388169953303 15:41·18:20 결제창 시간 초과)
+let NV=async()=>/네이버페이/.test(method)&&(!/orderSheet/.test(String(await page.url()))||(await tabs.list()).some(t=>t.kind==='popup'&&/naver/.test(t.url||'')));
+let LP=/dialog "L\.PAY 비밀번호/,DN=/order\/complete/,nv=false;for(let k=0;k<4;k++){
+let T='',h=0;for(let w=0;w<20;w++){await S(1e3);if(nv=await NV())break;T=await AT();if(LP.test(T)||DN.test(T)||/OVERLAY: "[^"]*(주문할인|할인 결제|혜택이)/.test(T))break}
+if(nv||LP.test(T)||DN.test(T))break;
 let Z=async(q,r)=>(await GQ(q)).tree.split('\n').filter(l=>r.test(l)).map(l=>ID(l));
 if(/OVERLAY: "[^"]*주문할인혜택/.test(T)){let P=l=>+l.match(/(\d+)%/)[1]+(/간편/.test(method)&&/롯데카드/.test(l)?99:0),q=(await GQ('%')).tree.split('\n').filter(l=>/^\[\d+\] radio "[^"]*\d+%/.test(l)).sort((x,y)=>P(y)-P(x)),r=q.slice(0,1).map(l=>ID(l));if(r.length&&!k){await PC(r[0]+1);await S(800);await PC(r[0]);await S(1200);let g=await Z('할인혜택 받기',/button "[\d,]+원 할인혜택 받기"/);if(g.length){await PC(g[0]);await S(2500);h=1}}
 if(!h){let b=await Z('닫기',/button "닫기"/);if(b.length){await PC(Math.max(...b));await S(2000);h=1}}}

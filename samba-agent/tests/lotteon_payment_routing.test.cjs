@@ -26,3 +26,27 @@ for (const [card, issuer, expected] of [
     assert.equal(selected, expected);
   });
 }
+
+// 실기 2026-12-16 765388169953303: 네이버 결제창이 떠도 20초를 더 기다려 75초 상한을 넘겼다
+for (const [label, popup] of [['같은 탭', false], ['팝업', true]]) {
+  test(`네이버페이 결제창이 ${label}으로 뜨면 곧장 넘긴다`, async () => {
+    let clicked = false, waited = 0;
+    const page = {
+      url: async () => clicked && !popup
+        ? 'https://orders.pay.naver.com/order/payment'
+        : 'https://www.lotteon.com/p/order/orderSheet/one/payment',
+      get: async () => ({tree:'URL: https://www.lotteon.com/p/order/orderSheet\n결제수단'}),
+      idOf: async q => q === '결제하기' ? 5 : -1,
+      click: async id => { if (id === 5) clicked = true; return 'ok'; },
+      clickText: async () => 'ok',
+    };
+    const tabs = {list: async () => clicked && popup
+      ? [{id:'p1', kind:'popup', url:'https://orders.pay.naver.com/order/payment'}] : []};
+    const out = await new AsyncFunction('args','page','tabs','sleep',code)(
+      {card:'네이버페이', issuer:'현대카드'}, page, tabs, async ms => { waited += ms; }
+    );
+    assert.equal(clicked, true);
+    assert.equal(out.naver_card_required, true);
+    assert.ok(waited < 10000, `결제하기 뒤 기다린 시간 ${waited}ms`);
+  });
+}
