@@ -3160,6 +3160,8 @@ class NoticeApp:
             if isinstance(out, Exception):
                 raise out
             return str(out)
+        if name == 'get_page':
+            return f'URL: {self.url}\n'  # 접속 차단 화면인지 보는 호출
         if name in ('wait', 'close_tab'):
             return 'ok'
         raise AssertionError(f'예상치 못한 도구: {name}')

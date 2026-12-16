@@ -2710,6 +2710,26 @@ _NOTICE_SKIP_CHECKS = 3
 _NOTICE_LATE_REDIRECT_MS = 1000
 # 앱 로그인 도구가 로그인 상태도 입력칸도 못 찾았을 때의 응답 머리
 LOGIN_FIELDS_NOT_FOUND = 'fields not found'
+
+# 소싱처 웹방화벽이 접속을 막았을 때의 화면 문구. 앱 login 은 입력칸이 없으니 'fields not found' 라고만 한다
+# (실기 2026-12-17 a-rt.com: 6계정 × 3번씩 다시 열고 '로그인 실패' 로 남겼다 — 계정이 아니라 접속이 막힌 것)
+_SITE_BLOCK_MARKS = ('Web firewall security policies have been blocked',)
+# 차단을 본 소싱처는 이 시간 동안 다시 두드리지 않는다(지나면 한 번 다시 확인한다)
+_SITE_BLOCKED_COOLDOWN_S = 300.0
+# 소싱처 키 → 차단을 본 시각(time.monotonic). 동시 비교 사본·다음 작업이 함께 본다
+_SITE_BLOCKED: dict[str, float] = {}
+
+
+class SiteBlocked(AgentFailure):
+    """소싱처가 이 PC 의 접속을 막았다 — 계정과 무관하니 다른 계정으로 잇지 않는다. 우회하지 않는다."""
+
+    def __init__(self, account: str) -> None:
+        super().__init__(
+            'needs_ai',
+            f'소싱처 웹방화벽 차단({account}): 사이트가 이 PC 의 브라우저 접속을 막았다(로그인·계정 문제 아님) — '
+            '다른 계정도 같아 중단, 차단이 풀린 뒤 다시 큐에 넣는다',
+            FailReason.PERMISSION_DENIED,
+        )
 # 앱 로그인 도구가 평문(http) 페이지라 비밀번호를 채우지 않겠다고 거절할 때의 문구(앱 tools.ts INSECURE_PAGE).
 # 이 거절은 앱이 맞다 — 하네스는 https 홈을 다시 열어 볼 뿐, 평문 페이지에서 로그인하게 만들지 않는다
 LOGIN_INSECURE_PAGE = 'insecure page'
@@ -3291,6 +3311,9 @@ try {
         if source_of(self.spec.name).key == 'lotteon':
             self._lotteon_login(account, opened)
             return
+        blocked_at = _SITE_BLOCKED.get(source_of(self.spec.name).key)
+        if blocked_at is not None and time.monotonic() - blocked_at < _SITE_BLOCKED_COOLDOWN_S:
+            raise SiteBlocked(account)
         # 같은 사이트에서 직전에 다른 계정으로 로그인했으면 간격을 둔다(연달아 바꾸면 차단)
         last = self._last_login
         # 프로필 탭으로 계정을 나누는 소싱처(buy_accounts)는 로그아웃·재로그인이 없어 간격이 필요 없다
@@ -3304,6 +3327,9 @@ try {
         self._open_home(account, opened)
         self.tool('wait', ms=_LOGIN_SETTLE_MS)
         out = self._login_on_home(account, opened)
+        if out.startswith(LOGIN_FIELDS_NOT_FOUND) and self._page_blocked():
+            _SITE_BLOCKED[source_of(self.spec.name).key] = time.monotonic()
+            raise SiteBlocked(account)
         # 계정 여럿을 동시에 돌려 앱이 바쁠 때 홈이 다 뜨기 전에 불리면 로그인 상태도 입력칸도 못 본다
         # (실기 2026-09-26: 로그인된 계정 4개가 모두 'fields not found'. 2026-09-28: 'host unknown'·
         # 'page did not respond' 로 6계정 전부 실패). 홈을 다시 열고 기다림을 늘려 두 번까지 다시 본다
@@ -3339,6 +3365,14 @@ try {
             f'로그인 실패({account}): {mask_text(out[:120])}' + (f' — 확인 탭: {landed}' if landed else ''),
             FailReason.PERMISSION_DENIED,
         )
+
+    def _page_blocked(self) -> bool:
+        """지금 화면이 소싱처의 접속 차단 안내인가. 화면을 못 읽으면 False(평소 로그인 판정을 잇는다)."""
+        try:
+            page = self.tool('get_page')
+        except AgentFailure:
+            return False
+        return any(mark in page for mark in _SITE_BLOCK_MARKS)
 
     def _site_signed_in(self, account: str) -> bool:
         """사이트별 로그인 확인 스크립트(`<key>_signed_in`)가 있으면 그것으로 다시 본다.
@@ -5032,7 +5066,7 @@ try {
             snap = self._snapshot(a, account)
             self._check_account(account, snap)
         except AgentFailure as e:
-            if e.fail_reason is FailReason.DUPLICATE:
+            if e.fail_reason is FailReason.DUPLICATE or isinstance(e, SiteBlocked):
                 raise
             self._quote_errors.append(e)
             self.note('계정 견적', mask_text(f'{account}: 불가({e.reason[:80]})'))
