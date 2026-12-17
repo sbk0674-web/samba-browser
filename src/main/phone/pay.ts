@@ -1386,7 +1386,16 @@ export async function runPayApproval(deps: PayRunDeps, req: PayRequest): Promise
     await sleep(PAY_POLL_MS)
   }
 
-  if (state !== 'done') return fail(passwordTried ? 'verify-failed' : 'stuck', screen)
+  if (state !== 'done') {
+    // 화면 내용이나 키패드는 기록하지 않는다. 마지막 화면의 종류만 남겨 실제 승인 오판을 추적한다.
+    if (req.provider === 'lottecard' && passwordTried && screen) {
+      deps.onStep(
+        `롯데 승인 진단: 단계=${state}, 앱화면=${isSpecApp(screen.app, spec)}, 비밀화면=${isSecretScreen(screen, spec)}, 완료표식=${hasText(screen, spec.successHint)}`,
+        true
+      )
+    }
+    return fail(passwordTried ? 'verify-failed' : 'stuck', screen)
+  }
   // 앱 완료 화면만으로는 부족하다 — 웹 팝업이 성공 주소로 넘어갔는지도 확인한다
   if (!spec.appOnly && !(await deps.webSuccess())) return fail('verify-failed', screen)
   deps.onStep(tr('phone.payDone'), true)

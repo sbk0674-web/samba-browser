@@ -447,6 +447,18 @@ describe('롯데카드 앱카드(lottecard)', () => {
     expect(ys).toHaveLength(9)
   })
 
+  it('롯데 비밀번호 뒤 완료 화면을 놓치면 화면 내용 없이 상태만 기록한다', async () => {
+    const waiting = screen(APP, [el(99, '개인정보는 기록하지 않음')])
+    const h = harness({ screens: [home, codeIntro, ...codeThenDone, password, waiting] })
+    withCodeKeypad(h)
+    const r = await runPayApproval(h.deps, request({ provider: 'lottecard', code: '7826101' }))
+    expect(r.reason).toBe('verify-failed')
+    const diagnostic = h.steps.find((s) => s.label.startsWith('롯데 승인 진단:'))?.label
+    expect(diagnostic).toContain('앱화면=true')
+    expect(diagnostic).toContain('완료표식=false')
+    expect(diagnostic).not.toContain('개인정보')
+  })
+
   it('③ [입력완료]는 코드 화면이 2폴링 넘게 남을 때만 — 2폴링 안에 넘어가면 누르지 않는다', async () => {
     const quick = harness({ screens: [home, codeKeypad, codeKeypad, codeKeypad, password, done] })
     withCodeKeypad(quick)
@@ -568,7 +580,9 @@ describe('롯데카드 앱카드(lottecard)', () => {
     withCodeKeypad(h)
     h.deps.handleLotteArs = async (serial) => runLotteArs({
       screen: () => h.deps.phones.screen(serial), tap: (point) => h.deps.phones.tap(serial, point.x, point.y),
-      ringing: async () => true, answer: async () => true, active: async () => true, sleep: async () => {}
+      ringing: async () => true, answer: async () => true,
+      // 번호 입력 후 실제 통화가 종료되는 상황을 재현한다.
+      active: async () => !h.taps.some(([, , y]) => y === 4630), sleep: async () => {}
     })
     const result = await runPayApproval(h.deps, request({ provider: 'lottecard', amountKrw: 300_000,
       merchant: '무신사', code: '7826101', vaultProvider: 'other' }))
