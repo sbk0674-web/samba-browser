@@ -11,6 +11,86 @@ function screen(...elements: PhoneElement[]): PhoneScreen {
 }
 
 describe('롯데카드 ARS', () => {
+  it('통화 어시스트 없이 텍스트 통화가 바로 보이면 그 버튼으로 진행한다', async () => {
+    let phase = 0
+    const taps: number[] = []
+    const ok = await runLotteArs({
+      screen: async () => {
+        if (phase === 0) return screen(node(1, 'ARS인증'), node(2, 'ARS 전화요청', true))
+        if (phase === 1) return screen(node(3, '롯데카드'), node(5, '텍스트 통화', true))
+        if (phase === 2) return screen(node(3, '롯데카드'), node(6, '18번호를 전화기에 입력해 주세요.'), node(7, '키패드 열기', true))
+        return screen(node(3, '롯데카드'), node(8, '1', true), node(9, '8', true))
+      },
+      tap: async (p) => { taps.push(p.x); if ([2, 5, 7].includes(p.x)) phase++ },
+      ringing: async () => true, answer: async () => true,
+      active: async () => !taps.includes(9), sleep: async () => {}, maxSteps: 15
+    })
+    expect(ok).toBe(true)
+    expect(taps).toEqual([2, 5, 7, 8, 9])
+  })
+  it('150초가 지나도 통화가 끝날 때까지 인증번호를 재입력한다', async () => {
+    let phase = 0
+    let pairs = 0
+    let clock = 1
+    const ok = await runLotteArs({
+      now: () => clock,
+      screen: async () => {
+        if (phase === 0) return screen(node(1, 'ARS인증'), node(2, 'ARS 전화요청', true))
+        if (phase === 1) return screen(node(3, '롯데카드'), node(4, '통화 어시스트', true))
+        if (phase === 2) return screen(node(3, '롯데카드'), node(5, '텍스트 통화', true))
+        if (phase === 3) return screen(node(3, '롯데카드'), node(6, '18번호를 전화기에 입력해 주세요.'), node(7, '키패드 열기', true))
+        return screen(node(3, '롯데카드'), node(8, '1', true), node(9, '8', true))
+      },
+      tap: async (p) => { if ([2, 4, 5, 7].includes(p.x)) phase++; if (p.x === 9) { pairs++; if (pairs === 1) clock += 151_000 } },
+      ringing: async () => true, answer: async () => true, active: async () => pairs < 3,
+      sleep: async (ms) => { clock += ms }
+    })
+    expect(ok).toBe(true)
+    expect(pairs).toBe(3)
+  })
+  it('시간 초과 문구가 없어도 통화 중이면 번호를 두 번 넘게 반복한다', async () => {
+    let phase = 0
+    let pairs = 0
+    let clock = 1
+    const ok = await runLotteArs({
+      now: () => clock,
+      screen: async () => {
+        if (phase === 0) return screen(node(1, 'ARS인증'), node(2, 'ARS 전화요청', true))
+        if (phase === 1) return screen(node(3, '롯데카드'), node(4, '통화 어시스트', true))
+        if (phase === 2) return screen(node(3, '롯데카드'), node(5, '텍스트 통화', true))
+        if (phase === 3) return screen(node(3, '롯데카드'), node(6, '18번호를 전화기에 입력해 주세요.'), node(7, '키패드 열기', true))
+        return screen(node(3, '롯데카드'), node(8, '1', true), node(9, '8', true))
+      },
+      tap: async (p) => { if ([2, 4, 5, 7].includes(p.x)) phase++; if (p.x === 9) pairs++ },
+      ringing: async () => true, answer: async () => true, active: async () => pairs < 4,
+      sleep: async (ms) => { clock += ms }, maxSteps: 100
+    })
+    expect(ok).toBe(true)
+    expect(pairs).toBe(4)
+  })
+  it('새 시간 초과 안내가 반복되면 두 번을 넘어 계속 입력한다', async () => {
+    let phase = 0
+    let pairs = 0
+    const taps: number[] = []
+    const ok = await runLotteArs({
+      screen: async () => {
+        if (phase === 0) return screen(node(1, 'ARS인증'), node(2, 'ARS 전화요청', true))
+        if (phase === 1) return screen(node(3, '롯데카드'), node(4, '통화 어시스트', true))
+        if (phase === 2) return screen(node(3, '롯데카드'), node(5, '텍스트 통화, 버튼', true))
+        if (phase === 3) return screen(node(3, '롯데카드'), node(6, '18번호를 전화기에 입력해 주세요.'), node(7, '키패드 열기', true))
+        const timeouts = Array.from({ length: Math.max(0, pairs - 0) }, (_, i) =>
+          node(20 + i, '입력 시간이 초과되었습니다 18번호를 전화기에 입력해주세요'))
+        return screen(node(3, '롯데카드'), node(6, '18번호를 전화기에 입력해 주세요.'),
+          ...timeouts, node(8, '1', true), node(9, '8\nT,U,V', true))
+      },
+      tap: async (p) => { taps.push(p.x); if ([2, 4, 5, 7].includes(p.x)) phase++; if (p.x === 9) pairs++ },
+      ringing: async () => true, answer: async () => true, active: async () => pairs < 4,
+      sleep: async () => {}, maxSteps: 20
+    })
+    expect(ok).toBe(true)
+    expect(pairs).toBe(4)
+    expect(taps.filter((x) => x === 9)).toHaveLength(4)
+  })
   it('첫 번호 입력 뒤 새 시간 초과 안내가 오면 같은 번호를 다시 입력한다', async () => {
     let phase = 0
     let pairs = 0
@@ -65,7 +145,7 @@ describe('롯데카드 ARS', () => {
     let idx = 0
     const ok = await runLotteArs({ screen: async () => snapshots[Math.min(idx++, snapshots.length - 1)],
       tap: async (p) => { taps.push(p.x) }, ringing: async () => true,
-      answer: async () => true, active: async () => true, sleep: async () => {} })
+      answer: async () => true, active: async () => taps.filter((x) => x === 9).length === 0, sleep: async () => {} })
     expect(ok).toBe(true)
     expect(taps).toEqual([2, 4, 5, 7, 8, 9])
   })

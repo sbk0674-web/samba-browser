@@ -10,6 +10,7 @@ interface ArsDeps {
   answer: () => Promise<boolean>
   active: () => Promise<boolean>
   sleep: (ms: number) => Promise<void>
+  now?: () => number
   maxSteps?: number
 }
 
@@ -25,9 +26,11 @@ export async function runLotteArs(deps: ArsDeps): Promise<boolean> {
   let repeated = false
   let openedCaption = false
   let timeoutLines: string[] = []
-  let entries = 0
-  const deadline = Date.now() + 150_000
-  for (let i = 0; i < (deps.maxSteps ?? 100) && Date.now() < deadline; i++) {
+  const now = deps.now ?? Date.now
+  const deadline = now() + 150_000
+  let lastEntryAt = 0
+  for (let i = 0; (deps.maxSteps === undefined || i < deps.maxSteps) &&
+    (phase === 'confirm' || now() < deadline); i++) {
     if (phase === 'ring') {
       if (await deps.ringing() && await deps.answer()) phase = 'assist'
       await deps.sleep(300)
@@ -46,6 +49,10 @@ export async function runLotteArs(deps: ArsDeps): Promise<boolean> {
       if (phase === 'assist') {
         const button = find(screen, /^통화 어시스트(?:, 버튼)?$/)
         if (button) { await deps.tap(button.center); phase = 'text' }
+        else {
+          const direct = find(screen, /^텍스트 통화(?:, 버튼)?$/)
+          if (direct) { await deps.tap(direct.center); phase = 'caption' }
+        }
       } else if (phase === 'text') {
         const button = find(screen, /^텍스트 통화(?:, 버튼)?$/)
         if (button) { await deps.tap(button.center); phase = 'caption' }
@@ -70,14 +77,15 @@ export async function runLotteArs(deps: ArsDeps): Promise<boolean> {
             if (!(await deps.active())) return false
             await deps.tap(point)
           }
-          entries++
+          lastEntryAt = now()
           phase = 'confirm'
         }
-      } else if (phase === 'confirm' && code && entries < 2) {
+      } else if (phase === 'confirm' && code) {
         const currentTimeouts = texts.filter((t) => /입력\s*시간이\s*초과되었습니다/.test(t))
         const newTimeout = currentTimeouts.length > timeoutLines.length ||
           currentTimeouts.some((t) => !timeoutLines.includes(t))
-        const keys = newTimeout && readArsChallenge([], texts) === code
+        const shownCode = readArsChallenge([], texts)
+        const keys = (newTimeout || now() - lastEntryAt >= 5000) && (shownCode === null || shownCode === code)
           ? planArsKeypad(code, screen.elements, true) : null
         if (keys) {
           timeoutLines = currentTimeouts
@@ -85,7 +93,7 @@ export async function runLotteArs(deps: ArsDeps): Promise<boolean> {
             if (!(await deps.active())) return true
             await deps.tap(point)
           }
-          entries++
+          lastEntryAt = now()
         }
       }
     }
