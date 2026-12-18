@@ -8,6 +8,7 @@ import { Button } from '@renderer/components/ui/button'
 import { Input } from '@renderer/components/ui/input'
 import {
   AGENT_ACCESS_VALUES,
+  PAY_PRIORITY_CHOICES,
   paymentProviderOfSections,
   payPriorityOf,
   withPayPriority,
@@ -373,9 +374,6 @@ function AccountSettings({ account }: { account: AccountDto }): React.JSX.Elemen
     </>
   )
 }
-
-// 결제 우선순위 선택지(1 = 가장 먼저)
-const PAY_PRIORITY_CHOICES = [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
 interface Props {
   onEdit: () => void

@@ -313,6 +313,7 @@ export interface ExportResult {
 // 같은 사이트의 여러 계정 중 결제(구매)에 먼저 쓸 순서. 서버 스키마를 바꾸지 않고 모든 PC 에 동기화되도록
 // 계정 태그에 예약 태그 `결제순위:N`(N = 1 이 가장 먼저)으로 저장한다. 사용자 태그 목록에서는 숨긴다
 export const PAY_PRIORITY_TAG_PREFIX = '결제순위:'
+export const PAY_PRIORITY_CHOICES = Array.from({ length: 20 }, (_, i) => i + 1)
 
 /** 태그 목록에서 결제 우선순위(1 이상 정수)를 읽는다. 없으면 null */
 export function payPriorityOf(tags: readonly string[]): number | null {
