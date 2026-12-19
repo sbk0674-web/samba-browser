@@ -1492,6 +1492,9 @@ def size_letter_options(options: list[str], wanted: str | None) -> list[str]:
     # 주문서에 담긴 옵션('BROWN · 00S')을 선택지('00S')에 더하면 같은 사이즈가 두 줄이 된다 — 뒷부분이 다른 후보와 같은
     # 줄은 같은 옵션이므로 하나로 본다(실기 2026-12-10 무신사 던스트 21315236585423299: '브라운 S' 가 후보 둘이라 AI 에 넘어가 없음)
     same = [o for o in same if not any(p != o and o.strip().endswith(f'· {p.strip()}') for p in same)]
+    # 글자까지 똑같은 줄이 둘이면 같은 옵션이 중복으로 오른 것이다 — 하나로 본다
+    # (실기 2026-12-20 무신사 스노우피크 패딩 21315241030243299: 선택지 'L(100)' 에 주문서 옵션 'L(100)' 이 또 더해져 '카키 L' 이 불일치로 멈췄다)
+    same = list(dict.fromkeys(same))
     return same if len(same) == 1 else []
 
 
@@ -4100,6 +4103,9 @@ try {
         if not options or matching_options(options, wanted):
             return
         if not self._selected_matches(selected, wanted):
+            return
+        if selected in options:
+            # 선택지에 이미 같은 글자가 있으면 또 더하지 않는다(중복 줄이 '후보 하나' 판정을 깬다)
             return
         self.note(
             '옵션 목록',
