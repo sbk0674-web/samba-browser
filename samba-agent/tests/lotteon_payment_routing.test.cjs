@@ -50,3 +50,28 @@ for (const [label, popup] of [['같은 탭', false], ['팝업', true]]) {
     assert.ok(waited < 10000, `결제하기 뒤 기다린 시간 ${waited}ms`);
   });
 }
+
+// 실기 2026-12-19 20261219104566988: 카카오페이 결제창이 떠도 20초를 더 기다려 75초 상한을 넘겼다
+for (const [label, popup] of [['같은 탭', false], ['새 탭', true]]) {
+  test(`카카오페이 결제창이 ${label}으로 뜨면 곧장 넘긴다`, async () => {
+    let clicked = false, waited = 0;
+    const sheet = 'https://www.lotteon.com/p/order/orderSheet/one/payment';
+    const kakao = 'https://online-payment.kakaopay.com/bridge/pc/pg/one-time/payment/abc';
+    const page = {
+      url: async () => clicked && !popup ? kakao : sheet,
+      get: async () => ({tree:'URL: https://www.lotteon.com/p/order/orderSheet\n결제수단'}),
+      idOf: async q => q === '결제하기' ? 5 : -1,
+      click: async id => { if (id === 5) clicked = true; return 'ok'; },
+      clickText: async () => 'ok',
+    };
+    const tabs = {list: async () => clicked
+      ? (popup ? [{id:'s1', url:sheet}, {id:'p1', kind:'tab', url:kakao}] : [{id:'s1', url:kakao}])
+      : [{id:'s1', url:sheet}]};
+    const out = await new AsyncFunction('args','page','tabs','sleep',code)(
+      {card:'카카오페이', issuer:'현대카드'}, page, tabs, async ms => { waited += ms; }
+    );
+    assert.equal(clicked, true);
+    assert.equal(out.ok, true);
+    assert.ok(waited < 10000, `결제하기 뒤 기다린 시간 ${waited}ms`);
+  });
+}

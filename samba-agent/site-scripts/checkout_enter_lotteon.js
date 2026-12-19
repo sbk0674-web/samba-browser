@@ -1,10 +1,10 @@
 let PC=i=>page.click(i),IO=q=>page.idOf(q),CT=q=>page.clickText(q),GQ=async q=>(await page.get({query:q})).tree,GL=async q=>(await GQ(q)).split('\n'),S=ms=>sleep(ms),PI=parseInt,ON=l=>/value="on"/.test(l),ID=l=>PI(l.slice(1)),F=e=>({ok:false,error:e});
-let AT=async()=>String((await page.get({})).tree||'');
-let cardCompanies=['롯데카드','신한카드','KB국민카드','삼성카드','현대카드','BC카드','하나카드','우리BC카드','우리카드','NH농협카드'];
-let simplePays=['간편결제','카카오페이','네이버페이','토스페이','삼성페이','퀵계좌이체'];
-let card=simplePays.find(p=>String(args.card||'').startsWith(p))||(args.issuer||args.card||'');
-if(args.tab&&(await tabs.list()).some(t=>t.id===String(args.tab))) await tabs.switch(String(args.tab));
-{ let ot=(await tabs.list()).filter(t=>/orderSheet/.test(t.url||'')&&t.profile==args.profile);
+let TL=()=>tabs.list(),AT=async()=>String((await page.get({})).tree||'');
+let CC=['롯데카드','신한카드','KB국민카드','삼성카드','현대카드','BC카드','하나카드','우리BC카드','우리카드','NH농협카드'];
+let SP=['간편결제','카카오페이','네이버페이','토스페이','삼성페이','퀵계좌이체'];
+let card=SP.find(p=>String(args.card||'').startsWith(p))||(args.issuer||args.card||'');
+if(args.tab&&(await TL()).some(t=>t.id===String(args.tab))) await tabs.switch(String(args.tab));
+{ let ot=(await TL()).filter(t=>/orderSheet/.test(t.url||'')&&t.profile==args.profile);
 let good=async()=>{let T=(await AT());let r=T.split('\n').find(l=>/radio "받는 분 주소로/.test(l));return !r||(ON(r)&&!/배송지를 선택해 ?주세요/.test(T))};
 if(ot.length>1&&!(await good())){for(let t of ot){await tabs.switch(t.id);await S(300);if(await good())break}}}
 let url=await page.url();
@@ -14,7 +14,7 @@ let c=await IO('계속하기');if(c<0)break;await PC(c);await S(2500);
 }
 if(!/^(카카오페이|간편결제)$/.test(card)){let fu=await IO('전액사용');if(fu>=0){await PC(fu);await S(2500)}}
 let method=null;
-let mc=cardCompanies.find(c=>c.includes(card)||(card&&card.length>0&&c.replace('카드','').includes(card)));
+let mc=CC.find(c=>c.includes(card)||(card&&card.length>0&&c.replace('카드','').includes(card)));
 if(mc){
 await CT('신용카드');
 await S(600);
@@ -25,7 +25,7 @@ await S(600);
 await CT(mc);
 method=mc;
 } else {
-let mp=simplePays.find(p=>p.includes(card)||(card&&card.length>0&&p.includes(card)));
+let mp=SP.find(p=>p.includes(card)||(card&&card.length>0&&p.includes(card)));
 if(!mp)return F('no method');
 let KP=mp==='카카오페이',KK=args.kakao_card?'카카오페이 카드':'카카오페이 머니';
 let LC=mp==='간편결제';
@@ -42,7 +42,7 @@ let rs=(KP?await Q(KK,new RegExp('radio "'+KK+'\\s*\\d+%')):LC?await Q('롯데�
 let mx=rs.length?Math.max(...rs.map(x=>x.id)):0;let cs=rs.filter(r=>r.id>mx-20).sort((a,b)=>(AM(b)-AM(a))||b.p-a.p);let best=cs[0];
 if(!best&&(KP||LC))return{ok:false,error:(KP?KK:'롯데카드')+' 할인없음'};
 if(!best){let c=hi(await Q('닫기',/button "닫기"/));if(c>0){await PC(c);await S(600)}}
-else{var want=1;if(!best.on){if((LC||KP)&&page.clickNative)await page.clickNative(best.id);else await PC(best.id);await S(1200)}let on=async()=>(await Q(QK,/radio/)).some(l=>+l.slice(1,l.indexOf(']'))===best.id&&ON(l));if((KP||LC)&&!(await on())){for(let c of cs){best=c;for(let x of [c.id+1,c.id]){await PC(x);await S(1200);if(await on())break}if(await on())break}if(!(await on()))return{ok:false,error:QK+' 미선택'}}
+else{var want=1;if(!best.on){if((LC||KP)&&page.clickNative)await page.clickNative(best.id);else await PC(best.id);await S(1200)}let on=async()=>(await Q(QK,/radio/)).some(l=>ID(l)===best.id&&ON(l));if((KP||LC)&&!(await on())){for(let c of cs){best=c;for(let x of [c.id+1,c.id]){await PC(x);await S(1200);if(await on())break}if(await on())break}if(!(await on()))return{ok:false,error:QK+' 미선택'}}
 let b=hi(await Q('할인혜택 받기',/button "[\d,]+원 할인혜택 받기"/));if(b<0)return F('할인버튼?');
 await PC(b);await S(2500);
 let ap=hi(await Q('적용하기',/button "적용하기"/));if(ap>0){await PC(ap);await S(3500)}
@@ -88,8 +88,8 @@ if(ra&&!ON(ra)){await PC(PI(ra.slice(1)));await S(1500)}}catch(e){}
 if(args.gift&&!ON(((await GQ('받는 분 주소로 보내기')).match(/radio "받는 분 주소로[^\n]*/)||[''])[0]))return F('선물 주문서 아님');
 if(args.amount){let m=(await AT()).replace(/\s+/g,' ').match(/총 결제금액.{0,200}?총 ?\d+ ?건 ?([\d,]+)/);if(m&&+m[1].replace(/,/g,'')>args.amount+10)return F('결제액>견적')}let payId=await IO('결제하기');
 if(payId<0)return{ok:false,error:'결제하기?',method};
-let pr=String(await PC(payId));
-let NV=async()=>/네이버/.test(method)&&(!/orderSheet/.test(await page.url())||(await tabs.list()).some(t=>t.kind=='popup'&&/naver/.test(t.url)));
+let K0=new Map((await TL()).map(t=>[t.id,t.url||''])),NV=async()=>/네이버/.test(method)?!/orderSheet/.test(await page.url())||(await TL()).some(t=>t.kind=='popup'&&/naver/.test(t.url)):/카카오/.test(method)&&(await TL()).some(t=>/kakaopay/.test(t.url)&&!/kakaopay/.test(K0.get(t.id)||''));
+await PC(payId);
 let LP=/dialog "L\.PAY 비밀번호/,DN=/order\/complete/,nv=0;for(let k=0;k<4;k++){
 let T='',h=0;for(let w=0;w<20;w++){await S(1e3);if(nv=await NV())break;T=await AT();if(LP.test(T)||DN.test(T)||/OVERLAY: "[^"]*(주문할인|할인 결제|혜택이)/.test(T))break}
 if(nv||LP.test(T)||DN.test(T))break;
@@ -99,15 +99,12 @@ if(!h){let b=await Z('닫기',/button "닫기"/);if(b.length){await PC(Math.max(
 if(/OVERLAY: "[^"]*할인 결제수단으로만/.test(T)){let b=await Z('적용하기',/button "적용하기"/);if(b.length){await PC(Math.max(...b));await S(2500);h=1}}
 if(/OVERLAY: "혜택이 변경/.test(T)){await S(2500);continue}
 if(!h)break;
-let a=await IO('결제하기');if(a<0)break;pr=String(await PC(a))}
+let a=await IO('결제하기');if(a<0)break;await PC(a)}
 await S(3000);
 if(/OVERLAY: "[^"]*주문할인혜택/.test((await AT())))return{ok:false,error:'할인창',method};
-if(/네이버페이/.test(method)){
-return{ok:false,naver_card_required:true,error:'네이버 카드검증',method,receipt};
-}
+if(/네이버페이/.test(method))return{ok:false,naver_card_required:true,error:'네이버 카드검증',method,receipt};
 try{let T=(await AT());if(/^URL: [^\n]*orderSheet/.test(T)){let m=T.match(/사업자등록번호[^\n]{0,25}입력해 ?주세요/);if(m)after='주문서 막힘:'+m[0];
 }}catch(e){}
 if(after)return{ok:false,error:after,method,receipt};
-let tbs=await tabs.list();
-let popup=tbs.find(t=>t.kind==='popup');
+let popup=(await TL()).find(t=>t.kind==='popup');
 return{ok:true,method,receipt,popup_url:popup?popup.url:null,keypad_in_tab:LP.test(await AT())};
