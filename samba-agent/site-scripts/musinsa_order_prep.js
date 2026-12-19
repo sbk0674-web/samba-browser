@@ -1,5 +1,7 @@
 const nz = s => String(s || '').replace(/\s+/g, ' ').trim()
 const num = s => parseInt(String(s || '').replace(/[^\d]/g, ''), 10) || 0
+// 쿠폰 이름 금액은 '1만2천원'·'1만원'·'3천원' 으로도 적힌다 — 숫자만 걷어내면 12 가 돼 쿠폰을 못 고른다(실기 2026-12-19 코오롱 넥워머 12,000원 쿠폰)
+const won = s => { const m = String(s || '').match(/(?:(\d[\d,]*)만)?\s*(?:(\d[\d,]*)천)?\s*(\d[\d,]*)?\s*원/); return m ? num(m[1]) * 1e4 + num(m[2]) * 1e3 + num(m[3]) : 0 }
 const OF = /musinsa\.com\/order\/order-form/
 const out = { ok: false, total: null, coupon: 0, cart_coupon: 0, points_balance: null, points_used: 0, points_box: null, points_limit: null, prepay: false, discount: null, coupon_button: null, instant_discount: 0, reward: 0, profile: args.profile || null, note: null }
 const notes = []
@@ -33,10 +35,10 @@ if (cb) {
     await sleep(500)
     t = await get({ interactive: 1 })
     const tq = await get({ query: '원 할인' })
-    rs = [...(t + '\n' + tq).matchAll(/^\[(\d+)\] radio "([\d,]+)원 할인/gm)].map(m => ({ id: +m[1], v: num(m[2]) })).sort((a, b) => b.v - a.v)
+    rs = [...(t + '\n' + tq).matchAll(/^\[(\d+)\] radio "([\d,만천]+원) 할인/gm)].map(m => ({ id: +m[1], v: won(m[2]) })).sort((a, b) => b.v - a.v)
   }
   const opened = rs.length > 0 || /적용하기/.test(t)
-  let ap = idOf(t, /^\[(\d+)\] button "적용하기"/m)
+  let ap = idOf(t, /^\[(\d+)\] button "(?:상품 쿠폰 )?적용하기"/m)
   if (!ap) { const k = await safe(() => page.idOf('적용하기', 0)); if (typeof k === 'number' && k >= 0) ap = k }
   if (rs[0] && ap) {
     await page.click(rs[0].id)
@@ -60,12 +62,12 @@ if (ct && !ct[2]) {
   await safe(() => page.waitFor('적용하기', 3000))
   let best = null, on = 0
   for (const m of [...(await get({ interactive: 1 })).matchAll(/^\[(\d+)\] radio "([^"]*)"/gm)].filter(m => !before.has(m[1])).slice(0, 8)) {
-    let v = num((m[2].match(/([\d,]+)원 할인 적용$/) || [])[1])
+    let v = won((m[2].match(/([\d,만천]+원) 할인 적용$/) || [])[1])
     if (!v) {
       // 쿠폰 이름에 금액이 없는 창 — 고른 뒤 아래 버튼('1,860원 할인 적용하기')에 나온다. 고른 것('취소' 표시)을 또 누르면 풀린다
       if (on || !/취소/.test(m[2])) { await page.click(+m[1]); await sleep(500) }
       on = +m[1]
-      v = num(((await get({ interactive: 1 })).match(/^\[\d+\] button "([\d,]+)원 할인 적용하기"/m) || [])[1])
+      v = won(((await get({ interactive: 1 })).match(/^\[\d+\] button "([\d,만천]+원) 할인 적용하기"/m) || [])[1])
     }
     if (v > (best ? best.v : 0)) best = { id: +m[1], v }
   }
