@@ -26,7 +26,7 @@ const mismatch = (seg, tree) => {
   const kl = String(ex.option || '').match(/\b(x{0,3}[sml]|[2-4]xl)\s*·?\s*kr\s*\d+/i)
   if (kl && tk(seg).pop() !== lc(kl[1])) return `size ${kl[0]} not in order form`
   const sizes = kl ? [] : (String(ex.option || '') + ' ' + String(ex.selected || '')).match(/(?<![\d.A-Za-z])\d{2,3}(?:\.5)?(?![\d.A-Za-z])/g) || []
-  const segNums = seg.split(/[^\d.]+/).filter(Boolean)
+  const segNums = seg.split(/[^\d.]+/).filter(Boolean).map(n => n.replace(/^0+\B/, ''))
   const ns = low.replace(/\s/g, '')
   if (words.length && !words.some(w => ns.includes(w.toLowerCase()))) return `name words ${words.slice(0, 5).join(',')} not in order form`
   if (sizes.length && !sizes.some(x => segNums.includes(x))) return `size ${sizes.join('/')} not in order form`
@@ -97,7 +97,7 @@ const amt = Number(args.amount)
 const shipFee = num((tx.match(/배송비\s*\+?\s*([\d,]{3,})\s*원/) || [])[1]) || 0
 if (amt > 0 && R.total > amt + shipFee) return fail('amount-exceeded', `total ${R.total} > ${amt}+${shipFee}`)
 if (amt > 0 && R.total > amt) R.shipping_fee = shipFee
-const payLine = (t => t.split('\n').find(x => /^\[\d+\] button "[^"]*결제하기"/.test(x)))(await get({ interactive: 1 })) || String(await page.find('결제하기')).split('\n').find(x => /^\[\d+\] button "[^"]*결제하기"/.test(x))
+const PB = /^\[\d+\] button "[^"]*결제하기"/, payLine = (t => t.split('\n').find(x => PB.test(x)))(await get({ interactive: 1 })) || String(await page.find('결제하기')).split('\n').find(x => PB.test(x))
 if (!payLine) return fail('pay-button-not-found')
 const payId = parseInt(payLine.slice(1))
 

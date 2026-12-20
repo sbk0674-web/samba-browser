@@ -61,3 +61,26 @@ def test_number_only_order_still_needs_number() -> None:
 
 def test_saved_script_fits_app_limit() -> None:
     assert len(SCRIPT.read_text(encoding='utf-8')) <= 8000
+
+
+def _mismatch_named(name: str, option: str, selected: str, seg: str) -> str | None:
+    global NAME
+    saved, NAME = NAME, name
+    try:
+        return mismatch(option, selected, seg)
+    finally:
+        NAME = saved
+
+
+YONEX = '요넥스 다크 그린 남녀공용 플리스 재킷'
+YONEX_SEG = '요넥스 253JJ009U 다크 그린 공용 전면 포켓 플리스 자켓 DG095'
+
+
+def test_color_code_with_zero_padded_size_passes() -> None:
+    # 실기 2026-12-20 21315241169173299: 주문 '다크 그린 95' · 주문서 'DG095' 인데 'size 95 not in order form'
+    assert _mismatch_named(YONEX, '다크 그린 95', 'DG095', YONEX_SEG) is None
+
+
+@pytest.mark.parametrize('seg', [YONEX_SEG.replace('DG095', 'DG100'), YONEX_SEG.replace('DG095', 'DG0105')])
+def test_color_code_other_size_is_blocked(seg: str) -> None:
+    assert _mismatch_named(YONEX, '다크 그린 95', 'DG095', seg) is not None
