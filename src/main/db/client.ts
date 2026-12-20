@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs'
+import { writeFile, rename, unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import initSqlJs, { type Database as SqlJsDatabase } from 'sql.js'
 import { drizzle, type SQLJsDatabase as DrizzleSqlJsDatabase } from 'drizzle-orm/sql-js'
@@ -49,9 +50,14 @@ export async function openDatabase(filePath: string): Promise<Db> {
   // close() 가 raw.close() 직후 true 로 바뀐다. save 계열은 이후 즉시 no-op 이 된다
   let closed = false
 
+  // 동기 저장(save)을 할 때마다 1 씩 오른다. 뒤에서 쓰던 예약 저장은 이 값이 바뀌었으면 자기 파일을 버린다
+  // (더 새 내용을 동기 저장이 이미 써 뒀는데 옛 내용으로 덮어쓰지 않게)
+  let saveGen = 0
+
   // sql.js export() → 임시 파일 → rename 으로 원자적으로 저장한다(쓰다 만 파일이 남지 않도록)
   const save = (): void => {
     if (isMemory || closed) return
+    saveGen += 1
     const tmpPath = `${filePath}.${randomUUID()}.tmp`
     const data = raw.export()
     writeFileSync(tmpPath, Buffer.from(data))
@@ -71,34 +77,78 @@ export async function openDatabase(filePath: string): Promise<Db> {
   // 타이머에서 도는 저장은 예외를 던지면 메인 프로세스 Uncaught 로 앱이 죽는다.
   // Windows 에서는 백신·다른 프로세스가 data.db 를 잠깐 잡고 있으면 rename 이 EPERM 으로
   // 실패하므로, 실패하면 간격을 늘려 가며 다시 시도하고 끝내 안 되면 기록만 남긴다
+  //
+  // 예약 저장은 파일 쓰기를 뒤에서(비동기) 한다. 내용 꺼내기(export)는 메모리 복사라 빠르지만(130MB 약 20ms),
+  // 디스크가 바쁘면 130MB 쓰기가 30초 넘게 걸린다 — 동기로 쓰면 그동안 앱 본체(브릿지·탭 제어 전부)가 멈췄다
+  // (실기 2026-12-20: 저장 한 번 31~39초, 하네스 run_script 75초 시간초과 반복 → 주문 1건 10분)
   let saveTimer: ReturnType<typeof setTimeout> | undefined
   let retries = 0
+  let inFlight: Promise<void> | undefined
+  let againAfter = false
+
+  const saveInBackground = async (): Promise<void> => {
+    const gen = saveGen
+    const tmpPath = `${filePath}.${randomUUID()}.tmp`
+    const data = raw.export()
+    await writeFile(tmpPath, Buffer.from(data))
+    // 쓰는 사이 닫혔거나 동기 저장이 더 새 내용을 썼으면 이 파일은 버린다
+    if (closed || gen !== saveGen) {
+      await unlink(tmpPath).catch(() => undefined)
+      return
+    }
+    try {
+      await rename(tmpPath, filePath)
+    } catch (e: unknown) {
+      await unlink(tmpPath).catch(() => undefined)
+      throw e
+    }
+  }
+
   const scheduleSave = (delay = SAVE_DEBOUNCE_MS): void => {
     if (isMemory || closed) return
     if (saveTimer) clearTimeout(saveTimer)
     saveTimer = setTimeout(() => {
       saveTimer = undefined
-      try {
-        save()
-        retries = 0
-      } catch (e: unknown) {
-        retries += 1
-        if (retries <= SAVE_MAX_RETRIES) {
-          scheduleSave(SAVE_RETRY_BASE_MS * retries)
-        } else {
-          retries = 0
-          console.error('DB 저장 실패(재시도 소진)', e)
-        }
+      if (closed) return
+      // 이미 쓰는 중이면 끝난 뒤 한 번 더 쓴다(그 사이 바뀐 내용까지 담기게) — 동시에 두 번 쓰지 않는다
+      if (inFlight) {
+        againAfter = true
+        return
       }
+      inFlight = saveInBackground()
+        .then(
+          () => {
+            retries = 0
+          },
+          (e: unknown) => {
+            retries += 1
+            if (retries <= SAVE_MAX_RETRIES) {
+              scheduleSave(SAVE_RETRY_BASE_MS * retries)
+            } else {
+              retries = 0
+              console.error('DB 저장 실패(재시도 소진)', e)
+            }
+          }
+        )
+        .finally(() => {
+          inFlight = undefined
+          if (againAfter) {
+            againAfter = false
+            scheduleSave()
+          }
+        })
     }, delay)
   }
 
   // 두 번 호출돼도 안전하다(예: before-quit 과 창 closed 이벤트 양쪽에서 종료 정리가 겹치는 경우)
   const close = (): void => {
     if (closed) return
-    if (saveTimer) {
-      clearTimeout(saveTimer)
+    // 예약됐거나 뒤에서 쓰는 중인 저장이 있으면 지금 내용을 동기로 확실히 써 둔다
+    // (뒤에서 쓰던 저장은 saveGen 이 바뀌어 자기 파일을 버린다)
+    if (saveTimer || inFlight || againAfter) {
+      if (saveTimer) clearTimeout(saveTimer)
       saveTimer = undefined
+      againAfter = false
       save()
     }
     raw.close()

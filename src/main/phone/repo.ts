@@ -21,6 +21,14 @@ const DISCONNECTED_AFTER_MS = 10_000
 
 const DEFAULT_LIST_LIMIT = 200
 
+/**
+ * 같은 폰을 계속 보기만 할 때(연결 방식·모델 그대로) 디스크 저장 간격.
+ * 폰 폴링은 몇 초마다 돈다. 매번 저장하면 data.db(130MB 넘음)를 통째로 다시 쓰는데, 디스크가 바쁘면
+ * 저장 한 번이 30초 넘게 걸리고 그동안 앱 본체가 멈춘다(실기 2026-12-20 하네스 run_script 75초 시간초과 반복).
+ * 메모리 값은 매번 갱신하므로 연결 상태 판단(computeState)은 그대로다 — 디스크 값만 최대 5분 늦다
+ */
+const SEEN_SAVE_INTERVAL_MS = 5 * 60_000
+
 export interface PhoneRow {
   id: number
   serial: string
@@ -67,6 +75,9 @@ export function computeState(lastSeenAt: number, now: number): PhoneState {
 }
 
 export class PhoneRepo {
+  /** serial → 마지막으로 디스크 저장을 예약한 lastSeenAt(이 저장소가 켜진 뒤 기준) */
+  private readonly persistedSeenAt = new Map<string, number>()
+
   constructor(private readonly db: Db) {}
 
   private get d(): Db['drizzle'] {
@@ -93,6 +104,7 @@ export class PhoneRepo {
         .returning()
         .all()
       this.db.scheduleSave()
+      this.persistedSeenAt.set(input.serial, input.at)
       return toPhoneRow(inserted[0])
     }
 
@@ -101,7 +113,13 @@ export class PhoneRepo {
       .set({ transport: input.transport, model: input.model, lastSeenAt: input.at })
       .where(eq(phones.id, existing.id))
       .run()
-    this.db.scheduleSave()
+    // 연결 방식·모델이 바뀌었거나, 켜진 뒤 처음 봤거나, 마지막 저장 뒤 5분이 지났을 때만 디스크에 쓴다
+    const changed = existing.transport !== input.transport || existing.model !== input.model
+    const persisted = this.persistedSeenAt.get(input.serial)
+    if (changed || persisted === undefined || input.at - persisted >= SEEN_SAVE_INTERVAL_MS) {
+      this.db.scheduleSave()
+      this.persistedSeenAt.set(input.serial, input.at)
+    }
     return toPhoneRow({
       ...existing,
       transport: input.transport,

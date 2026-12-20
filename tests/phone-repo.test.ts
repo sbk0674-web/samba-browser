@@ -61,6 +61,45 @@ describe('PhoneRepo', () => {
     expect(updated.label).toBe('내 폰')
   })
 
+  it('같은 폰을 계속 보기만 하면 매번 디스크에 저장하지 않는다(5분에 한 번)', () => {
+    // 실기 2026-12-20: 폰 폴링(몇 초마다)마다 131MB data.db 를 통째로 다시 써서, 디스크가 바쁠 때
+    // 저장 한 번이 30초 넘게 걸리고 그동안 앱 본체가 멈춰 하네스 run_script 가 75초 시간초과로 실패했다
+    let saves = 0
+    const orig = db.scheduleSave
+    db.scheduleSave = () => {
+      saves += 1
+      orig()
+    }
+    repo.upsertSeen({ serial: 'S1', model: 'M', transport: 'wifi', state: 'online', at: 1000 })
+    expect(saves).toBe(1)
+    // 몇 초 간격 폴링 — 메모리 값은 바뀌지만 저장은 안 한다
+    for (let t = 6000; t < 1000 + 4 * 60_000; t += 5000) {
+      repo.upsertSeen({ serial: 'S1', model: 'M', transport: 'wifi', state: 'online', at: t })
+    }
+    expect(saves).toBe(1)
+    expect(repo.list()[0].lastSeenAt).toBeGreaterThan(1000 + 3 * 60_000)
+    // 5분이 지나면 한 번 저장한다
+    repo.upsertSeen({ serial: 'S1', model: 'M', transport: 'wifi', state: 'online', at: 1000 + 5 * 60_000 })
+    expect(saves).toBe(2)
+    // 연결 방식이 바뀌면 바로 저장한다
+    repo.upsertSeen({ serial: 'S1', model: 'M', transport: 'usb', state: 'online', at: 1000 + 5 * 60_000 + 3000 })
+    expect(saves).toBe(3)
+  })
+
+  it('앱을 새로 켜서 처음 본 폰은 최근에 본 폰이어도 한 번은 저장한다', async () => {
+    repo.upsertSeen({ serial: 'S1', model: 'M', transport: 'wifi', state: 'online', at: 1000 })
+    // 같은 DB 를 쓰는 새 저장소(앱 재시작과 같다)
+    const fresh = new PhoneRepo(db)
+    let saves = 0
+    const orig = db.scheduleSave
+    db.scheduleSave = () => {
+      saves += 1
+      orig()
+    }
+    fresh.upsertSeen({ serial: 'S1', model: 'M', transport: 'wifi', state: 'online', at: 4000 })
+    expect(saves).toBe(1)
+  })
+
   it('markMissing 은 lastSeenAt 을 유지하고, 오래된 lastSeenAt 은 disconnected 로 계산된다', () => {
     repo.upsertSeen({ serial: 'S1', model: '', transport: 'usb', state: 'online', at: 1000 })
     repo.markMissing(['S1'], 20000)

@@ -18,6 +18,29 @@ vi.mock('node:fs', async (orig) => {
     }
   }
 })
+// 뒤에서 쓰는 예약 저장(fs/promises)도 rename 실패·쓰기 지연을 흉내 낼 수 있게 가로챈다
+const asyncHook = vi.hoisted(() => ({
+  rename: undefined as undefined | (() => void),
+  writeGate: undefined as undefined | Promise<void>
+}))
+vi.mock('node:fs/promises', async (orig) => {
+  const m = await orig<typeof import('node:fs/promises')>()
+  return {
+    ...m,
+    writeFile: async (...args: Parameters<typeof m.writeFile>) => {
+      if (asyncHook.writeGate) await asyncHook.writeGate
+      return m.writeFile(...args)
+    },
+    rename: async (a: string, b: string) => {
+      if (asyncHook.rename) {
+        const fn = asyncHook.rename
+        asyncHook.rename = undefined
+        fn()
+      }
+      return m.rename(a, b)
+    }
+  }
+})
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Database as SqlJsDatabase } from 'sql.js'
@@ -320,22 +343,84 @@ describe('scheduleSave 재시도', () => {
     vi.useFakeTimers()
     // 다음 rename 한 번만 EPERM 으로 실패시킨다(Windows 에서 다른 프로세스가 파일을 잡은 상황)
     let failed = 0
-    renameHook.fn = () => {
+    asyncHook.rename = () => {
       failed += 1
       const err = new Error('EPERM: operation not permitted, rename') as NodeJS.ErrnoException
       err.code = 'EPERM'
       throw err
     }
-    const before = statSync(file).mtimeMs
+    db.drizzle.insert(sites).values({ host: 'retry.example', name: '재시도', createdAt: 1 }).run()
     db.scheduleSave()
-    expect(() => vi.advanceTimersByTime(400)).not.toThrow()
-    expect(failed).toBe(1)
+    await vi.advanceTimersByTimeAsync(400)
+    await vi.waitFor(() => expect(failed).toBe(1))
     // 1초 뒤 재시도로 실제 저장이 이뤄진다(임시 파일은 남지 않는다)
-    vi.advanceTimersByTime(1100)
-    expect(readdirSync(dir).filter((f) => f.endsWith('.tmp'))).toEqual([])
-    expect(statSync(file).mtimeMs).toBeGreaterThanOrEqual(before)
+    await vi.advanceTimersByTimeAsync(1100)
     vi.useRealTimers()
+    await vi.waitFor(() =>
+      expect(readdirSync(dir).filter((f) => f.endsWith('.tmp'))).toEqual([])
+    )
     db.close()
+    const reopened = await openDatabase(file)
+    expect(reopened.drizzle.select().from(sites).where(eq(sites.host, 'retry.example')).all()).toHaveLength(1)
+    reopened.close()
     rmSync(dir, { recursive: true, force: true })
+  })
+})
+
+describe('scheduleSave 는 뒤에서 쓴다(앱 본체를 멈추지 않는다)', () => {
+  let dir: string
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'samba-db-bg-'))
+  })
+  afterEach(() => {
+    asyncHook.writeGate = undefined
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('파일 쓰기가 오래 걸려도 그동안 DB 를 계속 쓸 수 있고, 끝나면 새 내용이 저장된다', async () => {
+    const file = join(dir, 'data.db')
+    const db = await openDatabase(file)
+    let release!: () => void
+    asyncHook.writeGate = new Promise<void>((r) => (release = r))
+    db.drizzle.insert(sites).values({ host: 'a.example', name: 'A', createdAt: 1 }).run()
+    db.scheduleSave()
+    await new Promise((r) => setTimeout(r, 400))
+    // 쓰기가 막혀 있는 동안에도 메모리 DB 는 그대로 쓰인다(동기 저장이면 여기까지 못 온다)
+    db.drizzle.insert(sites).values({ host: 'b.example', name: 'B', createdAt: 1 }).run()
+    db.scheduleSave()
+    await new Promise((r) => setTimeout(r, 400))
+    asyncHook.writeGate = undefined
+    release()
+    // 첫 쓰기가 끝나면 그 사이 바뀐 내용(B)까지 한 번 더 쓴다
+    await vi.waitFor(
+      async () => {
+        const check = await openDatabase(join(dir, 'data.db'))
+        const hosts = check.drizzle.select().from(sites).all().map((r) => r.host)
+        check.close()
+        expect(hosts).toEqual(expect.arrayContaining(['a.example', 'b.example']))
+      },
+      { timeout: 5000, interval: 200 }
+    )
+    db.close()
+  })
+
+  it('뒤에서 쓰는 중에 닫으면 닫을 때 내용이 남고, 늦게 끝난 옛 쓰기가 덮어쓰지 않는다', async () => {
+    const file = join(dir, 'data.db')
+    const db = await openDatabase(file)
+    let release!: () => void
+    asyncHook.writeGate = new Promise<void>((r) => (release = r))
+    db.drizzle.insert(sites).values({ host: 'old.example', name: '옛', createdAt: 1 }).run()
+    db.scheduleSave()
+    await new Promise((r) => setTimeout(r, 400))
+    db.drizzle.insert(sites).values({ host: 'new.example', name: '새', createdAt: 1 }).run()
+    asyncHook.writeGate = undefined
+    db.close()
+    release()
+    await new Promise((r) => setTimeout(r, 300))
+    expect(readdirSync(dir).filter((f) => f.endsWith('.tmp'))).toEqual([])
+    const reopened = await openDatabase(file)
+    const hosts = reopened.drizzle.select().from(sites).all().map((r) => r.host)
+    reopened.close()
+    expect(hosts).toEqual(expect.arrayContaining(['old.example', 'new.example']))
   })
 })
