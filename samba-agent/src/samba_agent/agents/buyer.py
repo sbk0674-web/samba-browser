@@ -275,12 +275,31 @@ def is_poizon_destination(shipping: dict[str, object]) -> bool:
     return name == 'POIZONKR' or key in road_key_variants('원석로196')
 
 
+def _lotteon_poizon_shipping(shipping: dict[str, object]) -> dict[str, object]:
+    """롯데온 포이즌 수령지 주문의 배송지를 롯데온 주소검색이 받는 모양으로 바꾼다.
+
+    삼바 주문은 옛 지번('인천광역시 서구 원창동 488' + 상세 '로지스허브 9층910호')으로 온다. 롯데온은
+    (1) 행정구역 개편 뒤 옛 구 이름('서구')으로는 검색이 안 되고 (2) 상세주소에 건물명 '로지스허브' 가 있으면
+    '입력하신 표준화 지번 및 도로명 주소가 존재하지 않습니다' 로 주소 사용을 거절한다(실기 2026-11-29·2026-12-20).
+    주소록에 사람이 저장해 둔 줄은 '인천 서해구 원석로 196 9층910호' 이다 — 같은 모양으로 새 도로명 + 건물명 뺀 상세로 넣는다.
+    포이즌 수령지가 아니면 그대로 돌려준다.
+    """
+    joined = join_jibun(shipping)
+    name = ''.join(str(joined.get('name') or '').split()).upper()
+    text = f'{joined.get("address") or ""} {joined.get("address_detail") or ""}'
+    if name != 'POIZONKR' or not re.search(r'원창동\s*488(?![\d-])|원석로\s*196(?!\d)', text):
+        return shipping
+    detail = re.sub(r'로지스\s*허브\s*', '', str(joined.get('address_detail') or '')).strip(' ,')
+    return {**joined, 'address': _POIZON_ROAD_ADDRESS, 'address_detail': detail or '9층910호'}
+
+
 def shipping_for_source(shipping: dict[str, object], source: str) -> dict[str, object]:
     if source.lower() == 'lotteon':
         # 롯데온 배송지 목록은 받는 분 이름을 띄어쓰기 없는 한 덩어리로만 읽는다 — 'Mike Jackson' 은 끝 단어만 읽혀
         # 저장한 줄을 못 찾았다(실기 2026-11-10 영문 이름 선물 752009414033479·752017899143179). 띄어쓰기를 빼고 넣는다
         name = str(shipping.get('name') or '')
-        return {**shipping, 'name': ''.join(name.split())} if ' ' in name.strip() else shipping
+        shipping = {**shipping, 'name': ''.join(name.split())} if ' ' in name.strip() else shipping
+        return _lotteon_poizon_shipping(shipping)
     if source.lower() != 'ssg':
         return shipping
     name = str(shipping.get('name') or '')
