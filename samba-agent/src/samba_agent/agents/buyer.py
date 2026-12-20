@@ -1380,7 +1380,32 @@ def matching_options(options: list[str], wanted: str | None) -> list[str]:
             by_digit = [o for o in by_digit if not size_letters(o) or real_size_letters(o) == wl_all]
         if by_digit:
             return by_digit
-    return []
+    return padded_size_options(live, wanted)
+
+
+def padded_size_options(options: list[str], wanted: str | None) -> list[str]:
+    """선택지가 색 약자 + 앞에 0 이 붙은 세 자리 사이즈('DG095')일 때 주문 사이즈 숫자(95)와 같은 후보 하나.
+
+    '095' 와 '95' 는 같은 사이즈인데 숫자 경계 규칙은 앞 0 때문에 'DG095' 의 95 를 못 찾았다
+    (실기 2026-12-20 무신사 요넥스 플리스 21315241169173299: 주문 '다크 그린 95' ↔ 선택지 DG085~DG110 을 옵션 불일치로 멈췄다).
+    주문 옵션의 사이즈 숫자가 하나일 때, 숫자가 그것과 정확히 같은 품절 아닌 후보가 하나일 때만 고른다.
+    사이즈 글자가 둘 다 있는데 다르면 아니다. 색 일치는 주문서 대조가 본다.
+    """
+    wants = {_unpad_size_number(n) for n in size_numbers(wanted or '')}
+    if len(wants) != 1:
+        return []
+    want_letters = real_size_letters(wanted or '')
+    hit = []
+    for o in options:
+        if _sold_out(o):
+            continue
+        if {_unpad_size_number(n) for n in size_numbers(o)} != wants:
+            continue
+        got_letters = real_size_letters(o)
+        if want_letters and got_letters and want_letters != got_letters:
+            continue
+        hit.append(o)
+    return hit if len(hit) == 1 else []
 
 
 # 사이즈를 가르는 숫자 — 두 자리 이상(285·56.8·44). '7 1/8' 의 한 자리 숫자는 너무 헐거워 뺀다
