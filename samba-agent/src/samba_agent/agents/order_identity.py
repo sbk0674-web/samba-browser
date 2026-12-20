@@ -36,6 +36,8 @@ def unpad_letter_size(text: str) -> str:
 
 _KO_COLOR = {
     '블랙': 'black', '검정': 'black', '백홍색': 'white', '화이트': 'white', '흰색': 'white', '그레이': 'grey', '회색': 'grey',
+    # 멜란지(헤더드 회색 계열) — 몰라서 블랙 주문에 '라이트 멜란지' 상품을 같은 색으로 받았다(실기 2026-12-21 21315241420323299)
+    '멜란지': 'grey', '멜랑지': 'grey',
     '베이지': 'beige', '네이비': 'navy', '아이보리': 'ivory', '샌드': 'sand', '크림': 'cream', '코코아': 'cocoa',
     '초코': 'choco', '체스트넛': 'chestnut', '브라운': 'brown', '카키': 'khaki', '블루': 'blue', '그린': 'green',
     '핑크': 'pink', '레드': 'red', '차콜': 'charcoal', '퍼플': 'purple', '옐로우': 'yellow', '오렌지': 'orange',
