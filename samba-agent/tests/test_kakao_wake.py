@@ -166,7 +166,11 @@ def test_깨우기가_터져도_결제_흐름을_막지_않고_근거만_남긴�
 
 
 @respx.mock
-def test_카톡결제_요청을_보내기_전에_카카오톡을_깨운다(reg):  # noqa: F811
+def test_카톡결제_요청을_보내기_전에_카카오톡을_깨운다(reg, monkeypatch):  # noqa: F811
+    # 카카오페이 요청은 평일 9~18시만(2026-12-20) — 언제 돌려도 같게 요청 가능 시간으로 고정한다
+    import samba_agent.agents.payer as payer_mod
+
+    monkeypatch.setattr(payer_mod, 'kakao_request_allowed', lambda now=None: True)
     respx.post(f'{URL}/tool/run_script').mock(
         return_value=page('{"ok": true, "method": "카카오페이", "popup_url": null}')
     )

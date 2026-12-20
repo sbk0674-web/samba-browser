@@ -1,5 +1,5 @@
 # 자동 수집 — 중복 거절 / 미지원 소싱처 / 일시정지 / 삼바웨이브 오류 / 오래된 것부터
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -521,11 +521,15 @@ def test_bridge_down_으로_멈춘_작업은_5분_뒤_한_번_다시_넣는다(t
     assert q.get('T1').state == 'needs_ai'
 
 
-@pytest.mark.parametrize(('kst_hour', 'requeued'), [(7, True), (8, True), (17, True), (23, True)])
-def test_after_hours_kakao_wait_requeues_in_work_hours(tmp_path, monkeypatch, kst_hour, requeued):
+# 사용자 2026-12-20: 카카오페이 요청은 평일 9~18시만. 2026-11-05 는 목요일, 2026-11-07 은 토요일
+@pytest.mark.parametrize(
+    ('kst_day', 'kst_hour', 'requeued'),
+    [(5, 8, False), (5, 9, True), (5, 17, True), (5, 18, False), (5, 23, False), (7, 10, False)],
+)
+def test_after_hours_kakao_wait_requeues_in_work_hours(tmp_path, monkeypatch, kst_day, kst_hour, requeued):
     import samba_agent.queue.intake as intake_mod
 
-    fixed = datetime(2026, 11, 5, kst_hour, 30, tzinfo=UTC) - timedelta(hours=9)
+    fixed = datetime(2026, 11, kst_day, kst_hour, 30, tzinfo=UTC) - timedelta(hours=9)
 
     class _Clock(datetime):
         @classmethod
@@ -837,3 +841,24 @@ def test_kakao_unapproved_requeue_clears_checkpoints(tmp_path):
         left = [r[0] for r in con.execute(f'SELECT thread_id FROM {table}')]
         assert left == ['job:99999']  # 그 작업 것만 지워 처음(견적)부터 다시 돈다
     con.close()
+
+
+@pytest.mark.parametrize(
+    ('kst', 'allowed'),
+    [
+        ('2026-12-21T08:59', False),  # 월 아침
+        ('2026-12-21T09:00', True),
+        ('2026-12-21T17:59', True),
+        ('2026-12-21T18:00', False),
+        ('2026-12-25T12:00', True),  # 금
+        ('2026-12-26T12:00', False),  # 토
+        ('2026-12-20T12:00', False),  # 일
+    ],
+)
+def test_kakao_request_allowed_weekdays_9_to_18(kst, allowed):
+    from samba_agent.agents.payer import kakao_request_allowed
+
+    t = datetime.fromisoformat(kst).replace(tzinfo=timezone(timedelta(hours=9)))
+    assert kakao_request_allowed(t) is allowed
+    # UTC 로 줘도 한국 시각으로 판단한다
+    assert kakao_request_allowed(t.astimezone(UTC)) is allowed

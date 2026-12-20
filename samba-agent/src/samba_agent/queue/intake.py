@@ -17,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from samba_agent.agents.contracts import OrderRef
@@ -549,10 +549,9 @@ class Intake:
         if job.state == 'needs_ai' and job.error == 'after_hours':
             # 밤에 카카오페이 승인을 미룬 결제 전 대기 — 업무시간이 되면 횟수와 상관없이 다시 넣는다
             # (실기 2026-11-05 08:21: 롯데온 4건이 아침까지 그대로 멈춰 있었다)
-            from samba_agent.agents.payer import KAKAO_WORK_HOURS
+            from samba_agent.agents.payer import kakao_request_allowed
 
-            hour = datetime.now(UTC).astimezone(timezone(timedelta(hours=9))).hour
-            if not (KAKAO_WORK_HOURS[0] <= hour < KAKAO_WORK_HOURS[1]):
+            if not kakao_request_allowed(datetime.now(UTC)):
                 return False
             self._queue.requeue_waiting(job.id)
             log.info('업무시간 대기 결제를 다시 큐에 넣었다: %s', job.order_no)

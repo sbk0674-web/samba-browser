@@ -1063,7 +1063,18 @@ def kakao_toast_first_time(order_no: str, path: Path | None = None, now: datetim
     return True
 
 # 카카오페이 사람 승인 요청 시간(KST). 2026-11-04 업무시간(8~18시)만 → 2026-11-05 사용자 "야근 많으니 그냥 요청해" 로 종일
-KAKAO_WORK_HOURS = (0, 24)
+# → 2026-12-20 사용자 "카카오페이 요청은 오전 9시부터 오후 6시 사이에만, 주중에 한해서" (밤·주말 승인 대기로 1건 10분씩 줄이 막혔다)
+KAKAO_WORK_HOURS = (9, 18)
+# 요청하는 요일(월=0 … 금=4). 토·일은 요청하지 않는다
+KAKAO_WORK_WEEKDAYS = frozenset({0, 1, 2, 3, 4})
+
+
+def kakao_request_allowed(now: datetime | None = None) -> bool:
+    """지금(KST) 카카오페이 사람 승인을 요청해도 되는가 — 평일 9~18시만."""
+    # 윈도우에는 tz 데이터베이스가 없다(ZoneInfo('Asia/Seoul') 실패 2026-11-04) — KST 는 고정 +9
+    kst = timezone(timedelta(hours=9))
+    t = (now or datetime.now(kst)).astimezone(kst)
+    return t.weekday() in KAKAO_WORK_WEEKDAYS and KAKAO_WORK_HOURS[0] <= t.hour < KAKAO_WORK_HOURS[1]
 
 # 롯데온 L.PAY: 결제하기 뒤 '주문할인혜택을 적용해 보세요!' 덮개 창이 키패드를 가린다(실기 2026-11-08 4570·4585).
 # 창이 있으면 할인율 가장 큰 칸(간편결제=롯데카드 우선)을 고르고 '할인혜택 받기'를 누른다. 결제 확정 버튼은 누르지 않는다
@@ -3165,17 +3176,12 @@ class PayerAgent(AgentBase):
         self.step('payer: 결제창 진입')
         # 실제로 산 사이트(교차 비교) 기준으로 결제창에 들어간다
         script = checkout_script_for(str(a.handoff.get('buy_source') or a.order.source))
-        if str(card or '').startswith('카카오페이') and not a.dry_run:
-            from datetime import datetime, timedelta, timezone
-
-            # 윈도우에는 tz 데이터베이스가 없다(ZoneInfo('Asia/Seoul') 실패 2026-11-04) — KST 는 고정 +9
-            hour = datetime.now(timezone(timedelta(hours=9))).hour
-            if not (KAKAO_WORK_HOURS[0] <= hour < KAKAO_WORK_HOURS[1]):
-                raise AgentFailure(
-                    'needs_ai',
-                    f'카카오페이 사람 승인은 업무시간({KAKAO_WORK_HOURS[0]}~{KAKAO_WORK_HOURS[1]}시)에만 요청 — 결제하지 않고 대기',
-                    FailReason.AFTER_HOURS,
-                )
+        if str(card or '').startswith('카카오페이') and not a.dry_run and not kakao_request_allowed():
+            raise AgentFailure(
+                'needs_ai',
+                f'카카오페이 사람 승인은 평일 {KAKAO_WORK_HOURS[0]}~{KAKAO_WORK_HOURS[1]}시에만 요청 — 결제하지 않고 대기',
+                FailReason.AFTER_HOURS,
+            )
         payload: dict[str, object] = {'card': card}
         # 현금영수증은 항상 지출증빙용(사용자 2026-09-29 롯데온) — 사업자등록번호는 이 PC 의 local-aliases.json 에만 둔다.
         # 주문서 칸이 비어 있을 때만 스크립트가 넣는다
