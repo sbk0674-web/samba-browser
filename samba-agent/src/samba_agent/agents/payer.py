@@ -640,7 +640,16 @@ def order_form_mismatch(
     ):
         return None
     site_words = _name_words(site_name)
-    if site_words and _mostly_found(words, site_name) and _mostly_found(site_words, text):
+    # 주문 단어가 사이트 단어를 품은 경우('리틀에샤페' ⊃ '에샤페')도 사이트 상품명에 있는 것으로 본다
+    # (실기 2026-12-21 ABC 휠라 20261221003249:1: 마켓 '리틀에샤페' ↔ 사이트 '에샤페 토들러 ECHAPPE', 주문서는 영문만 보임)
+    covered = [
+        w for w in words if any(len(s) >= 3 and s.lower() in w.lower() for s in site_words)
+    ]
+    if (
+        site_words
+        and _mostly_found(words, f'{site_name} {" ".join(covered)}')
+        and _mostly_found(site_words, text)
+    ):
         return None
     # 4) 사이트 상품명의 모델 토큰(기호 뺀 영숫자 5자 이상, 예: 'P-6000' → 'p6000')이 주문서 글자에 있다 —
     #    ABC 주문서는 스타일코드 없이 'NIKE P-6000' 만 보인다(실기 2026-09-28 B07648: CN0149 로 못 맞춰 결제 안 됨)
