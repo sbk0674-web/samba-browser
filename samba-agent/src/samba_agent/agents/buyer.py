@@ -5134,6 +5134,14 @@ try {
                 self._quote_skips.append(
                     f'{account}: {SOLD_OUT_LISTED_SKIP} {marked} (선택지 {len(options)}개)'
                 )
+            elif not options:
+                # 선택지 목록이 통째로 비었다 = 옵션을 읽지 못했다(상품에 맞는 옵션이 없다는 뜻이 아니다).
+                # 계정 탭·주문서 상태 탓일 수 있으니 상품 사유로 멈추지 않고 다음 계정으로 잇는다
+                # (실기 2026-12-20 무신사 뉴에라 볼캡 21315241215533299: edelvise06 만 '옵션 불일치 []' 로 읽혀
+                # 나머지 계정을 시도하지 않고 멈췄다 — 상품은 재고가 있었고 깨끗한 탭에선 OSFM 으로 읽혔다)
+                self._quote_skips.append(
+                    f'{account}: {ORDER_FORM_UNREADABLE_SKIP}(옵션 불일치 [] — 선택지를 못 읽음)'
+                )
             else:
                 self._quote_skips.append(f'{account}: 옵션 불일치 {options[:6]}')
             return None

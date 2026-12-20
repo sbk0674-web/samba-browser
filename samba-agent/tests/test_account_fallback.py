@@ -253,3 +253,28 @@ def test_코드와_글자를_같이_적은_품절_줄을_글자_사이즈로_확
     assert sold_out_option_matches(options, '블루 L') == []
     # 숫자 사이즈가 같이 적힌 주문은 숫자가 사이즈다 — 글자로 확정하지 않는다
     assert sold_out_option_matches(options, '블루 85 S') == []
+
+
+def test_선택지_목록이_통째로_비면_못_읽음이라_다음_계정으로_잇는다(buyer, monkeypatch) -> None:
+    """실기 2026-12-20 무신사 뉴에라 볼캡: 한 계정만 '옵션 불일치 []' 로 읽혀 나머지 계정을 시도하지 않고 멈췄다."""
+    monkeypatch.setattr(
+        BuyerAgent, '_snapshot', lambda self, a, acc: {'account': acc, 'options': [], 'cost': 0.0}
+    )
+    monkeypatch.setattr(BuyerAgent, '_check_account', lambda self, acc, snap: None)
+    buyer._quote_skips = []
+    assert buyer._quote(assignment(buyer), 'buyer01') is None
+    assert 'buyer01' in buyer._quote_skips[-1]
+    assert '옵션 불일치 []' in buyer._quote_skips[-1]
+    # 상품 사유가 아니라 못 읽음(계정 사유)으로 취급 — 다른 계정을 이어서 견적한다
+    assert buyer._account_reasons_only(0, 0)
+
+
+def test_선택지는_읽었는데_주문_옵션이_없으면_그대로_옵션_불일치다(buyer, monkeypatch) -> None:
+    monkeypatch.setattr(
+        BuyerAgent, '_snapshot', lambda self, a, acc: {'account': acc, 'options': ['RED'], 'cost': 0.0}
+    )
+    monkeypatch.setattr(BuyerAgent, '_check_account', lambda self, acc, snap: None)
+    buyer._quote_skips = []
+    assert buyer._quote(assignment(buyer), 'buyer01') is None
+    assert buyer._quote_skips[-1] == "buyer01: 옵션 불일치 ['RED']"
+    assert not buyer._account_reasons_only(0, 0)
