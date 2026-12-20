@@ -3,7 +3,7 @@ if(A.tab)await tabs.switch(String(A.tab));
 const pe=t=>t.split('\n').map(l=>l.match(/^\[(\d+)\]\s+(\S+)(?:\s+"([^"]*)")?(?:\s+name=(\S+))?(?:\s+value="([^"]*)")?/)).filter(Boolean).map(m=>({id:+m[1],role:m[2],text:m[3]||'',name:m[4]||'',value:m[5]}));
 const DSEL='[role=dialog]';// 라디오 name 이 deliveryAddress→memberDeliveryRadio 로 바뀌어 라디오0(2026-11-12) — 둘 다 받는다
 const DN=/^(deliveryAddress|memberDeliveryRadio)$/;
-// 화면 요소는 150개까지만 나온다 — 할인 창·배송지 220여 줄이 함께면 배송지 라디오가 잘렸다(2026-11-05 라디오0). '배송지' 글자로 걸러 읽고 name=deliveryAddress 라디오만 쓴다(앞쪽 줄이면 충분 — 덮어쓰는 칸은 둘째 줄)
+// 요소는 150개까지만 나와 '배송지' 글자로 걸러 읽는다(2026-11-05 라디오0)
 let RQL='';
 const RQ=async()=>{const t=String((await page.get({query:'배송지',interactive:true})).tree||'');const ls=t.split('\n');const D=pe(String((await page.get({selector:DSEL,interactive:true})).tree||''));const rc={};D.forEach(e=>{const k=e.role+(e.role==='button'||e.role==='radio'?':'+e.text.slice(0,6):'');rc[k]=(rc[k]||0)+1});RQL=ls.filter(l=>/radio/.test(l)).slice(0,3).join(' | ').slice(0,120)+' 총'+ls.length+' 창'+JSON.stringify(rc).slice(0,300);const all=pe(t).concat(D);return all.filter((e,i)=>e.role==='radio'&&DN.test(e.name)&&all.findIndex(x=>x.id===e.id)===i);};
 const dl=async()=>pe((await page.get({selector:DSEL,interactive:true})).tree);
@@ -25,7 +25,7 @@ const parseRows=txt=>{let t=txt.replace(/\s+/g,' ');const out=[];
 let re=/(\S+)\s+수정\s+(?:삭제\s+)?\[(\d{5})\]\s+(.*?)\s+01\d-[\d*]{3,4}-[\d*]{4}/g;let m;
 while((m=re.exec(t))){out.push({name:nm(clean(m[1])),seg:nm('['+m[2]+']'+m[3])});}
 if(out.length)return out;
-const hd=/배송지 선택\s+Checked/.test(t.slice(0,60));
+const hm=t.match(/배송지 선택\s+Checked/),hd=!!hm;if(hm)t=t.slice(hm.index);// 할인창 글자가 앞에 붙어도 머리 줄을 뗀다(2026-12-20)
 re=/(\S+)\s+(?:기본배송지\s+)?\[(\d{5})\]\s+(.*?)\s+01\d-[\d*]{3,4}-[\d*]{4}/g;
 while((m=re.exec(t))){out.push({name:nm(m[1]),seg:nm('['+m[2]+']'+m[3])});}
 return hd?out.slice(1):out;};
@@ -43,7 +43,6 @@ if(k)await sleep(1000);
 const radios=(await RQ()).map(e=>({id:e.id,text:generic(e.text)?null:nm(e.text)}));radios0=radios.length>0;
 const tx=String((await page.get({selector:DSEL})).tree).split('PAGE TEXT:')[1]||'';
 const rows=parseRows(tx);
-// 원인 확인용(개인정보 없이 개수·일치 여부만) — 2026-11-05 '저장한 배송지 줄 없음' 반복
 dbg=`라디오${radios.length}·줄${rows.length}·이름같은줄${rows.filter(x=>x.name===norm).length}·라디오이름일치${radios.filter((x,i)=>rows[i]&&x.text===rows[i].name).length}`;
 const cands=[];
 for(let i=0;i<radios.length&&i<rows.length;i++){
@@ -51,7 +50,7 @@ if(radios[i].text!==null&&radios[i].text!==rows[i].name)continue;
 if(rows[i].name===norm){found++;if(okRow(rows[i].seg))cands.push(radios[i]);else if(i===(Number.isInteger(A.row_index)?A.row_index:2)&&!road)second=radios[i];}
 }
 // 라디오 글자가 고객 이름이 되고 '배송지' 글자 필터에 안 걸려 라디오0·줄 순서 어긋남(2026-11-12) — 이름이 하나뿐인 줄이면 그 라디오
-if(!cands.length){const rr=rows.filter(x=>x.name===norm),rd=radios.filter(x=>x.text===norm);if(rr.length===1&&rd.length===1&&(okRow(rr[0].seg)||!road))cands.push(rd[0]);}
+if(!cands.length){const rr=rows.filter(x=>x.name===norm),rd=radios.filter(x=>x.text===norm);if(rr.length===1&&rd.length===1&&(okRow(rr[0].seg)||!road)){found++;cands.push(rd[0]);}}
 if(cands.length)r=cands[0];
 // 지번 주소('…면 …리 123')는 롯데온이 도로명으로 바꿔 저장해 글자로 못 맞춘다(실기 2026-11-03 4101) — 방금 덮어쓴 둘째 줄이 이름까지 같으면 그 줄이다
 else if(second&&k>=2)r=second;
