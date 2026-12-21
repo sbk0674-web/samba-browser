@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from samba_agent.agents.contracts import OrderRef
 from samba_agent.failures import FailReason
+from samba_agent.wave.shoe_sizes import ebay_us_shoe_mm
 
 DEFAULT_TIMEOUT_S = 10.0
 API_PREFIX = '/api/v1/internal/harness'
@@ -331,8 +332,14 @@ class WaveOrder(BaseModel):
     def to_order_ref(self) -> OrderRef:
         """감독자 배정에 쓰는 OrderRef. 개인정보는 애초에 이 모델에 없다."""
         option = self.option
+        seller = (self.seller or self.sales_channel_alias or self.channel_name or '').strip()
+        market_option: str | None = None
         if option:
             option = product_color_name(self.source_url, option)
+            # eBay 아디다스 신발 'US 8.5' → 한국 mm '255'(브랜드·성별이 확실할 때만). 원래 옵션은 market_option 에 남긴다
+            mm = ebay_us_shoe_mm(option, self.product_name, seller)
+            if mm:
+                market_option, option = option, mm
         name = (self.product_name or '').strip()
         sku = f'{name} [{option}]' if (name and option) else (name or self.order_number)
         return OrderRef(
@@ -340,10 +347,11 @@ class WaveOrder(BaseModel):
             # 행 id — 같은 상품주문번호의 다른 행(다른 사이즈)과 구분해 조회·기입한다
             wave_id=(self.id or '').strip() or None,
             source=self.source_site or '',
-            seller=(self.seller or self.sales_channel_alias or self.channel_name or '').strip(),
+            seller=seller,
             sku=sku,
             qty=max(int(self.quantity or 1), 1),
             option=option,
+            market_option=market_option,
             product_url=(self.source_url or '').strip() or None,
             # 로그인에 쓰는 것은 아이디다 — 없으면 비워 둔다(표시 이름으로 로그인할 수 없다)
             account=(self.sourcing_account_username or '').strip() or None,
@@ -403,12 +411,14 @@ class WaveOrderDetail(WaveOrder):
     def to_order_ref(self) -> OrderRef:
         """등록 매칭으로 소싱처 옵션 이름이 정해지면 그 이름을 주문 옵션으로 쓴다(글자 짐작을 건너뛴다)."""
         ref = super().to_order_ref()
+        # US→mm 변환을 했으면 등록 매칭은 원래 마켓 옵션('US 8.5')으로 찾고, 매칭이 있으면 그것이 우선이다
+        original = ref.market_option or ref.option
         source_option = registered_source_option(
-            ref.option, self.source_options, self.registered_option
+            original, self.source_options, self.registered_option
         )
         if not source_option or source_option == ref.option:
             return ref
-        return ref.model_copy(update={'option': source_option, 'market_option': ref.option})
+        return ref.model_copy(update={'option': source_option, 'market_option': original})
 
 
 # 감독자 기대값 키 ← 삼바웨이브 응답 필드. 응답에 그 값이 없으면(None) 빼서 '대조 못 함' 으로 남긴다.
