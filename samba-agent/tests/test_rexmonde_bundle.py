@@ -31,6 +31,7 @@ KINETIC = 'https://www.rexmonde.com/products/view?no=900001'
 
 @pytest.fixture(autouse=True)
 def state_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(rb, 'now_ts', lambda: datetime(2026, 12, 21, 18, 1, tzinfo=rb.KST).timestamp())
     monkeypatch.setattr(rb, 'STATE_FILE', tmp_path / 'REXMONDE_BUNDLE.json')
     monkeypatch.setattr(rb, '_latest_pay_state', lambda order_no, wave_id: None)
     return tmp_path / 'REXMONDE_BUNDLE.json'
@@ -40,6 +41,7 @@ def row(i: int, url: str, option: str, *, qty: int = 1, sale: float = 120000, re
     return {
         'id': f'ord_{i}',
         'order_number': f'R{i}',
+        'paid_at': datetime(2026, 12, 21, 16, tzinfo=rb.KST),
         'source_site': 'REXMONDE',
         'source_url': url,
         'product_name': f'Rab 상품 {i}',
@@ -160,7 +162,7 @@ def test_single_order_under_150k_waits_not_cancels(reg) -> None:
     ag, calls = make_buyer(reg, wave, {})
     r = ag(assign(reg, wave, 'ord_1'))
     assert r.status == 'needs_ai' and r.fail_reason is FailReason.REXMONDE_WAIT
-    assert '할인가 합계 117,600' in r.reason and '150,000' in r.reason
+    assert '맞춤가 합계 94,080' in r.reason and '150,000' in r.reason
     assert [n for n, _ in calls] == ['rexmonde_price_read']  # 가격만 읽고 장바구니는 안 건드림
     assert wave.memos == [('ord_1', rb.WAIT_MEMO)]
     assert wave.cancelled == []
@@ -176,10 +178,10 @@ def test_unknown_price_reads_custom_price_then_waits(reg) -> None:
     r = ag(assign(reg, wave, 'ord_1'))
     assert r.fail_reason is FailReason.REXMONDE_WAIT
     assert rb.load()['prices']['829571']['custom'] == 94080
-    # 배운 값은 다음 판정 때 다시 읽지 않는다
+    # 맞춤가는 매 판정 때 새로 읽고 같은 날 묶음은 반복하지 않는다
     calls.clear()
     ag(assign(reg, wave, 'ord_1'))
-    assert calls == []
+    assert [n for n, _ in calls] == ['rexmonde_price_read']
 
 
 def test_cancel_requested_order_is_excluded(reg) -> None:
@@ -326,8 +328,8 @@ def test_bundle_form_mismatch_stops(reg) -> None:
     assert r.fail_reason is FailReason.REXMONDE_WAIT and '주문서 불일치' in r.reason
 
 
-def test_threshold_uses_sale_price_not_custom(reg) -> None:
-    """맞춤가 합 140,080 은 15만원 미만이지만 할인가 합 175,100 이면 쇼핑백까지 간다(판정 기준=할인가)."""
+def test_threshold_uses_custom_price_after_discount(reg) -> None:
+    """할인가 175,100원이라도 실제 매입가 140,080원이면 이월한다."""
     wave = FakeWave([row(1, TEKTON, 'SIZE 10'), row(2, KINETIC, 'Black-L')])
     scripts = {
         'rexmonde_price_read': price_read({'829571': (94080, 117600), '900001': (46000, 57500)}),
@@ -337,7 +339,7 @@ def test_threshold_uses_sale_price_not_custom(reg) -> None:
     }
     ag, calls = make_buyer(reg, wave, scripts)
     r = ag(assign(reg, wave, 'ord_1'))
-    assert ('rexmonde_bundle_cart', 'cart') in [(n, a.get('mode')) for n, a in calls]
+    assert ('rexmonde_bundle_cart', 'cart') not in [(n, a.get('mode')) for n, a in calls]
     assert r.fail_reason is FailReason.REXMONDE_WAIT
 
 
@@ -391,8 +393,8 @@ def test_basket_count_mismatch_waits_with_alert(reg, cart) -> None:
     assert rb.load()['alerts'] and rb.plan_for('ord_1') is None
 
 
-def test_excluded_line_with_matching_basket_count_proceeds(reg) -> None:
-    """못 담은 줄을 뺀 수와 쇼핑백 줄 수가 같으면 스크립트의 basket_count 는 넘긴다."""
+def test_no_partial_batch_even_with_matching_basket_count(reg) -> None:
+    """전체가 담기지 않으면 일부 주문으로 진행하지 않는다."""
     wave = FakeWave(
         [
             row(1, TEKTON, 'SIZE 10', cost=94080),
@@ -413,22 +415,22 @@ def test_excluded_line_with_matching_basket_count_proceeds(reg) -> None:
     }
     ag, _ = make_buyer(reg, wave, scripts)
     r = ag(assign(reg, wave, 'ord_1'))
-    assert r.status == 'ok', r.reason
+    assert r.fail_reason is FailReason.REXMONDE_WAIT and '일부만' in r.reason
+    assert rb.plan_for('ord_1') is None
 
 
-def test_bundle_paid_total_under_150k_after_member_discount_ok(reg) -> None:
-    """회원 할인 뒤 결제액이 15만원보다 작아도(혜택은 쇼핑백이 판정) 막지 않는다."""
+def test_bundle_paid_total_under_150k_after_member_discount_waits(reg) -> None:
+    """예상가는 기준을 넘었어도 최종 결제액이 미달이면 이월한다."""
     wave = FakeWave([row(1, TEKTON, 'SIZE 10'), row(2, KINETIC, 'Black-L', sale=60000, revenue=55000)])
     scripts = {
-        'rexmonde_price_read': price_read({'829571': (94080, 117600), '900001': (32000, 40000)}),
         'rexmonde_bundle_cart:cart': CART,
         'rexmonde_basket_check': basket(discount=31520, sale=157600),
         'rexmonde_bundle_cart:read': form(ITEMS, 126080),
     }
     ag, _ = make_buyer(reg, wave, scripts)
     r = ag(assign(reg, wave, 'ord_1'))
-    assert r.status == 'ok', r.reason
-    assert r.payload['paid'] == 126080
+    assert r.fail_reason is FailReason.REXMONDE_WAIT and '할인 반영 후' in r.reason
+    assert rb.plan_for('ord_1') is None
 
 
 def test_custom_price_check_prefers_basket_discount() -> None:
@@ -540,7 +542,7 @@ def test_record_plan_failure_stops_without_repay(reg, monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 접수기 — 30분 재판정 · 48시간 알림
+# 접수기 — 18시 재판정 · 48시간 알림
 # ---------------------------------------------------------------------------
 
 
@@ -548,14 +550,14 @@ def _waiting_job(tmp_path: Path, minutes_ago: float, created_hours_ago: float = 
     q = JobQueue(tmp_path / 'jobs.sqlite')
     job, _ = q.enqueue('R1', 'intake', {}, 'ts1', wave_id='ord_1')
     q.finish(job.id, 'waiting', error=rb.WAIT_ERROR)
-    upd = (datetime.now(UTC) - timedelta(minutes=minutes_ago)).isoformat(timespec='seconds')
-    crt = (datetime.now(UTC) - timedelta(hours=created_hours_ago)).isoformat(timespec='seconds')
+    upd = (datetime.fromtimestamp(rb.now_ts(), UTC) - timedelta(minutes=minutes_ago)).isoformat(timespec='seconds')
+    crt = (datetime.fromtimestamp(rb.now_ts(), UTC) - timedelta(hours=created_hours_ago)).isoformat(timespec='seconds')
     q._db.execute('UPDATE jobs SET updated_at=?, created_at=? WHERE id=?', (upd, crt, job.id))
     return q, q.get_by_id(job.id)
 
 
-def test_intake_requeues_waiting_after_30_minutes(tmp_path) -> None:
-    q, job = _waiting_job(tmp_path, 10)
+def test_intake_requeues_waiting_only_across_kst_cutoff(tmp_path) -> None:
+    q, job = _waiting_job(tmp_path, 0.5)
     assert rb.intake_waiting(job, q, None) is True
     assert q.get_by_id(job.id).state == 'waiting'
     q, job = _waiting_job(tmp_path / 'b', 31) if (tmp_path / 'b').mkdir() is None else (None, None)
@@ -609,3 +611,69 @@ def test_rexmonde_pay_is_site_password_provider() -> None:
     assert web_pay_provider('렉스몬드페이') == 'site'
     assert _pay_provider('렉스몬드페이') is None  # 폰 결제 앱 아님 → 웹 결제창 경로
     assert source_of('rexmonde').pay_provider == 'site'
+
+
+def test_unit_150k_is_immediate_and_does_not_pull_other_rows(reg, monkeypatch):
+    monkeypatch.setattr(rb, 'now_ts', lambda: datetime(2026, 12, 21, 12, tzinfo=rb.KST).timestamp())
+    wave = bundle_wave()
+    ag, _ = make_buyer(reg, wave, {'rexmonde_price_read': price_read({'829571': (150000, 187500)})})
+    monkeypatch.setattr(ag, '_rexmonde_bundle_buy', lambda a, members, account: [m.key for m in members])
+    assert ag._rexmonde_bundle(assign(reg, wave, 'ord_1')) == ['ord_1']
+    assert not rb.batch_marker(rb.cutoff(rb.now_ts())).exists()
+
+
+def test_low_unit_high_quantity_waits_then_only_one_batch(reg, monkeypatch):
+    t = datetime(2026, 12, 21, 18, tzinfo=rb.KST).timestamp()
+    monkeypatch.setattr(rb, 'now_ts', lambda: t - 1)
+    wave = FakeWave([row(1, TEKTON, 'SIZE 10', qty=2), row(2, KINETIC, 'L', paid_at=datetime.fromtimestamp(t+1, UTC))])
+    ag, _ = make_buyer(reg, wave, {'rexmonde_price_read': price_read({'829571': (75000, 98000)})})
+    monkeypatch.setattr(ag, '_rexmonde_bundle_buy', lambda a, members, account: [m.key for m in members])
+    a = assign(reg, wave, 'ord_1')
+    with pytest.raises(AgentFailure, match='18시'):
+        ag._rexmonde_bundle(a)
+    monkeypatch.setattr(rb, 'now_ts', lambda: t)
+    assert ag._rexmonde_bundle(a) == ['ord_1']
+    with pytest.raises(AgentFailure, match='오늘 묶음'):
+        ag._rexmonde_bundle(a)
+
+
+def test_rexmonde_carry_to_tomorrow_includes_new_rows(reg, monkeypatch):
+    wave = FakeWave([row(1, TEKTON, 'SIZE 10')])
+    ag, _ = make_buyer(reg, wave, {})
+    a = assign(reg, wave, 'ord_1')
+    with pytest.raises(AgentFailure, match='이월'):
+        ag._rexmonde_bundle(a)
+    tomorrow = rb.now_ts() + 86400
+    monkeypatch.setattr(rb, 'now_ts', lambda: tomorrow)
+    wave.rows['ord_2'] = row(2, KINETIC, 'L', paid_at=datetime.fromtimestamp(tomorrow-100, UTC))
+    monkeypatch.setattr(ag, '_rexmonde_bundle_buy', lambda a, members, account: [m.key for m in members])
+    assert ag._rexmonde_bundle(a) == ['ord_1', 'ord_2']
+
+
+def test_old_waiter_outside_pending_window_rechecked(tmp_path):
+    from samba_agent.queue.intake import Intake
+
+    q, job = _waiting_job(tmp_path, 31)
+    it = Intake.__new__(Intake)
+    it._queue = q
+    it._post_new = lambda line: None
+    it._wave = FakeWave([row(1, TEKTON, 'SIZE 10', status='cancel_requested')])
+    it._sources = {'REXMONDE'}
+    it._poison_only = False
+    it._wake_rexmonde_carryovers(set())
+    assert q.get_by_id(job.id).state == 'waiting'
+    it._wave.rows['ord_1']['status'] = 'pending'
+    it._wake_rexmonde_carryovers(set())
+    assert q.get_by_id(job.id).state == 'queued'
+    q.finish(job.id, 'done')
+    assert not q.wake_rexmonde(job)
+    assert q.get_by_id(job.id).state == 'done'
+
+
+def test_local_skydive_target_cannot_fall_through_on_dry_run(reg, monkeypatch):
+    wave = bundle_wave()
+    ag, calls = make_buyer(reg, wave, {})
+    monkeypatch.setenv('SAMBA_SKYDIVE_ENURI_ORDER','ord_1')
+    result = ag._buy(assign(reg, wave, 'ord_1'))
+    assert result.status == 'needs_ai' and 'Skydive' in result.reason
+    assert not calls and not wave.recorded

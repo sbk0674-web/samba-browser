@@ -210,6 +210,7 @@ class Intake:
             return IntakeReport()
 
         self._settle_market_cancelled()
+        self._wake_rexmonde_carryovers({o.to_order_ref().wave_key for o in orders})
         seen = enqueued = skipped_live = unsupported = 0
         handled: set[str] = set()
         # 이번 목록에 실려 온 주문번호 — 같은 마켓 주문의 두 표기(KT알파 ':001' ↔ 플레이오토 '-001')가 함께 오면 대시 쪽을 거른다
@@ -285,6 +286,25 @@ class Intake:
         return IntakeReport(
             seen=seen, enqueued=enqueued, skipped_live=skipped_live, unsupported=unsupported
         )
+
+    def _wake_rexmonde_carryovers(self, listed: set[str]) -> None:
+        """목록 일수·개수 상한 밖으로 밀린 대기 주문도 18시에 상세 상태를 다시 확인한다."""
+        from samba_agent.ops import rexmonde_bundle as rb
+
+        now = rb.now_ts()
+        edge = rb.cutoff(now)
+        if now < edge or rb.batch_marker(edge).exists():
+            return
+        for job in self._queue.rexmonde_waiters():
+            if job.key in listed:
+                continue
+            try:
+                detail = self._wave.get_order(job.key)
+            except WaveError:
+                continue
+            if detail.to_order_ref().wave_key != job.key or not self._in_scope(detail) or rb.ineligible(detail):
+                continue
+            rb.intake_waiting(job, self._queue, self._post_new, now=now)
 
     def _cancel_unlinked(self, wave_order: WaveOrder) -> bool:
         """소싱처 매칭에 끝내 실패한 주문을 취소중으로 정리한다. 정리했으면 True(접수하지 않는다).
@@ -519,7 +539,7 @@ class Intake:
         품절·마진·검증불일치·결제중단은 결론이거나 결제 위험이 있어 여기서 재시도하지 않는다.
         """
         if job.state == 'waiting' and job.error == 'rexmonde_wait':
-            # 렉스몬드 묶음 대기(김성준 2026-12-14) — 30분마다 다시 판정, 48시간 넘으면 한 번 알림, 쌓인 알림 전송
+            # 렉스몬드 묶음 대기(김성준 2026-12-14) — 매일 18시 재판정, 48시간 넘으면 한 번 알림, 쌓인 알림 전송
             from samba_agent.ops import rexmonde_bundle
 
             return rexmonde_bundle.intake_waiting(job, self._queue, self._post_new)

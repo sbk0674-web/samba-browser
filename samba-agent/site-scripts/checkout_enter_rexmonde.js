@@ -1,6 +1,6 @@
 // 렉스몬드 주문서(baskets/order_view)에서 결제수단 라디오를 고르고 'N원 결제하기'로 결제창을 연다(실결제 진입). 2026-12-14 실기.
 // 안전장치: 시험(dryRun·dry_run 참)은 결제하기 직전에서 멈춘다. 실결제는 expect(옵션 또는 상품명)·amount·tab 이 없으면 누르지 않는다.
-//  주문서 품목은 하나여야 하고 옵션(selected)·상품명 낱말이 맞아야 한다(주문서엔 상품번호가 없다). 최종 결제금액 > amount 면 멈춤, 누르기 직전 재대조
+//  주문서 품목은 하나여야 하고 옵션(selected)·상품명 낱말이 맞아야 한다(주문서엔 상품번호가 없다). 최종 결제금액이 15만원 미만이거나 amount와 다르면 멈춤, 누르기 직전 재대조
 //  '결제수단 다음에도 이용' 저장 칸은 켜지 않는다. 별도 동의 칸 없음(실기)
 //  묶음 구매(2026-12-14)는 expect.items 로 여러 품목을 하나씩 대조한다 — items 없이 여러 품목이면 결제하지 않는다
 // args: card(네이버페이·카카오페이·토스페이·페이코·삼성페이·렉스몬드페이·신용카드·계좌이체·무통장·휴대폰), profile, dryRun, expect{name,option,selected,product_no,items?}, amount, tab
@@ -77,7 +77,8 @@ await tabs.switch(F.id)
 if (act && OV.test(act.url || '') && act.id !== F.id) return fail('order form mismatch', { why: 'active order tab is not the matched one' })
 Object.assign(R, { order_tab: F.id, order_item: F.item, total: F.total })
 if (!(F.total > 0)) return fail(`total ${F.total}`)
-if (amount > 0 && F.total > amount) return fail(`total ${F.total} > expected ${amount}`)
+if (F.total < 150000) return fail('total below 150000')
+if (amount > 0 && F.total !== amount) return fail(`total ${F.total} != expected ${amount}`)
 
 // 결제수단 라디오 — 글자가 정확히 같은 것 하나
 const radio = async () => (await lines()).find(l => l.includes(`radio "${label}" name=payment_method`))

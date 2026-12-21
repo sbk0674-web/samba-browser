@@ -238,6 +238,20 @@ def test_checkout_bundle_items_match_dry_run(tmp_path: Path) -> None:
     assert r.get('total') == 160000
 
 
+@pytest.mark.parametrize(('amount', 'seen', 'error'), [
+    (160000, '149,999', 'below 150000'), (160000, '159,999', '!= expected'),
+    (160000, '160,001', '!= expected'),
+])
+def test_rexmonde_checkout_minimum_and_exact_amount(tmp_path, amount, seen, error):
+    items = [
+        {'name': '[Rab] 텍톤 후디 우먼', 'option': 'SIZE 10', 'qty': 1},
+        {'name': '[Rab] 키네틱 재킷', 'option': 'Black-L', 'qty': 2},
+    ]
+    args = {'card': '카카오페이', 'dryRun': True, 'amount': amount, 'expect': {'items': items}}
+    result = _checkout(tmp_path, args, TWO.replace('160,000', seen))
+    assert result['ok'] is False and error in result['note']
+
+
 def test_checkout_bundle_qty_mismatch_stops(tmp_path: Path) -> None:
     items = [
         {'name': '[Rab] 텍톤 후디 우먼', 'option': 'SIZE 10', 'qty': 1},

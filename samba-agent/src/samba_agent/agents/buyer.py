@@ -6105,8 +6105,13 @@ try {
                 FailReason.UNKNOWN,
             )
         self._coupon_gap_off = False
+        # 로컬에서 명시한 Wave 행만 화면 공유. 보류·실패 시 기존 구매 경로로 떨어지지 않는다.
+        if a.order.wave_key and os.getenv('SAMBA_SKYDIVE_ENURI_ORDER') == a.order.wave_key:
+            from samba_agent.agents.skydive_enuri import review
+
+            return review(self, a, model_code_of(a.order.sku))
         if source_of(self.spec.name).id == 'REXMONDE':
-            # 렉스몬드는 단독으로 사지 않는다 — 15만원(무료배송)을 채울 때까지 모았다가 사무실로 묶어 산다(김성준 2026-12-14).
+            # 개당 15만원 이상은 즉시, 나머지는 18시 묶음. 둘 다 사무실 까대기.
             # 단독 경로의 마진 미달 자동 취소도 여기서 막힌다(대기는 실패가 아니다)
             self._ship_key = ''
             self._ship_resolved = ''
@@ -6553,7 +6558,7 @@ try {
     wave_client: object | None = None
 
     def _rexmonde_bundle(self, a: Assignment) -> AgentResult:
-        """렉스몬드 주문 — 결제 전 렉스몬드 주문을 모두 모아 예상 합계가 15만원 미만이면 대기, 이상이면 묶어 산다.
+        """렉스몬드 주문 — 개당 15만원 이상은 즉시, 미만은 18시 묶음으로만 처리한다.
 
         대기는 AgentFailure(REXMONDE_WAIT) 로 끝난다 — 감독자가 작업을 'waiting' 으로 닫고, 취소·가격X·AI 수리를 하지 않는다.
         """
@@ -6563,50 +6568,60 @@ try {
         if wave is None:
             raise rb.wait_failure('삼바 클라이언트가 없어 묶음 판정을 못 함(결제 안 함)')
         try:
-            members, dropped = rb.collect(wave, a.order)
+            current, _ = rb.collect(wave, a.order, batch=False)
         except WaveError as e:
-            raise rb.wait_failure(mask_text(f'삼바 조회 실패 — 다음 판정 때 다시({e})')[:200]) from e
-        if dropped:
-            self.note('묶음 제외', mask_text('; '.join(f'{n} {w}' for n, w in dropped))[:300])
-        if not any(m.key == a.order.wave_key for m in members):
-            why = next((w for n, w in dropped if n == a.order.order_no), '결제 전 아님')
-            raise rb.wait_failure(f'이 주문은 묶음 대상이 아니다({why}) — 결제하지 않음')
+            raise rb.wait_failure('렉스몬드 주문 확인 실패') from e
+        if len(current) != 1 or current[0].key != a.order.wave_key:
+            raise rb.wait_failure('현재 주문의 결제 전 상태 미확인')
+        blocked = rb.inflight_block(current)
+        if blocked:
+            rb.queue_alert(f'inflight:{blocked[:80]}', f'렉스몬드 결제 멈춤 — {blocked}')
+            raise rb.wait_failure(blocked)
+        account = self._rexmonde_login(a)
+        self._rexmonde_learn_prices(current, account)
+        now = rb.now_ts()
+        edge = rb.cutoff(now)
+        trigger = current[0]
+        immediate = bool(trigger.unit and trigger.unit >= rb.FREE_SHIP_MIN)
+        if immediate:
+            members = current
+        else:
+            rb.mark_waiting(current, getattr(wave, 'add_memo', None))
+            if now < edge or (trigger.received or now) > edge:
+                raise rb.wait_failure('개당 15만원 미만 — 다음 18시까지 대기')
+            if rb.batch_marker(edge).exists():
+                raise rb.wait_failure('오늘 묶음 판정 완료 또는 처리 중')
+            try:
+                pending, _ = rb.collect(wave, a.order)
+            except WaveError as e:
+                raise rb.wait_failure('묶음 대상 전체 확인 실패') from e
+            if any(m.received is None for m in pending):
+                raise rb.wait_failure('18시 접수 대상 확인 불가')
+            candidates = [m for m in pending if m.received is not None and m.received <= edge]
+            if not any(m.key == trigger.key for m in candidates):
+                raise rb.wait_failure('기준 시각 대상이 바뀜')
+            others = [m for m in candidates if m.key != trigger.key]
+            if others:
+                self._rexmonde_learn_prices(others, account)
+            selected = next(m for m in candidates if m.key == trigger.key)
+            if selected.order != trigger.order:
+                raise rb.wait_failure('판정 중 주문 변경')
+            selected.unit, selected.basis = trigger.unit, trigger.basis
+            members = [m for m in candidates if m.unit and m.unit < rb.FREE_SHIP_MIN]
+            if not any(m.key == trigger.key for m in members):
+                raise rb.wait_failure('주문 단가 변경 — 개별 재확인 필요')
         blocked = rb.inflight_block(members)
         if blocked:
             rb.queue_alert(f'inflight:{blocked[:80]}', f'렉스몬드 묶음 멈춤 — {blocked}')
-            rb.mark_waiting(members, getattr(wave, 'add_memo', None))
             raise rb.wait_failure(blocked)
-        rb.apply_learned_prices(members)
-        account: str | None = None
-        unknown = [m for m in members if m.unit is None or m.sale is None]
-        if unknown:
-            # 할인가(판정 기준)·맞춤가를 모르는 주문 — 상품 화면에서 한 번 읽어 배운다(장바구니·주문서는 열지 않는다)
-            account = self._rexmonde_login(a)
-            self._rexmonde_learn_prices(unknown, account)
-            rb.apply_learned_prices(members)
-            prices = rb.load()['prices']
-            for m in members:
-                sale = (prices.get(rb.product_no(m.order)) or {}).get('sale')
-                if m.unit is None and isinstance(sale, int | float) and sale > 0:
-                    # 맞춤가를 못 읽었으면 할인가로 대기 판정만 한다 — 결제 직전 맞춤가 대조가 이 줄을 '미확인'으로 막는다
-                    m.unit, m.basis = float(sale), '할인가(맞춤가 못 읽음)'
         total = rb.estimate_total(members)
-        self.note(
-            '묶음 판정',
-            mask_text(
-                f'결제 전 렉스몬드 {len(members)}건 할인가 합계 {total:,.0f}원(기준 {rb.FREE_SHIP_MIN:,}원, 최종은 쇼핑백 문구) — '
-                + ', '.join(
-                    f'{m.order.order_no} 할인가 {m.sale_est or 0:,.0f}·예상 {m.est or 0:,.0f}({m.basis or "예상가 없음"})'
-                    for m in members
-                )
-            )[:600],
-        )
-        rb.mark_waiting(members, getattr(wave, 'add_memo', None))
-        if total < rb.FREE_SHIP_MIN:
-            raise rb.wait_failure(
-                f'할인가 합계 {total:,.0f}원 < {rb.FREE_SHIP_MIN:,}원({len(members)}건) — 결제하지 않고 모은다'
-            )
-        return self._rexmonde_bundle_buy(a, members, account or self._rexmonde_login(a))
+        self.note('구매 판정', f'렉스몬드 {len(members)}건 맞춤 구매가 {total:,.0f}원')
+        if not immediate:
+            rb.mark_waiting(members, getattr(wave, 'add_memo', None))
+            rb.claim_batch(edge, rb.now_ts())
+            if total < rb.FREE_SHIP_MIN:
+                raise rb.wait_failure(f'18시 {len(members)}건 맞춤가 합계 {total:,.0f}원 < 150,000원 — 다음 날로 이월')
+        return self._rexmonde_bundle_buy(a, members, account)
 
     def _rexmonde_login(self, a: Assignment) -> str:
         """렉스몬드 구매 계정(키마스터 첫 계정)으로 로그인한다."""
@@ -6634,6 +6649,16 @@ try {
         if out.get('error') == 'login_required':
             raise AgentFailure('needs_ai', '렉스몬드 로그인 필요(맞춤가 읽기)', FailReason.PERMISSION_DENIED)
         rows = [r for r in out.get('prices') or [] if isinstance(r, dict)]
+        # 이번 조회에서 확인된 개당 맞춤가만 사용한다. 이전 캐시·표시가는 금지한다.
+        for member in members:
+            number = rb.product_no(member.order)
+            values = [
+                r.get('custom') for r in rows
+                if number and str(r.get('product_no')) == number and r.get('key') == member.key
+            ]
+            if len(values) != 1 or type(values[0]) not in (int, float) or not 0 < values[0] < 10**10:
+                raise rb.wait_failure('렉스몬드 개당 맞춤가 누락 또는 충돌')
+            member.unit, member.basis = float(values[0]), '맞춤가(상품 화면)'
         rb.learn_prices(rows)
         self.note(
             '맞춤가 읽기',
@@ -6676,7 +6701,7 @@ try {
         status = {str(x.get('key')): x for x in cart.get('lines') or [] if isinstance(x, dict)}
         bad = [m for m in members if not status.get(m.key, {}).get('ok')]  # type: ignore[attr-defined]
         if bad:
-            # 못 담은 줄(품절·옵션 없음) — 취소하지 않는다. 묶음에서 빼고 사람에게 알린다
+            # 못 담은 줄(품절·옵션 없음) — 취소하지 않는다. 묶음을 중단하고 사람에게 알린다
             rb.queue_alert(
                 'cart_line:' + ','.join(sorted(m.key for m in bad)),  # type: ignore[attr-defined]
                 mask_text(
@@ -6687,9 +6712,7 @@ try {
                     )
                 )[:1200],
             )
-            members = [m for m in members if m not in bad]
-            if rb.estimate_total(members) < rb.FREE_SHIP_MIN:
-                raise rb.wait_failure('못 담은 주문을 빼니 할인가 합계 15만원 미만 — 결제하지 않음')
+            raise rb.wait_failure('담지 못한 상품이 있어 일부만 주문하지 않음')
         if not any(m.key == a.order.wave_key for m in members):  # type: ignore[attr-defined]
             raise rb.wait_failure('이 주문을 장바구니에 못 담았다 — 결제하지 않음')
         # 스크립트의 basket_count 는 못 담은 줄까지 센 값이다 — 뺀 뒤의 담을 줄 수로 다시 대조한다
@@ -6776,6 +6799,10 @@ try {
         if not isinstance(ship, int | float) or isinstance(ship, bool) or ship != 0:
             raise self._rexmonde_bundle_stop(f'ship:{sig}', f'무료배송 미확인(주문서 배송비 {ship})', members)
         goods = _as_float(form.get('goods')) or float(total)
+        immediate = len(members) == 1 and members[0].unit >= rb.FREE_SHIP_MIN
+        minimum = rb.FREE_SHIP_MIN * (members[0].order.qty if immediate else 1)
+        if total < minimum or goods < minimum:
+            raise rb.wait_failure('할인 반영 후 구매액 기준 미달 — 결제하지 않음')
         # 쇼핑백에서 읽은 실제 할인을 우선 근거로 쓴다(없으면 예상 맞춤가 합계)
         custom = rb.custom_price_check(goods, members, basket)  # type: ignore[arg-type]
         if custom:
@@ -6835,6 +6862,8 @@ try {
             a.order.wave_key,
             {
                 'trigger_order_no': a.order.order_no,
+                'policy': 'unit' if immediate else 'kst18',
+                'minimum': minimum,
                 'trigger_wave_id': a.order.wave_id,
                 'total': total,
                 'members': rows,
