@@ -499,6 +499,20 @@ class JobQueue:
         ).fetchall()
         return [self._job(r) for r in rows]
 
+    def rexmonde_waiters(self) -> list[Job]:
+        rows = self._db.execute(
+            "SELECT * FROM jobs WHERE state='waiting' AND error='rexmonde_wait' ORDER BY id"
+        ).fetchall()
+        return [self._job(r) for r in rows]
+
+    def wake_rexmonde(self, job: Job) -> bool:
+        """읽은 뒤 상태가 바뀐 주문은 되살리지 않는다."""
+        return self._db.execute(
+            "UPDATE jobs SET state='queued', error=NULL, assignee_agent=NULL, step=NULL, updated_at=? "
+            "WHERE id=? AND state='waiting' AND error='rexmonde_wait' AND updated_at=?",
+            (_now(), job.id, job.updated_at),
+        ).rowcount == 1
+
     def live(self) -> list[Job]:
         q = ','.join('?' * len(LIVE_STATES))
         rows = self._db.execute(

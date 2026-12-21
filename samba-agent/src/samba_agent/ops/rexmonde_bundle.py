@@ -1,28 +1,6 @@
-"""렉스몬드 묶음 구매 — 15만원(무료배송) 기준을 채울 때까지 결제 전 주문을 모았다가 사무실(까대기)로 한 번에 산다.
-
-김성준 2026-12-14 지시: 렉스몬드는 150,000원 이상 결제면 무료배송, 미만이면 배송비 4,000원이다. 직원이 15만원을 채우려고
-렉스몬드 주문을 '주문접수'로 모아 둔다. "15만원 채워지면 하네스가 사무실 주소로 까대기 해서 보내야 하니 주문이행하게끔",
-"고객이 취소 요청 안 하면 다른 렉스몬드 살 수 있는 거 들어오면 같이 사무실로 하네스가 발주하게끔".
-같은 날 사고: KT알파 20261213104169221:001(Rab 텍톤 후디 829571)을 단독으로 사려다 배송비 4,000원이 붙고 맞춤가(회원 등급
-추가할인, 할인가의 80%)가 빠진 주문서 금액으로 마진 미달 → 자동 취소중·가격X. 맞춤가·무료배송이면 이익이었다.
-
-흐름
-- 구매(buyer)가 렉스몬드 주문을 받으면 단독으로 사지 않는다. 결제 전(status=pending·매입번호 없음) 렉스몬드 주문을 모두 모아
-  할인가 × 수량 합계가 15만원 미만이면 '묶음 대기'(FailReason.REXMONDE_WAIT → 작업 상태 waiting)로 끝낸다.
-  대기 중에는 취소중·가격X·재고X·마진 미달 취소를 하지 않는다. 삼바 메모는 주문당 한 번.
-- 접수기(intake)가 waiting 작업을 30분마다 다시 큐에 넣는다(intake_waiting). 새 렉스몬드 주문이 들어와도 그 작업이 같은 판정을 한다.
-- 합계가 15만원 이상이면 그 작업이 대기 중인 모든 주문을 장바구니에 한꺼번에 담아 사무실로 한 번 결제한다(묶음 계획 plan).
-  결제(payer)는 계획의 품목 전부를 주문서와 대조하고, 기록(recorder)은 같은 렉스몬드 주문번호를 모든 주문에 배분 원가로 적는다.
-- 대기 48시간이 지나면 슬랙에 한 번만 알린다(단독 구매·취소 안 함, 사람이 판단). 묶음에는 계속 넣는다.
-
-판정 기준(실기 2026-12-14 18:5x 쇼핑백 문구로 바꿈)
-- 맞춤가(회원 전용 할인)와 무료배송은 '어떤 금액 이상' 담아야 함께 붙는다. 그 기준은 우리 추정(15만원)과 다를 수 있다
-  (할인가 117,600원 1건 쇼핑백에 "55,920원 이상의 상품 추가 시 회원 전용 할인 & 무료배송 혜택" 문구).
-- 그래서 대기/구매 판정은 '할인가' 합계로 한다(맞춤가 합으로 15만원을 넘었다고 사러 가면 쇼핑백에서 혜택 미달이 된다).
-  문턱(FREE_SHIP_MIN)은 상수지만 최종 판정은 쇼핑백 문구다 — 문구가 보이면 결제하지 않고 쇼핑백을 비운 뒤 계속 대기(알림 없음),
-  문구가 없고 총 할인금액 > 0·배송비 0 일 때만 주문서로 간다.
-
-상태 파일(REXMONDE_BUNDLE.json, 하네스 폴더) — 대기 시작 시각·메모/알림 여부·배운 맞춤가·묶음 계획·보낼 알림. 운영 DB 가 아니다.
+"""렉스몬드 사무실 까대기. 개당 맞춤가 15만원 이상은 즉시 단독 처리한다.
+나머지는 한국 시각 18시 기준 합계 15만원 이상일 때만 묶는다. 미달분은 이월한다.
+기존 무료배송·혜택·마진·중복 검사는 별도로 유지한다.
 """
 
 from __future__ import annotations
@@ -36,7 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from samba_agent.agents.contracts import OrderRef
@@ -47,12 +25,11 @@ log = logging.getLogger(__name__)
 SOURCE_ID = 'REXMONDE'
 # 소싱처 표기 — sources.yaml id 와 화면 이름 둘 다(삼바가 한글로 줄 때도 있다)
 SOURCE_NAMES = frozenset({'REXMONDE', '렉스몬드', '렉스몽드'})
-# 할인가 합계가 이 금액 이상이면 사러 간다(무료배송·맞춤가 추정 문턱 — 최종 판정은 쇼핑백 문구)
+# 실구매액 하한
 FREE_SHIP_MIN = 150_000
 SINGLE_SHIP_FEE = 4_000
 WAIT_ERROR = str(FailReason.REXMONDE_WAIT)
-# 대기 작업을 다시 판정하는 간격
-REQUEUE_AFTER_S = 30 * 60
+KST = timezone(timedelta(hours=9))
 # 이만큼 기다린 주문은 슬랙에 한 번 알린다(김성준 지정 2일)
 ALERT_AFTER_S = 48 * 60 * 60
 # 묶음에 넣을 수 있는 삼바 상태 — 결제 전 '주문접수'
@@ -64,7 +41,7 @@ PLAN_TTL_S = 3 * 60 * 60
 # 주문서 상품 금액이 맞춤가 합계보다 이만큼(원) 넘게 크면 맞춤가가 안 들어간 것으로 본다
 PRICE_TOLERANCE = 10
 WAIT_MEMO = (
-    '[하네스] 렉스몬드 묶음 대기 — 15만원(무료배송) 채워지면 다른 렉스몬드 주문과 함께 사무실(까대기)로 발주. '
+    '[하네스] 렉스몬드 묶음 대기 — 매일 18시 합계 15만원 이상일 때 사무실(까대기)로 발주. '
     '대기 중 취소·가격X 처리 안 함'
 )
 # 저장 스크립트 — 장바구니(cart/clear/read), 쇼핑백 즉시할인·혜택 판정·주문서 가기, 상품 화면 맞춤가 읽기(읽기 전용)
@@ -163,13 +140,14 @@ def ineligible(detail: object) -> str | None:
 
 @dataclass
 class Member:
-    """묶음 후보 주문 하나. unit 은 1개 예상 매입가(맞춤가), sale 은 1개 할인가(대기/구매 판정 기준) — 모르면 None."""
+    """묶음 후보 주문 하나. unit 은 1개 예상 매입가(맞춤가), sale 은 1개 할인가(참고) — 모르면 None."""
 
     order: OrderRef
     unit: float | None = None
     # 예상가를 어디서 얻었는가(맞춤가·수집원가·할인가)
     basis: str = ''
     sale: float | None = None
+    received: float | None = None
 
     @property
     def key(self) -> str:
@@ -187,14 +165,20 @@ class Member:
         return self.est
 
 
-def collect(wave: object, current: OrderRef, days: int = COLLECT_DAYS) -> tuple[list[Member], list[tuple[str, str]]]:
+def collect(wave: object, current: OrderRef, days: int = COLLECT_DAYS, *, batch: bool = True) -> tuple[list[Member], list[tuple[str, str]]]:
     """결제 전 렉스몬드 주문을 모두 모은다 — (묶음 후보, [(주문번호, 뺀 까닭)]).
 
     목록(pending-orders)에서 렉스몬드 행을 고른 뒤 행마다 상세를 다시 읽어 상태·매입번호를 확인한다. 지금 작업의 주문은
     목록에 없어도 상세를 본다. WaveError 는 그대로 올린다(호출부가 대기로 남긴다).
     """
     keys: list[str] = [current.wave_key]
-    for o in wave.pending_orders(days=days, limit=200):  # type: ignore[attr-defined]
+    waiting = load()['waiting']
+    if batch:
+        keys.extend(waiting)
+    pending = wave.pending_orders(days=days, limit=500) if batch else []  # type: ignore[attr-defined]
+    if len(pending) >= 500:
+        raise wait_failure('미처리 목록이 잘렸을 수 있어 일부만 발주하지 않음')
+    for o in pending:
         if is_rexmonde(getattr(o, 'source_site', '')):
             keys.append((getattr(o, 'id', '') or '').strip() or o.order_number)
     members: list[Member] = []
@@ -208,6 +192,11 @@ def collect(wave: object, current: OrderRef, days: int = COLLECT_DAYS) -> tuple[
             continue
         cost = getattr(detail, 'cost', None)
         m = Member(ref)
+        paid_at = getattr(detail, 'paid_at', None)
+        if isinstance(paid_at, datetime) and paid_at.utcoffset() is not None:
+            m.received = paid_at.timestamp()
+        else:
+            m.received = _pos(waiting.get(key, {}).get('since'))
         if isinstance(cost, int | float) and not isinstance(cost, bool) and cost > 0:
             m.unit, m.basis = float(cost) / max(ref.qty, 1), '삼바 원가'
         members.append(m)
@@ -250,11 +239,34 @@ def _pos(v: object) -> float | None:
 
 
 def estimate_total(members: Iterable[Member]) -> float:
-    """대기/구매 판정 합계 — 할인가 × 수량(할인가를 모르면 맞춤가 예상, 둘 다 모르면 0: 결제 쪽으로 기울지 않게).
+    """맞춤 구매 단가에 수량을 곱한다. 누락은 구매 허용으로 해석하지 않는다."""
+    rows = list(members)
+    if any(not _pos(m.unit) or m.order.qty <= 0 for m in rows):
+        raise wait_failure('구매 단가 또는 수량 미확인')
+    return float(sum(m.est or 0 for m in rows))
 
-    맞춤가 합으로 판정하지 않는다 — 사이트 혜택 문턱은 할인가 기준으로 보인다(실기 2026-12-14 쇼핑백 문구).
-    """
-    return float(sum(m.sale_est or 0 for m in members))
+
+def now_ts() -> float:
+    return time.time()
+
+
+def cutoff(now: float) -> float:
+    return datetime.fromtimestamp(now, KST).replace(hour=18, minute=0, second=0, microsecond=0).timestamp()
+
+
+def batch_marker(edge: float) -> Path:
+    date = datetime.fromtimestamp(edge, KST).date().isoformat()
+    return _path().parent / ('.' + _path().stem + '.' + date + '.batch')
+
+
+def claim_batch(edge: float, now: float) -> None:
+    """같은 작업 폴더의 일별 묶음 1회. 중단돼도 자동 재시도하지 않는다."""
+    if edge != cutoff(now) or edge > now:
+        raise wait_failure('18시 기준일이 바뀜')
+    try:
+        batch_marker(edge).touch(exist_ok=False)
+    except OSError as exc:
+        raise wait_failure('오늘 묶음이 이미 시작됐거나 예약을 기록할 수 없음') from exc
 
 
 def basket_verdict(check: dict[str, object]) -> tuple[str, str]:
@@ -293,7 +305,7 @@ def wait_failure(reason: str):  # -> AgentFailure (순환 import 피하려고 �
 
 def mark_waiting(members: Iterable[Member], add_memo: Callable[[str, str], object] | None, now: float | None = None) -> None:
     """대기 시작 시각을 남기고 삼바 메모를 주문당 한 번 남긴다(메모 실패는 다음 판정 때 다시)."""
-    t = time.time() if now is None else now
+    t = now_ts() if now is None else now
     todo: list[tuple[str, str]] = []
 
     def fn(data: dict[str, dict]) -> None:
@@ -354,7 +366,7 @@ def flush_alerts(post: Callable[[str], object] | None) -> int:
 
 def overdue_alert(key: str, order_no: str, since_fallback: float | None, now: float | None = None) -> bool:
     """대기 48시간이 넘은 주문이면 알림을 한 번 쌓는다. 쌓았으면 True."""
-    t = time.time() if now is None else now
+    t = now_ts() if now is None else now
     data = load()
     row = data['waiting'].get(key) or {}
     since = row.get('since') or since_fallback
@@ -375,11 +387,11 @@ def overdue_alert(key: str, order_no: str, since_fallback: float | None, now: fl
 
 
 def intake_waiting(job: object, queue: object, post: Callable[[str], object] | None, now: float | None = None) -> bool:
-    """접수기 한 바퀴에서 waiting(묶음 대기) 작업을 본다 — 알림 보내기·48시간 알림·30분마다 다시 큐에 넣기.
+    """접수기 한 바퀴에서 waiting(묶음 대기) 작업을 본다 — 알림 보내기·48시간 알림·매일 18시 이후 첫 접수 때 다시 큐에 넣기.
 
     삼바 미이행 목록에 아직 있는(결제 전) 주문만 여기 온다. 항상 True(이미 큐에 있는 주문으로 친다).
     """
-    t = time.time() if now is None else now
+    t = now_ts() if now is None else now
     try:
         updated = datetime.fromisoformat(str(getattr(job, 'updated_at', '') or '')).timestamp()
     except ValueError:
@@ -394,14 +406,8 @@ def intake_waiting(job: object, queue: object, post: Callable[[str], object] | N
         flush_alerts(post)
     except OSError as exc:
         log.warning('렉스몬드 대기 상태 파일 오류: %s', exc)
-    if t - updated >= REQUEUE_AFTER_S:
-        queue.enqueue(  # type: ignore[attr-defined]
-            job.order_no,  # type: ignore[attr-defined]
-            job.requester,  # type: ignore[attr-defined]
-            dict(job.options),  # type: ignore[attr-defined]
-            job.thread_ts,  # type: ignore[attr-defined]
-            wave_id=job.wave_id,  # type: ignore[attr-defined]
-        )
+    edge = cutoff(t)
+    if updated < edge <= t and not batch_marker(edge).exists() and queue.wake_rexmonde(job):  # type: ignore[attr-defined]
         log.info('렉스몬드 묶음 대기 다시 판정: %s', getattr(job, 'order_no', ''))
     return True
 
@@ -498,7 +504,7 @@ def plan_for(wave_key: str, now: float | None = None, max_age_s: float | None = 
     결제 진입은 오래된 계획을 쓰지 않는다(주문서가 바뀌었을 수 있다 — 품목 대조 없이 여러 품목이면 스크립트가 막는다).
     기록은 나이를 따지지 않는다(max_age_s=None) — 결제가 끝난 뒤 계획이 없으면 나머지 주문이 기록되지 않는다.
     """
-    t = time.time() if now is None else now
+    t = now_ts() if now is None else now
     p = load()['plans'].get(wave_key)
     if not isinstance(p, dict) or p.get('state') != 'prepared':
         return None

@@ -3233,8 +3233,16 @@ class PayerAgent(AgentBase):
 
         if rexmonde_bundle.is_rexmonde(str(a.handoff.get('buy_source') or a.order.source)):
             plan = rexmonde_bundle.plan_for(a.order.wave_key)
-            if plan is not None:
-                payload['expect']['items'] = rexmonde_bundle.checkout_items(plan)  # type: ignore[index]
+            if (
+                not plan or plan.get('policy') not in ('unit', 'kst18')
+                or a.handoff.get('order_type') != 'kkadaegi' or a.handoff.get('shipping_set') is not True
+                or type(plan.get('minimum')) is not int or type(plan.get('total')) is not int
+                or not plan['total'] >= plan['minimum'] >= rexmonde_bundle.FREE_SHIP_MIN
+                or plan['total'] != a.handoff.get('paid')
+                or not plan.get('members') or len(plan['members']) != a.handoff.get('bundle_count')
+            ):
+                raise rexmonde_bundle.wait_failure('구매 기준·사무실 배송·결제 계획 미확인')
+            payload['expect']['items'] = rexmonde_bundle.checkout_items(plan)  # type: ignore[index]
         # 결제수단 견적이 고른 카드사(SSGPAY 안의 '현대카드' 등) — 결제 진입 스크립트가 등록 카드를 고른다.
         # 카드사를 모르면 스크립트가 추측하지 않고 멈춘다(checkout_enter_ssg)
         if a.handoff.get('card_issuer'):

@@ -25,3 +25,7 @@ phone.lock
 
 # 실패 화면 근거(PNG)
 evidence/
+
+# 주문별 화면 비교 예약 및 렉스몬드 일별 묶음 예약
+.skydive-once/
+.REXMONDE_BUNDLE.*.batch
