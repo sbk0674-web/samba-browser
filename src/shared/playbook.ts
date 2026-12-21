@@ -7,10 +7,10 @@
 import { z } from 'zod'
 import { playbookScheduleSchema, type PlaybookSchedule } from './schedule'
 
-/** 이름·트리거·절차 길이 상한. 동기화 값이라 한없이 커지지 않게 막는다 */
+/** 이름·트리거·절차 길이 상한. 동기화 값이라 한없이 커지지 않게 막는다. 절차 상한은 4만 → 12만(「CS 응대」가 4만을 넘어 목록이 통째로 비던 사고, 2026-12-21) */
 export const PLAYBOOK_NAME_MAX = 60
 export const PLAYBOOK_TRIGGER_MAX = 80
-export const PLAYBOOK_INSTRUCTIONS_MAX = 40000
+export const PLAYBOOK_INSTRUCTIONS_MAX = 120000
 /** 플레이북 개수 상한(설정 한 칸에 실려 동기화되므로 넉넉하되 유한하게) */
 export const PLAYBOOK_MAX_COUNT = 50
 
@@ -59,6 +59,22 @@ export const playbookSchema = z.object({
 })
 
 export const playbookListSchema = z.array(playbookSchema).max(PLAYBOOK_MAX_COUNT)
+
+/**
+ * 저장된 설정에서 플레이북 목록을 읽는다 — 깨진 항목만 버리고 나머지는 살린다.
+ * (2026-12: 항목 하나가 규칙에 걸리면 목록 전체가 [] 가 되고, 그 빈 목록이 내장 1개로 채워져
+ *  서버·모든 PC 를 덮어쓰는 사고가 반복됐다.) 배열이 아니면 [] 다
+ */
+export function salvagePlaybooks(input: unknown): PlaybookDto[] {
+  if (!Array.isArray(input)) return []
+  const kept: PlaybookDto[] = []
+  for (const item of input) {
+    const parsed = playbookSchema.safeParse(item)
+    if (parsed.success) kept.push(parsed.data)
+    if (kept.length >= PLAYBOOK_MAX_COUNT) break
+  }
+  return kept
+}
 
 /** 새 플레이북·수정 요청. id 가 없으면 새로 만든다 */
 export interface PlaybookInput {

@@ -179,3 +179,30 @@ describe('parseSettings — homeUrl / newTabUrl / searchEngine', () => {
   })
 })
 // === 신규 추가분 끝 ============================================================
+
+describe('parseSettings — playbooks 는 깨진 항목만 버린다', () => {
+  const ok = (id: string): Record<string, unknown> => ({
+    id,
+    name: id,
+    triggers: ['t'],
+    instructions: 'x',
+    enabled: true,
+    updatedAt: 1
+  })
+
+  it('항목 하나가 규칙에 어긋나도 나머지는 남는다', () => {
+    const tooLong = { ...ok('bad'), name: 'a'.repeat(61) }
+    const s = parseSettings({ playbooks: [ok('a'), tooLong, ok('b')] })
+    expect(s.playbooks.map((p) => p.id)).toEqual(['a', 'b'])
+  })
+
+  it('개수 상한을 넘으면 앞에서 50개만 남긴다', () => {
+    const many = Array.from({ length: 60 }, (_, i) => ok(`p${i}`))
+    expect(parseSettings({ playbooks: many }).playbooks).toHaveLength(50)
+  })
+
+  it('배열이 아니거나 없으면 빈 목록이다', () => {
+    expect(parseSettings({ playbooks: 'oops' }).playbooks).toEqual([])
+    expect(parseSettings({}).playbooks).toEqual([])
+  })
+})

@@ -42,8 +42,26 @@ describe('목록과 내장 채우기', () => {
     const rows = store.list()
     expect(rows).toHaveLength(1)
     expect(rows[0].id).toBe(BUILTIN_UNFULFILLED_ID)
-    // 채운 결과가 저장까지 됐는지
-    expect(settings.get().playbooks).toHaveLength(1)
+    // 읽기만 했을 뿐이므로 저장하지 않는다(저장하면 서버를 덮어쓰는 수정으로 기록된다)
+    expect(settings.get().playbooks).toHaveLength(0)
+  })
+
+  it('읽기(list)는 저장을 일으키지 않는다 — 막 켠 PC 가 내장 1개로 서버를 덮어쓰지 않게', () => {
+    let writes = 0
+    const watched = {
+      get: () => settings.get(),
+      set: (patch: { playbooks: PlaybookDto[] }) => {
+        writes += 1
+        return settings.set(patch)
+      }
+    }
+    const s = new PlaybookStore(watched, () => 1000)
+    s.list()
+    s.list()
+    expect(writes).toBe(0)
+    // 사용자가 실제로 고칠 때는 저장된다
+    s.put({ name: '새 절차', triggers: [], instructions: 'x', enabled: true })
+    expect(writes).toBe(1)
   })
 
   it('withBuiltins 는 이미 있는 내장을 중복으로 넣지 않는다', () => {

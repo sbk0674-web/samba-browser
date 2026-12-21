@@ -23,6 +23,7 @@ import type { PullCursor } from './backend'
 import { settingUpdatedAtKey } from './outbox'
 import { isVaultKeySyncKey, SYNCED_SETTING_KEYS, type VaultKeySyncKey } from '../../shared/sync'
 import { parseSettings, type Settings } from '../../shared/settings'
+import { playbookListSchema } from '../../shared/playbook'
 import type { PushDeps } from './push'
 
 export type PullDeps = PushDeps
@@ -709,6 +710,15 @@ async function pullSettings(
     const localUpdatedAt = local.getStateNumber(settingUpdatedAtKey(remote.key)) ?? 0
     if (remote.updatedAt <= localUpdatedAt) {
       if (localUpdatedAt > remote.updatedAt) result.conflicts += 1
+      continue
+    }
+    // 플레이북 목록은 항목 하나라도 이 앱의 규칙에 어긋나면 통째로 받지 않는다 —
+    // 받아서 부분만 남기면 로컬이 줄어든 목록으로 바뀌고, 이후 저장 때 그 줄어든 목록이 서버를 덮어쓴다.
+    // 수정 시각도 적지 않는다. 서버 값이 고쳐져 다시 올라오면 그때 받는다
+    if (remote.key === 'playbooks' && !playbookListSchema.safeParse(remote.value).success) {
+      console.warn(
+        '동기화: 서버의 플레이북 목록이 이 앱의 규칙에 맞지 않아 받지 않습니다(로컬 유지)'
+      )
       continue
     }
     // 손상·조작된 값이 들어와도 zod 스키마가 필드별 기본값으로 되돌린다

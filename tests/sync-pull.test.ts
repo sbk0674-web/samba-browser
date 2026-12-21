@@ -522,6 +522,60 @@ describe('pullAll', () => {
     expect(deps.settings.get().language).toBe('en')
   })
 
+  it('규칙에 어긋난 항목이 든 플레이북 목록은 받지 않고 로컬을 지킨다', async () => {
+    const good = {
+      id: 'p1',
+      name: '내 절차',
+      triggers: ['t'],
+      instructions: 'x',
+      enabled: true,
+      updatedAt: 1
+    }
+    deps.settings.set({ playbooks: [good] })
+    backend.seedKeyed('settings_sync', [
+      {
+        user_id: FAKE_USER_ID,
+        workspace_id: WORKSPACE,
+        key: 'playbooks',
+        // 이름이 상한(60자)을 넘는 항목 하나 — 예전에는 목록 전체가 [] 로 바뀌었다
+        value: [good, { ...good, id: 'p2', name: 'a'.repeat(61) }],
+        updated_at: new Date(2_000_000).toISOString(),
+        deleted_at: null
+      }
+    ])
+
+    const result = await pullAll(deps)
+
+    expect(result.applied).toBe(0)
+    expect(deps.settings.get().playbooks.map((p) => p.id)).toEqual(['p1'])
+    expect(local.getStateNumber(settingUpdatedAtKey('playbooks'))).toBeNull()
+  })
+
+  it('정상인 플레이북 목록은 그대로 받는다', async () => {
+    const rows = ['p1', 'p2'].map((id) => ({
+      id,
+      name: id,
+      triggers: [],
+      instructions: 'x',
+      enabled: true,
+      updatedAt: 1
+    }))
+    backend.seedKeyed('settings_sync', [
+      {
+        user_id: FAKE_USER_ID,
+        workspace_id: WORKSPACE,
+        key: 'playbooks',
+        value: rows,
+        updated_at: new Date(2_000_000).toISOString(),
+        deleted_at: null
+      }
+    ])
+
+    await pullAll(deps)
+
+    expect(deps.settings.get().playbooks.map((p) => p.id)).toEqual(['p1', 'p2'])
+  })
+
   it('동기화 대상이 아닌 설정 키는 무시한다', async () => {
     backend.seedKeyed('settings_sync', [
       {
