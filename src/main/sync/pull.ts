@@ -20,7 +20,7 @@ import {
   type VaultItemSyncRow
 } from './mappers'
 import type { PullCursor } from './backend'
-import { settingUpdatedAtKey } from './outbox'
+import { playbookUploadBlockedKey, settingUpdatedAtKey } from './outbox'
 import { isVaultKeySyncKey, SYNCED_SETTING_KEYS, type VaultKeySyncKey } from '../../shared/sync'
 import { parseSettings, type Settings } from '../../shared/settings'
 import { playbookListSchema } from '../../shared/playbook'
@@ -687,7 +687,8 @@ async function pullSettings(
   limit: number,
   result: PullResult
 ): Promise<Seen> {
-  const rows = await deps.backend.selectKeyed('settings_sync', cursor, workspaceOf(deps), limit)
+  const workspaceId = workspaceOf(deps)
+  const rows = await deps.backend.selectKeyed('settings_sync', cursor, workspaceId, limit)
   const seen: { updatedAt: number; id: string }[] = []
   // 마스터 키 재료는 세 키가 다 모여야 심을 수 있다 — 먼저 모아 두고 끝에서 한 번에 적용한다
   const keyMaterial: Partial<Record<VaultKeySyncKey, string>> = {}
@@ -706,19 +707,21 @@ async function pullSettings(
       continue
     }
     if (!isSyncedSettingKey(remote.key)) continue
+    // 로컬 수정 시각이 더 새로워도 서버 목록이 깨져 있으면 대기 중인 전송까지 보류한다.
+    // 수정 시각과 별도로 기록해야 첫 동기화가 이 키를 서버에 없는 것으로 오인하지 않는다.
+    if (remote.key === 'playbooks') {
+      const blockedKey = playbookUploadBlockedKey(workspaceId)
+      if (!playbookListSchema.safeParse(remote.value).success) {
+        local.setState(blockedKey, '1')
+        console.warn('동기화: 서버 플레이북 목록이 유효하지 않아 받기와 보내기를 보류합니다')
+        continue
+      }
+      if (local.getState(blockedKey)) local.deleteState(blockedKey)
+    }
     // 설정은 config.json 에 있어 행 단위 수정 시각이 없다. sync_state 에 키별로 따로 적어 둔다
     const localUpdatedAt = local.getStateNumber(settingUpdatedAtKey(remote.key)) ?? 0
     if (remote.updatedAt <= localUpdatedAt) {
       if (localUpdatedAt > remote.updatedAt) result.conflicts += 1
-      continue
-    }
-    // 플레이북 목록은 항목 하나라도 이 앱의 규칙에 어긋나면 통째로 받지 않는다 —
-    // 받아서 부분만 남기면 로컬이 줄어든 목록으로 바뀌고, 이후 저장 때 그 줄어든 목록이 서버를 덮어쓴다.
-    // 수정 시각도 적지 않는다. 서버 값이 고쳐져 다시 올라오면 그때 받는다
-    if (remote.key === 'playbooks' && !playbookListSchema.safeParse(remote.value).success) {
-      console.warn(
-        '동기화: 서버의 플레이북 목록이 이 앱의 규칙에 맞지 않아 받지 않습니다(로컬 유지)'
-      )
       continue
     }
     // 손상·조작된 값이 들어와도 zod 스키마가 필드별 기본값으로 되돌린다

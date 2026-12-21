@@ -43,7 +43,7 @@ export interface PlaybookDevice {
   name: string
 }
 
-/** 저장·복원용 스키마. 손상된 값은 호출부가 통째로 버린다(부분 복구는 하지 않는다) */
+/** 로컬 복구와 서버 목록 검증에 공통으로 쓰는 항목 스키마 */
 export const playbookSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1).max(PLAYBOOK_NAME_MAX),

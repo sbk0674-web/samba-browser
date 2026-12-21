@@ -500,7 +500,6 @@ export const settingsSchema = z.object({
     .transform((v): CaptureShortcuts => mergeCaptureShortcuts(v)),
   // === 캡처 끝 ================================================================
   // === 자동화 플레이북 — 깨진 항목만 버린다(목록 전체를 비우면 저장소가 내장 1개로 채워 서버를 덮어쓴다) ===
-  // 항목 하나가 깨졌다고 목록 전체를 버리지 않는다(빈 목록이 서버를 덮어쓰는 사고 방지)
   playbooks: z
     .unknown()
     .transform(salvagePlaybooks)

@@ -32,7 +32,12 @@ import {
   type ChatSyncRow,
   type MapCtx
 } from './mappers'
-import { settingUpdatedAtKey, type OutboxRow, type SyncOutbox } from './outbox'
+import {
+  playbookUploadBlockedKey,
+  settingUpdatedAtKey,
+  type OutboxRow,
+  type SyncOutbox
+} from './outbox'
 import { storedWorkspaceRemoteId } from './workspace-id'
 
 /** 설정 읽기·쓰기. SettingsStore 가 그대로 만족한다(테스트에서는 최소 스텁) */
@@ -549,8 +554,13 @@ async function pushSettings(
         droppable.push(entry.id)
         continue
       }
+      const ctx = ctxOf(entry)
+      if (key === 'playbooks' && local.getState(playbookUploadBlockedKey(ctx.workspaceRemoteId))) {
+        result.skipped += 1
+        continue
+      }
       const updatedAt = local.getStateNumber(settingUpdatedAtKey(key)) ?? entry.createdAt
-      const row = settingToRemote(key, current[key], updatedAt, ctxOf(entry))
+      const row = settingToRemote(key, current[key], updatedAt, ctx)
       assertNoPlaintext('settings_sync', row)
       rows.push(row)
       ids.push(entry.id)
