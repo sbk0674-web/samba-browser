@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -23,6 +24,13 @@ log = logging.getLogger(__name__)
 
 PRIMARY_LABEL = '서병기'
 FALLBACK_LABEL = '임성희'
+PHONE_LABELS = {'서병기': PRIMARY_LABEL, 'SM S916N': PRIMARY_LABEL, 'SM-S916N': PRIMARY_LABEL,
+                '임성희': FALLBACK_LABEL}
+# 사람이 직접 붙인 이름(정확히 일치) — 이걸로 찾은 시리얼만 '기억'에 저장한다. 모델명 별칭은 기억보다 약하다
+EXACT_LABELS = (PRIMARY_LABEL, FALLBACK_LABEL)
+# [2026-12-22] 기억 파일 — 키마스터 DB 옆. 여러 PC 폰 목록 동기화가 이름표를 모델명으로 덮거나 줄을 지워도
+# 마지막으로 확인된 서병기·임성희 시리얼로 계속 고른다(12-16~12-22 PhonePickError 7회 회차 증발).
+KNOWN_FILE_NAME = 'samba_money_pay_phones.json'
 LCAC_PACKAGE = 'com.lcacApp'  # money_voucher_buy.LCAC_PACKAGE 와 같은 값(디지로카)
 
 # adb 한 번 호출 → (종료 코드, 표준출력). 시험에서 바꾼다
@@ -36,38 +44,101 @@ class PhonePickError(Exception):
 # ───────────────────────── 키마스터 ─────────────────────────
 
 
-def read_keymaster_phones(db_path: str) -> dict[str, str]:
-    """키마스터 phones.label 이 정확히 '서병기'·'임성희' 인 줄 → {label: serial}. 읽기 전용.
+def known_phones_path(db_path: str) -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(db_path)), KNOWN_FILE_NAME)
 
-    서병기는 꼭 있어야 하고(없으면 오류), 임성희는 없으면 빠진다(전환 불가). 같은 label 이 서로 다른 serial 로 둘 이상이거나,
-    두 label 이 같은 serial 이면 어느 폰인지 알 수 없으니 오류.
+
+def load_known_phones(path: str) -> dict[str, str]:
+    """기억 파일 → {이름: 시리얼}. 없거나 깨졌으면 빈 dict(기억 없이 예전처럼 동작)."""
+    try:
+        with open(path, encoding='utf-8') as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for label in EXACT_LABELS:
+        v = raw.get(label)
+        if isinstance(v, str) and v.strip():
+            out[label] = v.strip()
+    return out
+
+
+def _save_known_phones(path: str, known: dict[str, str]) -> None:
+    """기억 파일 갱신(임시 파일 → 교체). 실패해도 결제 폰 고르기는 계속한다."""
+    tmp = f'{path}.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump({k: known[k] for k in EXACT_LABELS if k in known}, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except OSError as e:
+        log.warning('결제 폰 기억 파일 저장 실패(무시): %s', e)
+
+
+def read_keymaster_phones(db_path: str, known_path: str | None = None) -> dict[str, str]:
+    """키마스터의 등록명 또는 기기명으로 결제 폰을 찾는다. 키마스터 DB 는 읽기 전용.
+
+    우선순위(이름마다): ① 키마스터에 사람이 붙인 정확한 이름('서병기'·'임성희')이 한 시리얼
+    → ② 기억 파일(마지막으로 ①로 확인된 시리얼) → ③ 모델명 별칭('SM S916N' 등)이 한 시리얼.
+    ①로 정해지면 기억 파일을 갱신한다. 정확한 이름이 여러 시리얼이면 기억값이 그 안에 있을 때만 쓴다.
+    두 이름이 같은 시리얼을 가리키면 어느 폰인지 알 수 없으니 그 이름은 고르지 않는다(둘 다면 오류).
+
+    [2026-12-22] 여러 PC 폰 목록 동기화(registry-sync.ts applyRemote)가 이 PC 의 이름표를 모델명으로 덮고
+    서병기폰 줄을 지운 뒤, 'SM S916N' 이름표가 엉뚱한 폰(엑스커버)에 붙어 있었다 → 모델명은 기억보다 약하게 둔다.
     """
     try:
         con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=10)
         try:
             rows = con.execute(
-                'select label, serial from phones where label in (?, ?)',
-                (PRIMARY_LABEL, FALLBACK_LABEL),
+                'select label, serial from phones where label in (?, ?, ?, ?)',
+                tuple(PHONE_LABELS),
             ).fetchall()
         finally:
             con.close()
     except sqlite3.Error as e:
         raise PhonePickError(f'키마스터 폰 목록 읽기 실패({type(e).__name__})') from e
-    found: dict[str, set[str]] = {}
+    kpath = known_path or known_phones_path(db_path)
+    known = load_known_phones(kpath)
+    exact: dict[str, set[str]] = {}
+    alias: dict[str, set[str]] = {}
     for label, serial in rows:
-        if label in (PRIMARY_LABEL, FALLBACK_LABEL) and str(serial or '').strip():
-            found.setdefault(str(label), set()).add(str(serial).strip())
+        s = str(serial or '').strip()
+        if label not in PHONE_LABELS or not s:
+            continue
+        target = exact if label in EXACT_LABELS else alias
+        target.setdefault(PHONE_LABELS[label], set()).add(s)
     out: dict[str, str] = {}
-    for label in (PRIMARY_LABEL, FALLBACK_LABEL):
-        serials = found.get(label, set())
-        if len(serials) > 1:
-            raise PhonePickError(f'키마스터에 {label} 폰이 서로 다른 시리얼로 {len(serials)}개 — 정할 수 없음')
-        if serials:
-            out[label] = next(iter(serials))
-    if PRIMARY_LABEL not in out:
-        raise PhonePickError(f'키마스터에 {PRIMARY_LABEL} 폰(시리얼)이 없음')
+    learned: dict[str, str] = {}
+    for label in EXACT_LABELS:
+        ex = exact.get(label, set())
+        al = alias.get(label, set())
+        mem = known.get(label)
+        if len(ex) == 1 and not (al - ex):
+            out[label] = learned[label] = next(iter(ex))
+        elif len(ex) == 1 and mem is None:
+            continue  # 정확한 이름과 모델명 별칭이 서로 다른 폰 — 기억도 없으면 못 정한다(예전 동작)
+        elif len(ex) == 1:
+            out[label] = learned[label] = next(iter(ex))  # 사람이 붙인 이름이 모델명보다 강하다
+        elif len(ex) > 1:
+            if mem in ex:
+                out[label] = mem
+        elif mem:
+            out[label] = mem
+        elif len(al) == 1:
+            out[label] = next(iter(al))
+    # 두 이름이 같은 시리얼 → 그 시리얼은 어느 쪽에도 쓰지 않는다
     if len(out) == 2 and out[PRIMARY_LABEL] == out[FALLBACK_LABEL]:
         raise PhonePickError(f'키마스터에서 {PRIMARY_LABEL}·{FALLBACK_LABEL} 이 같은 시리얼 — 정할 수 없음')
+    for label in list(out):
+        other = FALLBACK_LABEL if label == PRIMARY_LABEL else PRIMARY_LABEL
+        if out[label] in exact.get(other, set()) | alias.get(other, set()):
+            del out[label]
+            learned.pop(label, None)
+    if not out:
+        raise PhonePickError('키마스터에서 서병기·임성희 폰을 유일하게 식별할 수 없음(기억 파일도 없음)')
+    if learned and any(known.get(k) != v for k, v in learned.items()):
+        _save_known_phones(kpath, {**known, **learned})
     return out
 
 
@@ -411,6 +482,7 @@ class PhoneSwitch:
     switched: bool = False
     reserve: str | None = None  # 키마스터의 임성희 시리얼 — fallback 이 None 이어도 결제 사이·전환 직전에 다시 본다
     probe: ProbeFn | None = None  # None 이면 재점검을 하지 않는다(예전 동작)
+    ars_block_reason: Callable[[str], str | None] | None = None
 
     def _candidate(self) -> str | None:
         if self.switched:

@@ -127,6 +127,34 @@ def test_keymaster_exact_labels(tmp_path: Path):
     assert pp.read_keymaster_phones(db) == {'서병기': SBG, '임성희': LSH}
 
 
+@pytest.mark.parametrize('label', ['서병기', 'SM S916N', 'SM-S916N'])
+def test_primary_phone_recognized_by_registered_name(tmp_path: Path, label: str):
+    db = _km_db(tmp_path, [(label, SBG), ('임성희', LSH)])
+    assert pp.read_keymaster_phones(db) == {'서병기': SBG, '임성희': LSH}
+
+
+def test_primary_phone_names_with_different_serials_are_rejected(tmp_path: Path):
+    db = _km_db(tmp_path, [('서병기', SBG), ('SM S916N', 'OTHER')])
+    with pytest.raises(pp.PhonePickError):
+        pp.read_keymaster_phones(db)
+
+
+def test_ambiguous_primary_does_not_block_unambiguous_fallback(tmp_path: Path):
+    db = _km_db(tmp_path, [('SM S916N', SBG), ('SM S916N', 'OTHER'), ('임성희', LSH)])
+    assert pp.read_keymaster_phones(db) == {'임성희': LSH}
+
+
+def test_ambiguous_fallback_does_not_block_unambiguous_primary(tmp_path: Path):
+    db = _km_db(tmp_path, [('서병기', SBG), ('임성희', LSH), ('임성희', 'OTHER')])
+    assert pp.read_keymaster_phones(db) == {'서병기': SBG}
+
+
+def test_phone_shared_with_ambiguous_other_name_is_not_selected(tmp_path: Path):
+    db = _km_db(tmp_path, [('서병기', SBG), ('서병기', 'OTHER'), ('임성희', SBG)])
+    with pytest.raises(pp.PhonePickError):
+        pp.read_keymaster_phones(db)
+
+
 def test_keymaster_ambiguous_or_missing_fails_closed(tmp_path: Path):
     d1 = tmp_path / 'a'
     d1.mkdir()
@@ -138,10 +166,56 @@ def test_keymaster_ambiguous_or_missing_fails_closed(tmp_path: Path):
         pp.read_keymaster_phones(_km_db(d2, [('서병기', SBG), ('임성희', SBG)]))
     d3 = tmp_path / 'c'
     d3.mkdir()
-    with pytest.raises(pp.PhonePickError):  # 서병기 없음
-        pp.read_keymaster_phones(_km_db(d3, [('임성희', LSH)]))
+    assert pp.read_keymaster_phones(_km_db(d3, [('임성희', LSH)])) == {'임성희': LSH}
     with pytest.raises(pp.PhonePickError):  # DB 없음
         pp.read_keymaster_phones(str(tmp_path / 'nope.db'))
+
+
+def test_known_file_survives_registry_sync_wiping_labels(tmp_path: Path):
+    # [2026-12-22] 사람이 붙인 이름으로 한 번 확인되면 기억한다
+    db = _km_db(tmp_path, [('서병기', SBG), ('임성희', LSH)])
+    assert pp.read_keymaster_phones(db) == {'서병기': SBG, '임성희': LSH}
+    assert pp.load_known_phones(pp.known_phones_path(db)) == {'서병기': SBG, '임성희': LSH}
+    # 동기화가 이름표를 모델명으로 덮고 서병기 줄을 지우고, 'SM S916N' 을 엉뚱한 폰에 붙였다
+    con = sqlite3.connect(db)
+    con.execute('delete from phones')
+    con.executemany(
+        'insert into phones(label, serial) values (?, ?)',
+        [('SM S916N', 'XCOVER5'), ('SM A426N', LSH), ('SM S901N', 'OTHER')],
+    )
+    con.commit()
+    con.close()
+    assert pp.read_keymaster_phones(db) == {'서병기': SBG, '임성희': LSH}
+
+
+def test_exact_label_beats_known_file_and_updates_it(tmp_path: Path):
+    db = _km_db(tmp_path, [('서병기', 'NEWPHONE'), ('SM S916N', SBG), ('임성희', LSH)])
+    kp = pp.known_phones_path(db)
+    Path(kp).write_text('{"서병기": "%s", "임성희": "%s"}' % (SBG, LSH), encoding='utf-8')
+    assert pp.read_keymaster_phones(db) == {'서병기': 'NEWPHONE', '임성희': LSH}
+    assert pp.load_known_phones(kp)['서병기'] == 'NEWPHONE'
+
+
+def test_model_alias_alone_does_not_override_known_file(tmp_path: Path):
+    db = _km_db(tmp_path, [('SM S916N', 'XCOVER5')])
+    Path(pp.known_phones_path(db)).write_text('{"서병기": "%s"}' % SBG, encoding='utf-8')
+    assert pp.read_keymaster_phones(db) == {'서병기': SBG}
+
+
+def test_ambiguous_exact_label_uses_known_only_if_among_them(tmp_path: Path):
+    db = _km_db(tmp_path, [('서병기', SBG), ('서병기', 'X1')])
+    kp = pp.known_phones_path(db)
+    Path(kp).write_text('{"서병기": "%s"}' % SBG, encoding='utf-8')
+    assert pp.read_keymaster_phones(db) == {'서병기': SBG}
+    Path(kp).write_text('{"서병기": "ELSEWHERE"}', encoding='utf-8')
+    with pytest.raises(pp.PhonePickError):
+        pp.read_keymaster_phones(db)
+
+
+def test_broken_known_file_is_ignored(tmp_path: Path):
+    db = _km_db(tmp_path, [('SM S916N', SBG)])
+    Path(pp.known_phones_path(db)).write_text('{깨짐', encoding='utf-8')
+    assert pp.read_keymaster_phones(db) == {'서병기': SBG}
 
 
 def test_keymaster_without_fallback_label_is_primary_only(tmp_path: Path):
