@@ -481,3 +481,23 @@ def test_rockfish_brown_boots_resolves_to_chestnut():
 def test_color_alias_leaves_other_options_alone(url, option):
     ref = WaveOrder(order_number='A1', source_url=url, product_option=option).to_order_ref()
     assert ref.option == option
+
+
+@respx.mock
+def test_주문_읽기는_잠깐_늦을_때만_다시_묻는다(monkeypatch):
+    """2026-12-22 8924: 시간 초과 한 번으로 결제 전·기록 전에 멈췄다."""
+    from samba_agent.wave import client as mod
+
+    monkeypatch.setattr(mod.time, 'sleep', lambda *_: None)
+    slow = httpx.ReadTimeout('slow')
+    route = respx.get(f'{API}/orders/A1').mock(side_effect=[slow, slow, httpx.Response(200, json=ORDER_JSON)])
+    assert client().get_order('A1').id == 'uuid-1'
+    assert route.call_count == 3
+    route = respx.get(f'{API}/orders/A2').mock(side_effect=slow)
+    with pytest.raises(WaveError):
+        client().get_order('A2')
+    assert route.call_count == 3
+    route = respx.get(f'{API}/orders/A3').mock(return_value=httpx.Response(403, json={'detail': 'x'}))
+    with pytest.raises(WaveError):
+        client().get_order('A3')
+    assert route.call_count == 1

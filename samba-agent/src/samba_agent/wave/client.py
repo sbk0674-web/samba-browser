@@ -12,6 +12,7 @@
 
 import os
 import re
+import time
 from datetime import datetime
 from typing import Literal, Self
 from urllib.parse import urlsplit
@@ -47,6 +48,21 @@ _OPTION_PREFIX = re.compile(r'(?:^|(?<=/))\s*옵션\d*\s*[:：]\s*')
 # 실제로 사서 확인된 것만 넣는다(짐작 금지). 무신사 4457111 락피쉬 윈터 부츠는 CHESTNUT·COCOA 뿐이고 포이즌 주문은
 # '브라운' — 같은 옵션 앞선 2건이 CHESTNUT 구매·구매확정(2026-11-23·12-02). 12-14 8218 이 '옵션 불일치 []' 로 멈췄다
 _PRODUCT_COLOR_NAMES = {('musinsa.com/products/4457111', '브라운'): 'CHESTNUT'}
+
+
+def _lotteon_live_url(site: str | None, url: str | None, name: str | None) -> str | None:
+    """롯데온 — 저장된 주소가 묶음번호(PD…)면 상품명에 적힌 판매 상품번호(LE…) 주소를 쓴다.
+
+    묶음번호 화면은 '상품정보가 없습니다' 로 사라졌는데 같은 상품이 LE 번호로는 팔리고 있었다
+    (실기 2026-12-22 20261222104802313 나이키 394053-005). LE 번호가 정확히 하나일 때만 바꾼다.
+    """
+    url = (url or '').strip() or None
+    if (site or '').strip().upper() != 'LOTTEON' or not url:
+        return url
+    codes = set(re.findall(r'(?<!\w)LE\d{10}(?!\w)', name or ''))
+    if len(codes) != 1 or not re.fullmatch(r'https://www\.lotteon\.com/p/product/PD\d+(?:\?.*)?', url):
+        return url
+    return f'https://www.lotteon.com/p/product/{codes.pop()}'
 
 
 def product_color_name(product_url: str | None, option: str) -> str:
@@ -87,8 +103,8 @@ class WaveError(Exception):
 
 
 def is_transient(e: 'WaveError') -> bool:
-    """서버가 잠깐 안 되는 오류인가(연결 실패·시간 초과·502/503/504). 다시 물으면 될 수 있다."""
-    return e.reason is FailReason.BRIDGE_DOWN or getattr(e, 'status', None) in (502, 503, 504)
+    """서버가 잠깐 안 되는 오류인가(연결 실패·시간 초과·502/503/504·Cloudflare 52x/530). 다시 물으면 될 수 있다."""
+    return e.reason is FailReason.BRIDGE_DOWN or getattr(e, 'status', None) in (502, 503, 504, *range(520, 531))
 
 
 class WaveShipping(BaseModel):
@@ -352,7 +368,7 @@ class WaveOrder(BaseModel):
             qty=max(int(self.quantity or 1), 1),
             option=option,
             market_option=market_option,
-            product_url=(self.source_url or '').strip() or None,
+            product_url=_lotteon_live_url(self.source_site, self.source_url, self.product_name),
             # 로그인에 쓰는 것은 아이디다 — 없으면 비워 둔다(표시 이름으로 로그인할 수 없다)
             account=(self.sourcing_account_username or '').strip() or None,
             # 기록이 되돌려 줄 소싱 계정 id — 로그인용 아이디가 아니라 삼바웨이브 내부 id 다
@@ -542,6 +558,7 @@ class WaveClient:
         order_no: str,
         order_type: OrderType | None = None,
         sourcing_order_number: str | None = None,
+        attempts: int = 3,
     ) -> WaveOrderDetail:
         """주문 1건 상세. 배송지가 실려 온다 — 호출부는 즉시 쓰고 버린다.
 
@@ -557,7 +574,17 @@ class WaveClient:
             params['order_type'] = order_type
         if sourcing_order_number:
             params['sourcing_order_number'] = sourcing_order_number
-        body = self._request('GET', f'/orders/{order_no}', params=params or None)
+        # 서버가 잠깐 늦으면 두 번 더 묻는다 — 읽기만 하므로 다시 물어도 안전하다. 끝내 못 읽으면 예전처럼 오류다
+        # (실기 2026-12-22 8924: 10초 시간 초과 한 번으로 결제 전 한 번, 결제 뒤 기록 전 한 번 멈췄다)
+        # 부르는 쪽이 스스로 다시 묻는 곳(주문 접수)은 attempts=1 로 부른다 — 겹치면 3번이 9번이 된다
+        for attempt in range(attempts):
+            try:
+                body = self._request('GET', f'/orders/{order_no}', params=params or None)
+                break
+            except WaveError as e:
+                if attempt == attempts - 1 or not is_transient(e):
+                    raise
+                time.sleep(2)
         return WaveOrderDetail.model_validate(body)
 
     def record_sourcing(

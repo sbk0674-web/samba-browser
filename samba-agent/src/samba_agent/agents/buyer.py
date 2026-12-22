@@ -891,8 +891,13 @@ def model_code_of(name: str | None) -> str:
     old_nike = _OLD_NIKE_CODE_RE.search(name or '')
     if old_nike:
         return f'{old_nike.group(1)}-{old_nike.group(2)}'
-    loose = _LOOSE_MODEL_RE.search(name or '')
-    return loose.group(0) if loose else ''
+    loose = [m.group(0) for m in _LOOSE_MODEL_RE.finditer(name or '')]
+    # 브랜드 표기(8SECONDS)처럼 숫자가 한 글자뿐인 낱말보다 숫자 둘 이상인 품번을 먼저 고른다
+    # (실기 2026-12-22 8926 '에잇세컨즈 8SECONDS 35668OAMAD' — 브랜드를 품번으로 보내 29CM·에누리 검색이 어긋남)
+    for token in loose:
+        if sum(ch.isdigit() for ch in token) >= 2:
+            return token
+    return loose[0] if loose else ''
 
 
 def mall_candidates(raw: object) -> list[dict[str, object]]:
@@ -7272,7 +7277,9 @@ try {
         if not overwrite and self._select_existing_shipping(dict(shipping), account):
             # 기존 배송지를 골라 통과한 경로도 결제 직전 주문서 대조 열쇠를 만든다 — 새 배송지 입력 경로에서만 만들어져
             # 재시도(기존 항목 선택)로 엉뚱한 줄이 골라져도 대조 없이 결제되던 오배송 구멍(2026-10-08, 5건)
-            self._ship_key = road_key(shipping.get('address'))
+            # 포이즌 주문은 번지가 상세주소 칸에 있다('…원창동' + '…원창동 488 …') — 합치지 않으면 열쇠가 비어
+            # 결제 직전 주소 대조가 빠진다(실기 2026-12-22 8921)
+            self._ship_key = road_key(join_jibun(shipping).get('address'))
             self._ship_districts = sorted(address_districts(shipping.get('address')))
             return
         self._apply_shipping(a, shipping, account)
@@ -7305,7 +7312,12 @@ try {
         # (실기 2026-11-11 SSG 20261111D56363: 'M' 으로 찾다 16곳이 걸려 선물 진입 실패)
         # 단, 되읽은 값이 주문 옵션의 일부('085(S)' ⊂ 'BLK(BLACK) 085(S)')면 되읽은 값을 쓴다 — 주문 옵션 통째로는
         # 선물 페이지 선택지에 없다(실기 2026-11-12 752923663286272: 0곳)
-        if '/' in want:
+        # 주문 옵션 글자가 이 상품 선택지와 달라 다시 고른 것이 있으면 그 선택지 글자가 화면에 있는 글자다
+        # (실기 2026-12-22 롯데온 주문 '다크 인디고 / 27' → SSG 선택지 '68(27)')
+        repicked = str(getattr(self, '_reselected', {}).get(str(a.order.option or '')) or '')
+        if repicked:
+            option = repicked
+        elif '/' in want:
             option = want
         elif selected and (not want or selected in want):
             option = selected
@@ -7658,7 +7670,7 @@ try {
         else:
             self._confirm_shipping(shipping, args)
         # 결제 직전 주문서 대조용 열쇠(도로명+번호) — 전체 주소는 남기지 않는다
-        self._ship_key = road_key(shipping.get('address'))
+        self._ship_key = road_key(join_jibun(shipping).get('address'))
         _resolved = road_key(getattr(self, '_ship_resolved', ''))
         if not re.search(r'(로|길)', self._ship_key) and re.search(r'(로|길)\d', _resolved):
             # 지번(…동 980) 고객 주소는 주문서에 도로명으로만 보인다 — 저장 확인(이름·시군구 일치)을 통과한 도로명으로 대조

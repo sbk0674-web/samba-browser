@@ -75,6 +75,19 @@ for (const [pi, opt] of parts.entries()) {
   await sleep(1800)
   ls = await lines({ interactive: true })
 }
+// 주문 옵션을 고른 뒤에도 고를 칸이 남았고 그 칸에 고를 것이 하나뿐이면(청바지 '길이 76') 그것을 고른다(2026-12-22)
+for (let k = 0; k < 2 && parts.length; k++) {
+  const rest = (await lines({ query: '선택하세요' })).filter(l => / (?:link|button) "[^"]*선택하세요\.?"/.test(l) && !/쇼핑백|추가|포장/.test(l) && idL(l) < 100000)
+  if (!rest.length) break
+  const seen = new Set((await lines({ interactive: true })).map(idL))
+  await page.click(idL(rest[0]))
+  await sleep(1500)
+  const fresh = (await lines({ interactive: true })).filter(l => !seen.has(idL(l)) && idL(l) < 100000 && /^\[\d+\] (?:link|button) "/.test(l) && lab(l) && !/선택하세요|닫기/.test(lab(l)))
+  if (new Set(fresh.map(lab)).size !== 1 || /품절|매진/.test(lab(fresh[0]))) break
+  await page.click(idL(fresh[0]))
+  await sleep(1800)
+  ls = await lines({ interactive: true })
+}
 const g = ls.find(l => /^\[\d+\] (?:link|button) "선물"/.test(l)) || (await lines({ query: '선물' })).find(l => /^\[\d+\] (?:link|button) "선물"/.test(l))
 if (!g) return { ...R, error: 'no_gift_button', note: '선물 버튼 없음' }
 page.click(idL(g)).catch(() => {})

@@ -87,7 +87,7 @@ def lookup_order_api(wave: 'WaveClient', key: str) -> OrderRef:
     소싱처 이름은 표(sources.yaml)를 거쳐 삼바웨이브 id 로 맞춘다.
     """
     try:
-        detail = wave.get_order(key)
+        detail = wave.get_order(key, attempts=1)  # 다시 묻기는 parse_order_fn 이 한다
     except WaveError as e:
         if e.status == 422:
             raise AmbiguousOrder(f'행이 여럿인 주문 — 행 id 로 접수: {e}') from e

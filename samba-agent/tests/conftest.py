@@ -16,6 +16,18 @@ def _no_local_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_pay_ledger(tmp_path_factory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """결제 시도 장부는 시험마다 새 임시 파일을 쓴다.
+
+    예전엔 시험이 이 PC 의 진짜 jobs.sqlite 에 주문 'A1' 결제 기록을 남겼고, 그 기록 때문에 다음 시험이
+    '이미 기록된 주문'으로 막혀 test_payer 31개가 실패했다(2026-12-22).
+    """
+    from samba_agent.queue import pay_guard
+
+    monkeypatch.setattr(pay_guard, 'DEFAULT_DB', tmp_path_factory.mktemp('pay_ledger') / 'jobs.sqlite')
+
+
+@pytest.fixture(autouse=True)
 def _no_coupon_download(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """구매 시험은 기본으로 '쿠폰 받기' 단계를 끈다(스크립트 호출 순서를 가정한 시험이 많다).
 

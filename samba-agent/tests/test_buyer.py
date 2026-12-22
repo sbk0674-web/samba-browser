@@ -2529,6 +2529,18 @@ def test_기존_배송지를_골라_통과해도_결제_직전_주소_대조_열
     assert a._ship_key == road_key(shipping['address']) and a._ship_key != '지난주문의열쇠99'
 
 
+def test_번지가_상세주소에_있는_포이즌_주문도_주소_대조_열쇠가_만들어진다(reg, monkeypatch):
+    """실기 2026-12-22 8921: 주소 칸은 동까지, 상세주소 칸에 주소 전체 — 열쇠가 비어 Skydive 주문서 대조에서 멈췄다."""
+    a = agent(reg, lambda p, m: m(choice='260', reason='일치'))
+    shipping = {'name': 'POIZON KR', 'address': '인천광역시 서구 원창동',
+                'address_detail': '인천광역시 서구 원창동 488 로지스허브 9층910호'}
+    monkeypatch.setattr(a, 'order_type_of', lambda order, snap=None: 'gift')
+    monkeypatch.setattr(a, '_fetch_shipping', lambda asg, snap: shipping)
+    monkeypatch.setattr(a, '_select_existing_shipping', lambda ship, account: True)
+    a._set_shipping(assignment(reg), {}, 'acct')
+    assert a._ship_key == '원창동488'
+
+
 def test_스케쳐스는_고정_까대기가_아니고_정가로_정한다(reg):
     """사용자 2026-11-05: 무조건 까대기는 르무통·데상트뿐. 스케쳐스는 정가 ≤ 결제액이면 까대기, 정가 > 결제액이면 직배."""
     from samba_agent.agents.buyer import is_fixed_kkadaegi
@@ -3457,3 +3469,12 @@ def test_order_prep_총액_숫자_0_은_여전히_포인트_전액(total):
     agent._order_prep('buyer01', snap)
     assert snap['points_only'] is True
     assert snap['cost'] == 29900.0 and snap['pay_amount'] == 0.0
+
+
+def test_model_code_prefers_style_code_over_digit_brand_name():
+    """실기 2026-12-22 8926: '에잇세컨즈 8SECONDS 35668OAMAD' 에서 브랜드(8SECONDS)를 품번으로 골랐다."""
+    from samba_agent.agents.buyer import model_code_of
+
+    assert model_code_of('매장정품 에잇세컨즈 8SECONDS 35668OAMAD 25mm 호피 패턴 벨트') == '35668OAMAD'
+    assert model_code_of('8SECONDS 벨트') == '8SECONDS'
+    assert model_code_of('아디다스 KR9552 푸퍼') == 'KR9552'
