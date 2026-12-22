@@ -1,7 +1,7 @@
-r"""pay_attempts.py — 결제 시도 기록(pay_guard)을 읽고 푼다. 영구 잠금을 만들지 않는다.
+r"""pay_attempts.py — 결제 시도 기록(pay_guard)을 읽는다. 새 제출은 자동 해제하지 않는다.
 
   python supervisor/pay_attempts.py --list                         # 미해결 결제 시도 목록(읽기 전용)
-  python supervisor/pay_attempts.py --resolve                       # 자동 판정: 삼바에 매입번호 있음→결제됨 / 29CM·무신사 주문내역에서 읽고 없음→미결제 확정(재큐)
+  python supervisor/pay_attempts.py --resolve                       # 구형 기록만 자동 판정
   python supervisor/pay_attempts.py --release <삼바 주문번호> --confirmed-unpaid --note "<확인한 근거>"   # 사람이 주문내역을 보고 푼다
 
 미결제가 확정돼 풀리면(pay_attempt_unresolved 로 멈춘 잡은) 다시 큐에 넣는다 — 다시 살 수 있어야 한다.
@@ -221,6 +221,8 @@ def _product_id(w) -> str:
 def resolve_one(at: dict, wave) -> tuple[str, str]:
     """미해결 시도 하나를 판정하고 기록한다. ('paid'|'unpaid'|'unknown', 근거)."""
     order_no, wave_id = at['order_no'], at['wave_id']
+    if pay_guard.requires_receipt(at.get('note')):
+        return 'unknown', '이번 결제의 영수증 또는 미결제 직접 확인 필요 — 자동 해제 금지'
     verdict, detail = 'unknown', '자동 판정 불가'
     w = None
     try:
@@ -234,10 +236,15 @@ def resolve_one(at: dict, wave) -> tuple[str, str]:
         verdict, detail = _cm29_lookup(at)
     elif verdict == 'unknown' and source in MUSINSA_SOURCES and w is not None:
         verdict, detail = _musinsa_lookup(at, _product_id(w))
-    if verdict == 'paid':
-        pay_guard.resolve(at['id'], 'paid', source_order_no=detail, note='자동: 매입처 주문 확인')
-    elif verdict == 'unpaid':
-        pay_guard.resolve(at['id'], 'unpaid_confirmed', note=f'자동: {detail}')
+    try:
+        if verdict == 'paid':
+            pay_guard.resolve(at['id'], 'paid', source_order_no=detail, note='자동: 매입처 주문 확인',
+                              expected_order=(order_no, wave_id), automatic=True)
+        elif verdict == 'unpaid':
+            pay_guard.resolve(at['id'], 'unpaid_confirmed', note=f'자동: {detail}',
+                              expected_order=(order_no, wave_id), automatic=True)
+    except (ValueError, RuntimeError, sqlite3.Error):
+        return 'unknown', '원장 대조 실패 — 자동 해제 금지'
     return verdict, detail
 
 
@@ -274,7 +281,8 @@ def main() -> int:
         if not row:
             print('미해결 결제 시도가 없다')
             return 0
-        pay_guard.resolve(row['id'], 'unpaid_confirmed', note=f'수동: {a.note}')
+        pay_guard.resolve(row['id'], 'unpaid_confirmed', note=f'수동: {a.note}', confirmed_unpaid=True,
+                          expected_order=(row['order_no'], row['wave_id']))
         back = _requeue_if_blocked(row['order_no'], row['wave_id'])
         print(f'{a.release}: 미결제 확정으로 풀었다 — {"다시 큐에 넣음" if back else "큐에 넣을 멈춘 잡 없음"}')
         return 0

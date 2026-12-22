@@ -86,6 +86,12 @@ def list_tabs_page(popup_url: str | None) -> httpx.Response:
 TOSS_POPUP_URL = 'https://pay.toss.im/checkout'
 
 
+def payment_pages(done: str = '결제 완료 주문번호 202612220000000001') -> list[httpx.Response]:
+    # 주문번호가 없는 완료 화면은 결제 성공으로 확정하지 않는다(영수증 미확인) — 기본 화면에 번호를 넣는다.
+    # 승인 전 화면, 결제 성공 확인, 완료 화면 배송지 대조 순서로 세 번 읽는다.
+    return [page('결제 진행 중'), page(done), page(done)]
+
+
 @respx.mock
 def test_dry_run_이면_결제하지_않는다(reg):
     respx.post(f'{URL}/tool/run_script').mock(return_value=page(ENTER_OK))
@@ -109,7 +115,7 @@ def test_실제_결제는_폰_승인까지_하고_성공_문구를_확인한다(
     respx.post(f'{URL}/tool/get_page').mock(return_value=page('결제 진행 중'))
     pay = respx.post(f'{URL}/tool/phone_approve_payment').mock(return_value=page('approved'))
     respx.post(f'{URL}/tool/get_page').mock(
-        side_effect=[page('결제 진행 중'), page('결제 완료되었습니다')]
+        side_effect=payment_pages('결제 완료되었습니다 주문번호 202612220000000001')
     )
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
@@ -119,6 +125,26 @@ def test_실제_결제는_폰_승인까지_하고_성공_문구를_확인한다(
     assert pay.called
     # 한 번의 실행에서 폰 승인은 정확히 한 번만 — 같은 주문을 두 번 결제하지 않는다
     assert pay.calls.call_count == 1
+
+
+@respx.mock
+def test_완료_문구만_있고_주문번호가_없으면_성공으로_적지_않고_다시_결제하지도_않는다(reg):
+    """영수증(주문번호) 없는 완료 화면 — 사람이 보게 멈추고, 결제 시도 기록은 남아 두 번째 결제를 막는다."""
+    from samba_agent.queue import pay_guard
+
+    respx.post(f'{URL}/tool/run_script').mock(return_value=page(ENTER_OK))
+    respx.post(f'{URL}/tool/list_tabs').mock(return_value=list_tabs_page(TOSS_POPUP_URL))
+    respx.post(f'{URL}/tool/find_elements').mock(return_value=page('[12] textbox "주문자 이름"'))
+    respx.post(f'{URL}/tool/fill_secret').mock(return_value=page('filled'))
+    pay = respx.post(f'{URL}/tool/phone_approve_payment').mock(return_value=page('approved'))
+    respx.post(f'{URL}/tool/get_page').mock(side_effect=payment_pages('결제 완료되었습니다'))
+    respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
+    respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
+    out = agent(reg)(assignment(reg, dry_run=False))
+    assert (out.status, out.fail_reason) == ('needs_ai', FailReason.VERIFY_MISMATCH)
+    assert pay.calls.call_count == 1
+    with pytest.raises(RuntimeError):
+        pay_guard.record_attempt(ORDER.order_no, ORDER.wave_id, require_new=True)
 
 
 @respx.mock
@@ -180,7 +206,7 @@ def test_결제_응답에_비밀값이_실리지_않는다(reg):
     fill = respx.post(f'{URL}/tool/fill_secret').mock(return_value=page('filled'))
     respx.post(f'{URL}/tool/get_page').mock(return_value=page('결제 진행 중'))
     respx.post(f'{URL}/tool/phone_approve_payment').mock(return_value=page('approved'))
-    respx.post(f'{URL}/tool/get_page').mock(side_effect=[page('결제 진행 중'), page('결제 완료')])
+    respx.post(f'{URL}/tool/get_page').mock(side_effect=payment_pages())
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
     out = agent(reg)(assignment(reg, dry_run=False))
@@ -430,7 +456,7 @@ def test_성공_화면에서_소싱_주문번호를_뽑아_넘긴다(reg):
     respx.post(f'{URL}/tool/find_elements').mock(return_value=page('[7] textbox "이름"'))
     respx.post(f'{URL}/tool/phone_approve_payment').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/get_page').mock(
-        side_effect=[page('결제 진행 중'), page('결제 완료되었습니다 주문번호 M-20260922-77')]
+        side_effect=payment_pages('결제 완료되었습니다 주문번호 M-20260922-77')
     )
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
@@ -461,7 +487,7 @@ def _full_pay_mocks(popup_url: str | None = TOSS_POPUP_URL, toss_front: bool = F
     # 토스페이면 폰 승인 직전에 PC 결제창을 한 번 더 읽는다(알림 전송 단계) — 로그인 화면이 아니면 아무것도 안 한다
     first = [page('URL: https://pay.toss.im/payfront/web/app-payment/push')] if toss_front else []
     respx.post(f'{URL}/tool/get_page').mock(
-        side_effect=[*first, page('결제 진행 중'), page('결제 완료 주문번호 M-1')]
+        side_effect=[*first, *payment_pages('결제 완료 주문번호 202612220000000001')]
     )
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
@@ -587,7 +613,7 @@ def test_list_tabs가_실패하면_사람에게_넘긴다(reg):
 def test_신원정보_입력칸이_없어도_웹_결제_경로로_진행한다(reg):
     # 플레이북 §7 무신사머니: 결제창엔 신원정보 칸이 없다 — 있을 때만 채우고, 없으면 키패드(fill_secret password)로 간다
     respx.post(f'{URL}/tool/run_script').mock(return_value=page(ENTER_OK))
-    respx.post(f'{URL}/tool/get_page').mock(side_effect=[page('결제 진행 중'), page('결제 완료')])
+    respx.post(f'{URL}/tool/get_page').mock(side_effect=payment_pages())
     respx.post(f'{URL}/tool/find_elements').mock(return_value=page('no element matches "이름"'))
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
@@ -642,7 +668,7 @@ def test_결제창이_아직_없으면_한번_기다렸다_다시_본다(reg):
         ]
     )
     pay = respx.post(f'{URL}/tool/phone_approve_payment').mock(return_value=page('ok'))
-    respx.post(f'{URL}/tool/get_page').mock(side_effect=[page('결제 진행 중'), page('결제 완료')])
+    respx.post(f'{URL}/tool/get_page').mock(side_effect=payment_pages())
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
     out = agent(reg)(assignment(reg, dry_run=False, card='현대카드', handoff={'cost': 89000}))
@@ -662,7 +688,7 @@ def test_결제창이_끝내_안_뜨면_한번만_기다리고_웹_경로로_간
     wait = respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
     list_tabs = respx.post(f'{URL}/tool/list_tabs').mock(return_value=list_tabs_page(None))
     pay = respx.post(f'{URL}/tool/phone_approve_payment').mock(return_value=page('ok'))
-    respx.post(f'{URL}/tool/get_page').mock(side_effect=[page('결제 진행 중'), page('결제 완료')])
+    respx.post(f'{URL}/tool/get_page').mock(side_effect=payment_pages())
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
     out = agent(reg)(assignment(reg, dry_run=False, card='현대카드', handoff={'cost': 89000}))
@@ -759,7 +785,7 @@ def test_매칭_팝업이_여러개면_활성_탭이_연_팝업을_우선한다(
         return_value=page(json.dumps(targets, ensure_ascii=False))
     )
     pay = respx.post(f'{URL}/tool/phone_approve_payment').mock(return_value=page('ok'))
-    respx.post(f'{URL}/tool/get_page').mock(side_effect=[page('결제 진행 중'), page('결제 완료')])
+    respx.post(f'{URL}/tool/get_page').mock(side_effect=payment_pages())
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
     out = agent(reg)(assignment(reg, dry_run=False, card='현대카드', handoff={'cost': 89000}))
@@ -796,7 +822,7 @@ def test_활성_탭이_연_팝업이_없으면_가장_최근_팝업을_쓴다(re
         return_value=page(json.dumps(targets, ensure_ascii=False))
     )
     pay = respx.post(f'{URL}/tool/phone_approve_payment').mock(return_value=page('ok'))
-    respx.post(f'{URL}/tool/get_page').mock(side_effect=[page('결제 진행 중'), page('결제 완료')])
+    respx.post(f'{URL}/tool/get_page').mock(side_effect=payment_pages())
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))
     out = agent(reg)(assignment(reg, dry_run=False, card='현대카드', handoff={'cost': 89000}))
@@ -961,7 +987,7 @@ def test_재조회가_미처리면_결제를_이어가고_누가_결제했는지
     respx.post(f'{URL}/tool/fill_secret').mock(return_value=page('filled'))
     respx.post(f'{URL}/tool/phone_approve_payment').mock(return_value=page('approved'))
     respx.post(f'{URL}/tool/get_page').mock(
-        side_effect=[page('결제 진행 중'), page('결제 완료되었습니다')]
+        side_effect=payment_pages('결제 완료되었습니다 주문번호 202612220000000001')
     )
     respx.post(f'{URL}/tool/progress').mock(return_value=page('ok'))
     respx.post(f'{URL}/tool/wait').mock(return_value=page('ok'))

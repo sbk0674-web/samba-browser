@@ -1,5 +1,5 @@
 // 무신사 결제창 진입
-// 인자 {card, profile?, dryRun?, expect:{name, option, selected, product_no}, amount?, tab?}
+// 인자 {card, profile?, dryRun?, noRetry?(재클릭 금지), expect, amount?, tab?}
 // dry 면 누르기 직전까지. expect 없으면 결제 안 함
 const nz = s => String(s || '').replace(/\s+/g, ' ').trim()
 const lc = s => nz(s).toLowerCase()
@@ -112,7 +112,7 @@ const news = async () => (await tabs.list()).filter(t => !before.has(t.id))
 const waitPopup = async n => { for (let i = 0; i < n * 2 && !R.popup_url; i++) { await sleep(500); const nt = (await news())[0]; if (nt) R.popup_url = nt.url || 'about:blank' } }
 await waitPopup(12)
 let retried = false
-if (!R.popup_url && m !== '무신사페이' && OF.test(await page.url())) {
+if (!R.popup_url && !args.noRetry && m !== '무신사페이' && OF.test(await page.url())) {
   retried = true
   clicks.push(String(await page.clickNative(payId)).slice(0, 80))
   await waitPopup(15)

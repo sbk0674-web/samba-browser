@@ -326,7 +326,9 @@ def test_api_가_있으면_그쪽을_먼저_본다():
 
     respx.get(f'{WAVE_API}/orders/1001').mock(return_value=httpx.Response(200, json=WAVE_ORDER))
     parse = parse_order_fn(wave_client(), client())
-    assert parse('1001', {}).source == 'ABCmart'
+    order = parse('1001', {})
+    assert order.source == 'ABCmart'
+    assert order.wave_status == 'pending'
 
 
 @respx.mock

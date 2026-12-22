@@ -23,7 +23,10 @@ namespace SkydiveBridge {
             if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= Expires)
                 throw new BridgeError("request_expired");
         }
-        const string Image = @"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.5372.0_x64__2p2nqsd0c76g0\app\resources\skydive\Skydive.exe";
+        // 검증된 Codex 판의 Skydive 경로만 — run-once.ps1 의 판·지문 목록과 같이 바꾼다
+        static readonly string[] Images = {
+            @"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.5372.0_x64__2p2nqsd0c76g0\app\resources\skydive\Skydive.exe",
+            @"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.8310.0_x64__2p2nqsd0c76g0\app\resources\skydive\Skydive.exe" };
         static Process[] Apps() {
             return Process.GetProcessesByName("Skydive").Where(p => p.SessionId == session).ToArray();
         }
@@ -49,23 +52,17 @@ namespace SkydiveBridge {
                     }
                 }
                 for (int n=0; p.HasExited && n<25 && Apps().Length!=0; n++) Thread.Sleep(100);
-                Note("cleanup",new {pid=p.Id, forced=force, exited=p.HasExited, remaining=Apps().Length});
+                int remaining=Apps().Length;
+                bool exited=remaining==0 && p.WaitForExit(0);
+                Note("cleanup",new {pid=p.Id, forced=force, exited=exited, remaining=remaining});
             } catch { try { Note("cleanup_error",p.Id); } catch {} }
         }
-        static void WindowCheck() {
-            int receiver;
-            IntPtr handle=Desktop.Window("SambaCheck01A28D24",out receiver);
-            Desktop.CheckWindow(handle, receiver);
-            using(var p=Process.GetProcessById(receiver)) {
-                string path=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"SambaCheck01A28D24.exe");
-                if(!String.Equals(p.MainModule.FileName,path,StringComparison.OrdinalIgnoreCase) ||
-                   p.MainWindowTitle!="Samba Receipt Check") throw new BridgeError("receiver_mismatch");
-            }
-        }
+        internal static void Working() { Note("working",true); }
         static int Once() {
             CheckExpiry();
             if(Apps().Length!=0) return 16;
-            WindowCheck();
+            Receipt.Check(Id);
+            Desktop.BindComparison(Id);
             var start=DateTime.UtcNow;
             Note("armed",true);
             var clock=Stopwatch.StartNew();
@@ -82,7 +79,7 @@ namespace SkydiveBridge {
                     if(stableApps.Length!=1 || stableApps[0].Id!=p.Id) throw new BridgeError("instance_changed");
                     if(p.StartTime.ToUniversalTime()<start || p.HasExited) throw new BridgeError("not_fresh");
                     Desktop.Verify(p.Id);
-                    if(!String.Equals(p.MainModule.FileName,Image,StringComparison.OrdinalIgnoreCase)) throw new BridgeError("image_changed");
+                    if(!Images.Any(i => String.Equals(p.MainModule.FileName,i,StringComparison.OrdinalIgnoreCase))) throw new BridgeError("image_changed");
                     owned=p;
                     Note("started",new {pid=p.Id,verified=true});
                     break;
@@ -96,6 +93,7 @@ namespace SkydiveBridge {
             clock.Restart();
             while(clock.ElapsedMilliseconds<18000) {
                 if(owned.HasExited) throw new BridgeError("app_exited");
+                if(!Desktop.InScope(owned.Id)) throw new BridgeError("desktop_changed");
                 Result probe=Bridge.Execute(null,null);
                 if(last!=probe.state) {Note("status",probe.state);last=probe.state;}
                 if(probe.ready) { if(++stable>=8) break; }
@@ -108,9 +106,9 @@ namespace SkydiveBridge {
                 Thread.Sleep(200);
             }
             if(stable<8) return 18;
-            WindowCheck();
+            Receipt.Check(Id);
             if(owned.HasExited || Apps().Length!=1) return 19;
-            var job=new Job { Timeout=105,
+            var job=new Job { Timeout=__SECONDS__,
                 Task=Instruction,
                 Expected="OK-"+Id };
             CheckExpiry();
@@ -134,7 +132,7 @@ namespace SkydiveBridge {
             using(var pipe=new NamedPipeClientStream(".","SambaTrial"+Id,PipeDirection.Out,PipeOptions.None,TokenImpersonationLevel.Anonymous)) {
                 try {pipe.Connect(5000);}catch{return 12;}
                 using(writer=new StreamWriter(pipe,new UTF8Encoding(false)) {AutoFlush=true}) {
-                    using(var watchdog=new Timer(_=>{Finish();Environment.Exit(30);},null,138000,Timeout.Infinite)) {
+                    using(var watchdog=new Timer(_=>{Finish();Environment.Exit(30);},null,__WATCHDOG_MS__,Timeout.Infinite)) {
                         try {return Once();}
                         catch(BridgeError e){Note("blocked",e.Message);return 21;}
                         catch(Exception e){try{Note("exception",e.GetType().Name);}catch{}return 22;}

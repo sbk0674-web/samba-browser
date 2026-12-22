@@ -31,8 +31,37 @@ namespace SkydiveBridge
         static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr buffer, int length, out int size);
         [DllImport("user32.dll")]
         internal static extern IntPtr GetForegroundWindow();
+        static IntPtr comparison;
+        static int comparisonPid;
+        [StructLayout(LayoutKind.Sequential)]
+        struct LastInput { internal uint Size, Tick; }
         [DllImport("user32.dll")]
-        static extern bool SetForegroundWindow(IntPtr window);
+        static extern bool GetLastInputInfo(ref LastInput info);
+        internal static uint InputTick() {
+            var info = new LastInput { Size = (uint)Marshal.SizeOf(typeof(LastInput)) };
+            if (!GetLastInputInfo(ref info)) throw new BridgeError("input_unknown");
+            return info.Tick;
+        }
+        // A mouse move during startup is not a reason to block an order.
+        internal static void BeforeInput(int pid) {
+            if (comparison == IntPtr.Zero || !InScope(pid))
+                throw new BridgeError("desktop_changed");
+        }
+        internal static void BindComparison(string id) {
+            var path=System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"foreground.txt");
+            var fields=System.IO.File.ReadAllText(path,Encoding.ASCII).Split(' ');
+            long handle;
+            if(fields.Length!=3 || fields[0]!=id || !long.TryParse(fields[1],out handle) || handle<=0
+                || !int.TryParse(fields[2],out comparisonPid) || comparisonPid<=0)
+                throw new BridgeError("window_binding_missing");
+            comparison=new IntPtr(handle);
+            CheckWindow(comparison,comparisonPid);
+
+        }
+        internal static bool InScope(int skyPid) {
+            // Scope follows the owned browser window, never the user's active application.
+            return skyPid > 0 && comparison!=IntPtr.Zero && StillVisible(comparison,comparisonPid);
+        }
         [DllImport("user32.dll")]
         internal static extern int GetWindowThreadProcessId(IntPtr window, out int pid);
         [DllImport("user32.dll")]
@@ -61,14 +90,15 @@ namespace SkydiveBridge
         [DllImport("user32.dll")]
         static extern uint SendInput(uint count, Input[] inputs, int size);
 
-        internal static void PressEnter(IntPtr window)
+        internal static void PressEnter(IntPtr window, uint checkedAt)
         {
             const uint Keyboard = 1, KeyUp = 2;
             var enter = new[] {
                 new Input { Type = Keyboard, Key = 13, Scan = 28 },
                 new Input { Type = Keyboard, Key = 13, Scan = 28, Flags = KeyUp }
             };
-            if (GetForegroundWindow() != window) throw new BridgeError("focus_denied");
+            if (InputTick()!=checkedAt || GetForegroundWindow() != window)
+                throw new BridgeError("focus_denied");
             if (SendInput(2, enter, Marshal.SizeOf(typeof(Input))) != 2) throw new BridgeError("enter_failed");
         }
 
@@ -187,15 +217,6 @@ namespace SkydiveBridge
             int owner;
             if (GetWindowThreadProcessId(window, out owner) == 0 || owner != pid ||
                 !IsWindowVisible(window) || IsIconic(window)) throw new BridgeError("window_unavailable");
-        }
-
-        internal static void Activate(IntPtr window, int pid)
-        {
-            CheckWindow(window, pid);
-            if (GetForegroundWindow() == window) return;
-            SetForegroundWindow(window);
-            if (!System.Threading.SpinWait.SpinUntil(() => GetForegroundWindow() == window, 800))
-                throw new BridgeError("focus_denied");
         }
 
         internal static bool HasText(IUIAutomation ui, IntPtr window, int pid, string text)

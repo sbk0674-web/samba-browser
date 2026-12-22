@@ -12,6 +12,21 @@ def q(tmp_path):
     return JobQueue(tmp_path / 'jobs.sqlite')
 
 
+def test_target_job_retry_never_claims_another_or_overrides_office(q):
+    other, _ = q.enqueue('other', 'intake', {}, None)
+    target, _ = q.enqueue('target', 'intake', {}, None)
+    q.target_job_id = target.id
+    assert q.claim().id == target.id
+    q.finish(target.id, 'needs_ai')
+    q.retry(target.id)
+    q.allowed_job_ids = frozenset([target.id])
+    assert q.claim() is None
+    q.allowed_job_ids = None
+    assert q.claim().id == target.id
+    q.finish(target.id, 'done')
+    assert q.claim() is None and q.get_by_id(other.id).state == 'queued'
+
+
 def test_접수하면_queued_다(q):
     job, created = q.enqueue('734501000740906', 'U1', {'card': '현대'}, 'ts1')
     assert created is True

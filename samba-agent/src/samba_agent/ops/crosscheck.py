@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import threading
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -108,7 +109,7 @@ class Ledger:
 
     def __init__(self, path: Path | str) -> None:
         self._path = str(path)
-        with self._open() as db:
+        with closing(self._open()) as db, db:
             db.execute(
                 'CREATE TABLE IF NOT EXISTS ledger('
                 'order_no TEXT NOT NULL, source_order_no TEXT NOT NULL, cost REAL NOT NULL, '
@@ -210,6 +211,57 @@ def configure(path: Path | str) -> Ledger:
     with _default_lock:
         _default = Ledger(path)
         return _default
+
+
+def check_review_ledger(path: Path, order_no: str, wave_id: str, *,
+                        receipt: LedgerRow | None = None, save: bool = False) -> None:
+    """실결제는 빈 장부 행부터 시작한다. 기입 뒤에는 처음 확인한 값만 한 번 남긴다."""
+    with _default_lock:
+        if not _default or not order_no or not wave_id or not Path(_default._path).samefile(path):
+            raise ValueError('교차검증 장부 미연결')
+        if save and receipt is None:
+            raise ValueError('영수증 없이 장부를 기록할 수 없음')
+        if receipt is not None and (
+            receipt.order_no != order_no or receipt.wave_id != wave_id or not receipt.source_order_no
+            or not receipt.account or not receipt.site or receipt.cost <= 0 or receipt.shipping_fee < 0
+        ):
+            raise ValueError('교차검증 기입 근거 불일치')
+        # 없는 파일을 새로 만들거나 기존 행을 덮어쓰지 않는다.
+        uri = path.resolve(strict=True).as_uri() + '?mode=rw'
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+
+            def read():
+                return db.execute(
+                    "SELECT * FROM ledger WHERE wave_id=? OR order_no=? "
+                    "OR (source_order_no=? AND upper(site)=upper(?))",
+                    (wave_id, order_no, receipt.source_order_no if receipt else '',
+                     receipt.site if receipt else ''),
+                ).fetchall()
+
+            def verify(rows):
+                if len(rows) != 1 or receipt is None or any(
+                    rows[0][field] != getattr(receipt, field) for field in (
+                        'wave_id', 'order_no', 'source_order_no', 'account', 'site', 'cost', 'shipping_fee', 'state'
+                    )
+                ) or rows[0]['restored_at'] is not None:
+                    raise ValueError('교차검증 장부에 이미 있거나 다른 기록')
+
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                rows = read()
+                if rows:
+                    verify(rows)
+                elif save and receipt is not None:
+                    db.execute(
+                        'INSERT INTO ledger(order_no,source_order_no,cost,shipping_fee,account,site,recorded_at,wave_id) '
+                        'VALUES (?,?,?,?,?,?,?,?)',
+                        (order_no, receipt.source_order_no, receipt.cost, receipt.shipping_fee,
+                         receipt.account, receipt.site, _now(), wave_id),
+                    )
+                    verify(read())
+            if save:
+                verify(read())
 
 
 def note_recorded(

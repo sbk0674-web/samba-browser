@@ -18,6 +18,8 @@ class OrderRef(BaseModel):
     # 삼바웨이브 주문 행 id(ord_…). 한 상품주문번호에 행이 여럿일 수 있어(사이즈 2개) 조회·기입은 이 id 로 한다.
     # 앱 저장 스크립트로 찾은 주문(옛 경로)은 None
     wave_id: str | None = None
+    # 큐에서 꺼낼 때 확인한 상태만 사용한다. 결제 직전에는 다시 조회한다.
+    wave_status: str = Field(default='', exclude=True)
     source: str  # 소싱처: 무신사 · 29CM · ABC마트 · 롯데온
     seller: str  # 판매처: 포이즌 등
     sku: str

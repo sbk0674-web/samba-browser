@@ -86,6 +86,17 @@ def build_agents(
                 fb for fb in (by_source.get(x) for x in src.fallback_with)
                 if isinstance(fb, BuyerAgent) and fb is not ag
             ]
+    for ag in by_source.values():
+        ag.skydive_peers = by_source  # Skydive 가 다른 소싱처(SSG)를 최저가로 고르면 그 소싱처 구매 에이전트로 산다
+    payer = agents.get('payer')
+    if isinstance(payer, PayerAgent):
+        payer.skydive_buyers = by_source
+    recorder, verifier = agents.get('recorder'), agents.get('verifier')
+    if isinstance(recorder, RecorderAgent) and isinstance(verifier, VerifierAgent):
+        recorder.receipt_verifier = verifier
+        reads = ('get_page', 'list_tabs', 'switch_tab', 'new_tab', 'close_tab')
+        if 'MUSINSA' in by_source and set(reads).issubset(by_source['MUSINSA'].spec.tools):
+            recorder.receipt_reader = by_source['MUSINSA'].bridge.scoped(reads)
     return agents
 
 

@@ -23,6 +23,10 @@ _SECRET_KEY_PATTERN = re.compile(
 # 이메일 꼴 계정이 '***' 가 되어 기록 에이전트가 빈 계정을 저장한다(리뷰 지적 — I1).
 # 슬랙·LangSmith 로 나갈 때는 발신 경계(SambaBot.post·ops.tracing)에서 다시 가려진다.
 INTERNAL_ID_KEYS = ('account',)
+# 프로그램이 만든 무작위 번호(Skydive 요청 ID·주문서 탭 id) — 중간 숫자가 우연히 전화번호 꼴이면 '***' 로 바뀌어
+# 결제 인계가 멈췄다(실기 2026-12-22 8924). 모양이 정확히 무작위 번호일 때만 그대로 둔다
+_RANDOM_ID_KEYS = ('skydive_request_id', 'order_tab')
+_RANDOM_ID = re.compile('[0-9a-f]{32}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 
 
 def sanitize_payload(payload: dict[str, object]) -> dict[str, object]:
@@ -37,7 +41,11 @@ def sanitize_payload(payload: dict[str, object]) -> dict[str, object]:
             raise ValueError(f'payload 에 비밀·카드 정보로 보이는 키가 있다: {key}')
     masked = mask_value({k: v for k, v in payload.items() if k not in INTERNAL_ID_KEYS})
     assert isinstance(masked, dict)  # mask_value(dict) 는 항상 dict 를 돌려준다
-    return {**masked, **{k: payload[k] for k in INTERNAL_ID_KEYS if k in payload}}
+    keep = {k: payload[k] for k in INTERNAL_ID_KEYS if k in payload}
+    for k in _RANDOM_ID_KEYS:
+        if isinstance(payload.get(k), str) and _RANDOM_ID.fullmatch(payload[k]):
+            keep[k] = payload[k]
+    return {**masked, **keep}
 
 
 def sanitize_result(result: AgentResult) -> AgentResult:

@@ -15,6 +15,7 @@ namespace SkydiveBridge
         public bool working_observed { get; set; }
         public bool verified { get; set; }
         public bool stop_sent { get; set; }
+        public bool tab_received { get; set; }
         public int hidden_samples { get; set; }
         public long elapsed_ms { get; set; }
     }
@@ -26,7 +27,7 @@ namespace SkydiveBridge
 
         internal bool Valid()
         {
-            return Timeout >= 5 && Timeout <= 120
+            return Timeout >= 5 && Timeout <= 480
                 && !String.IsNullOrWhiteSpace(Task) && Task.Length <= 850
                 && !Regex.IsMatch(Task, @"\p{Cc}")
                 && Expected != null && Regex.IsMatch(Expected, @"\AOK-[a-f0-9]{32}\z");
@@ -66,37 +67,38 @@ namespace SkydiveBridge
 
         static void Run(IUIAutomation ui, Composer composer, Job job, WaitHandle cancel, Result report)
         {
-            int pid;
-            IntPtr target = Desktop.Window("SambaCheck01A28D24", out pid);
-            string prompt = job.Task;
-            Desktop.CheckWindow(target, pid);
-            Func<bool> matches = () => Desktop.HasText(ui, target, pid, job.Expected);
-            if (matches()) throw new BridgeError("expected_already_present");
-            composer.Submit(prompt, cancel, report);
+            string id=job.Expected.Substring(3);
+            Receipt.Check(id);
+            composer.Submit(job.Task, cancel, report);
             var timer = Stopwatch.StartNew();
             int idle = 0;
             bool acknowledged = false;
             while (timer.Elapsed.TotalSeconds < job.Timeout && !cancel.WaitOne(180))
             {
+                if (!composer.InScope()) {
+                    report.state="desktop_changed";
+                    if (composer.Visible()) report.stop_sent=composer.Stop();
+                    return;
+                }
                 try
                 {
-                    bool receiverVisible=Desktop.StillVisible(target,pid);
-                    bool composerVisible=composer.Visible();
-                    if((!receiverVisible && !acknowledged) || !composerVisible) {
+                    if(!composer.Visible()) {
                         idle=0;
                         report.hidden_samples++;
                         continue;
                     }
-                    if(!acknowledged && matches()) {
+                    if(!acknowledged && Receipt.Matches(id)) {
                         if(!report.working_observed) throw new BridgeError("early_receipt");
-                        using(var ack=EventWaitHandle.OpenExisting(@"Local\SambaReceived-"+job.Expected.Substring(3))) {
-                            ack.Set();
-                            acknowledged=true;
-                        }
+                        report.tab_received=acknowledged=true;
                     }
                     var view=composer.Read();
                     if(view.Voice) throw new BridgeError("voice_active");
-                    if(view.Stop!=null) { report.working_observed=true; idle=0; continue; }
+                    if(view.Stop!=null) {
+                        if(!report.working_observed) Trial.Working();
+                        report.working_observed=true;
+                        idle=0;
+                        continue;
+                    }
                     if(!report.working_observed) continue;
                     var state=view.State();
                     if(state!="ready" && state!="collapsed") { idle=0; continue; }
@@ -109,7 +111,7 @@ namespace SkydiveBridge
                 catch(BridgeError ex) {
                     // Only wait on a visibility race after send. Never replace either handle.
                     if(ex.Message!="window_unavailable") throw;
-                    Desktop.StillVisible(target,pid);
+
                     composer.Visible();
                     report.hidden_samples++;
                     idle=0;
@@ -119,7 +121,7 @@ namespace SkydiveBridge
             if (report.state == "timeout" && !report.working_observed)
             {
                 var last = composer.Read();
-                if (last.Editor != null && last.Stop == null && !last.Voice && last.Value().CurrentValue == prompt)
+                if (last.Editor != null && last.Stop == null && !last.Voice && last.Value().CurrentValue == job.Task)
                     report.state = "draft_retained";
             }
             if (report.working_observed && idle == 0) report.stop_sent = composer.Stop();

@@ -179,6 +179,11 @@ class Worker:
             self.d.queue.finish(job.id, 'needs_ai', error=f'주문 조회 실패: {msg}')
             self.d.report(job, f'주문 조회 실패 — AI 직접 확인 필요: {msg}')
             return self.d.queue.get_by_id(job.id)
+        if not self.d.dry_run and order.wave_status in {'cancel_requested', 'cancelling', 'cancelled'}:
+            # 대기 중 취소된 주문은 하네스 작업만 끝낸다. 마켓·삼바 상태는 건드리지 않는다.
+            self.d.queue.finish(job.id, 'cancelled', error=order.wave_status)
+            self.d.report(job, f'{job.order_no} 삼바 {order.wave_status} — 견적·결제 생략')
+            return self.d.queue.get_by_id(job.id)
         if self.d.sources and order.source.upper() not in self.d.sources:
             why = f'처리 범위 밖 소싱처: {order.source or "(없음)"} — 범위 {sorted(self.d.sources)}'
             self.d.queue.finish(job.id, 'needs_ai', error=why)

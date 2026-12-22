@@ -6092,6 +6092,8 @@ try {
                 'fail', f'이미 소싱주문번호가 있다: {sourcing_no}', FailReason.DUPLICATE
             )
 
+    skydive_required = False  # 메인 실행기가 직접 설정한다. 외부 주문 옵션으로 끌 수 없다.
+
     def _buy(self, a: Assignment) -> AgentResult:
         self.evidence = []
         self._current_order_no = a.order.order_no
@@ -6110,11 +6112,40 @@ try {
                 FailReason.UNKNOWN,
             )
         self._coupon_gap_off = False
-        # 로컬에서 명시한 Wave 행만 화면 공유. 보류·실패 시 기존 구매 경로로 떨어지지 않는다.
-        if a.order.wave_key and os.getenv('SAMBA_SKYDIVE_ENURI_ORDER') == a.order.wave_key:
+        target = os.getenv('SAMBA_SKYDIVE_ENURI_ORDER')
+        if self.skydive_required or target:
             from samba_agent.agents.skydive_enuri import review
 
-            return review(self, a, model_code_of(a.order.sku))
+            self.skydive_choice = self.skydive_prepared = None
+            if not a.order.wave_id or (target and a.order.wave_id != target):
+                return AgentResult(status='needs_ai', fail_reason=FailReason.VERIFY_MISMATCH,
+                                   reason='Skydive 미호출 — 지정 주문과 불일치 또는 Wave 행 누락')
+            if target:
+                # 한 주문 지정 시험은 Skydive 만 — 기존 경로로 새지 않는다
+                return review(self, a, model_code_of(a.order.sku))
+            # 사장님 지시(2026-12-22): Skydive 방식으로만 주문한다. 맡을 수 없는 주문은 사지 않고 멈춘다 —
+            # 예전 구매 경로로 넘기지 않는다(8935 ABC·8940 무신사가 예전 경로로 사졌다)
+            from samba_agent.agents.skydive_enuri import SkydiveNotApplicable
+            from samba_agent.agents.skydive_sellers import seller_of
+
+            if a.order.source == 'REXMONDE' and source_of(self.spec.name).id == 'REXMONDE':
+                # 18시 묶음 규칙(합계 150,000원)은 그대로 — 못 채우면 다음 날로 넘긴다. 살 차례가 되면 묶음 안에서 비교한다
+                self._ship_key = self._ship_resolved = ''
+                self._ship_districts = []
+                return self._rexmonde_bundle(a)
+            why = f'{a.order.source} 는 아직 Skydive 결제에 연결되지 않은 소싱처'
+            if seller_of(a.order.source) is not None:
+                try:
+                    return review(self, a, model_code_of(a.order.sku))
+                except SkydiveNotApplicable as exc:
+                    why = str(exc)
+            logger.info('Skydive 멈춤 %s: %s', a.order.order_no, why)
+            return AgentResult(status='needs_ai', fail_reason=FailReason.VERIFY_MISMATCH,
+                               reason=f'Skydive 로 살 수 없어 사지 않고 멈춤 — {why}')
+        return self._buy_without_skydive(a)
+
+    def _buy_without_skydive(self, a: Assignment) -> AgentResult:
+        """Skydive 이전 구매 경로 — 소싱처 화면을 하네스가 직접 읽어 주문서까지 만든다."""
         if source_of(self.spec.name).id == 'REXMONDE':
             # 개당 15만원 이상은 즉시, 나머지는 18시 묶음. 둘 다 사무실 까대기.
             # 단독 경로의 마진 미달 자동 취소도 여기서 막힌다(대기는 실패가 아니다)
@@ -6311,6 +6342,11 @@ try {
         elif len(candidates) == 1:
             picked = Decision(
                 choice=candidates[0], reason=f'주문 옵션 [{a.order.option}] 과 일치하는 후보가 하나'
+            )
+        elif not a.order.option and getattr(self, 'skydive_required', False):
+            # 주문에 옵션이 없는데('단일상품') 소싱처에는 고를 것이 여럿 — 짐작으로 사지 않는다(실기 2026-12-22 8982 에서 옵션 없는 주문을 받기 시작)
+            raise AgentFailure(
+                'needs_ai', f'주문에 옵션이 없는데 소싱처 선택지가 여러 개: {candidates}', FailReason.UNKNOWN
             )
         else:
             picked = self.decide_once(
@@ -6626,6 +6662,11 @@ try {
             rb.claim_batch(edge, rb.now_ts())
             if total < rb.FREE_SHIP_MIN:
                 raise rb.wait_failure(f'18시 {len(members)}건 맞춤가 합계 {total:,.0f}원 < 150,000원 — 다음 날로 이월')
+        if self.skydive_required:
+            # 사장님 지시(2026-12-22): Skydive 방식으로만 주문한다 — 묶음의 주문을 하나씩 비교하고 통과한 것만 산다
+            from samba_agent.agents.skydive_bundle import buy_bundle
+
+            return buy_bundle(self, a, members, account)
         return self._rexmonde_bundle_buy(a, members, account)
 
     def _rexmonde_login(self, a: Assignment) -> str:

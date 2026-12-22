@@ -3116,21 +3116,35 @@ class PayerAgent(AgentBase):
     def _pay(self, a: Assignment) -> AgentResult:
         """결제 단계 — 결제 시도 기록(pay_guard)으로 중복 결제를 구조적으로 막는다."""
         self._pay_attempt_id = 0
-        try:
-            result = self._pay_unguarded(a)
-        except AgentFailure as e:
-            attempt = int(getattr(self, '_pay_attempt_id', 0) or 0)
-            if attempt and any(w in str(e.reason) for w in self._UNPAID_REASON_WORDS):
-                pay_guard.resolve(attempt, 'unpaid_confirmed', note=str(e.reason)[:120])
-            raise
+        self._skydive_single_submit = False
+        buyer = getattr(self, 'skydive_buyers', {}).get(a.order.source)
+        if not a.dry_run and (
+            getattr(self, 'skydive_required', False) or 'skydive_reviewed' in a.handoff
+            or 'skydive_request_id' in a.handoff
+            or getattr(buyer, 'skydive_required', False)
+        ):
+            from samba_agent.agents.skydive_enuri import check_payment_handoff
+
+            return check_payment_handoff(self, buyer, a)
+        # 클릭 가능 시점 이후의 실패 문구만으로는 미결제를 확정할 수 없다.
+        result = self._pay_unguarded(a)
         attempt = int(getattr(self, '_pay_attempt_id', 0) or 0)
         if attempt:
-            pay_guard.resolve(
-                attempt,
-                'paid',
-                source_order_no=str(result.payload.get('source_order_no') or '') or None,
-                note='결제 완료 화면 확인',
-            )
+            number = result.payload.get('source_order_no')
+            if (result.status != 'ok' or not isinstance(number, str) or not number.strip()
+                    or result.payload.get('paid') is not True
+                    or result.payload.get('ship_mismatch')):
+                raise AgentFailure('needs_ai', '결제 영수증 미확인 — 재시도 금지', FailReason.VERIFY_MISMATCH)
+            try:
+                pay_guard.resolve(
+                    attempt,
+                    'paid',
+                    source_order_no=number,
+                    expected_order=(a.order.order_no, a.order.wave_id),
+                    note='결제 완료 화면 확인',
+                )
+            except Exception as exc:  # noqa: BLE001 — 제출 후 모든 기록 실패는 불명으로 둔다.
+                raise AgentFailure('needs_ai', '영수증 귀속 실패 — 재시도 금지', FailReason.VERIFY_MISMATCH) from exc
         return result
 
     def _record_pay_attempt(self, a: Assignment) -> None:
@@ -3141,15 +3155,18 @@ class PayerAgent(AgentBase):
             self._pay_attempt_id = pay_guard.record_attempt(
                 a.order.order_no,
                 a.order.wave_id,
+                require_new=True,
+                review_id=a.handoff.get('skydive_request_id'),
                 account=a.handoff.get('account'),
-                source=a.order.source,
+                source=a.handoff.get('buy_source') or a.order.source,
                 product=a.order.sku,
                 option=a.order.option,
-                amount=a.handoff.get('pay_amount') or a.handoff.get('cost'),
+                amount=a.handoff.get('paid') or a.handoff.get('pay_amount') or a.handoff.get('cost'),
             )
-        except Exception as exc:  # noqa: BLE001 — 기록 실패로 결제를 막지는 않되 반드시 알린다
-            self.note('결제 시도 기록', f'기록 실패(무시하지 않고 알림): {str(exc)[:80]}')
-            toast('결제 시도 기록 실패', f'{a.order.order_no}: {str(exc)[:60]}')
+            if not self._pay_attempt_id:
+                raise RuntimeError('시도 번호 없음')
+        except Exception as exc:
+            raise AgentFailure('needs_ai', '새 결제 시도 기록 실패 — 제출 금지', FailReason.VERIFY_MISMATCH) from exc
 
     def _pay_unguarded(self, a: Assignment) -> AgentResult:
         self.evidence = []
@@ -3207,6 +3224,9 @@ class PayerAgent(AgentBase):
         # - tab: 구매가 만든 주문서 탭 id(있으면 '가장 최근 탭' 대신 이것)
         if a.dry_run:
             payload['dryRun'] = True
+        if getattr(self, '_skydive_single_submit', False):
+            # Skydive 가 만든 주문서는 결제하기를 한 번만 누른다 — 결제창이 늦어도 다시 누르지 않는다
+            payload['noRetry'] = True
         payload['expect'] = {
             # 결제 진입 스크립트는 사이트 주문서 글자만 본다 — 삼바 상품명(모델코드·한글명)이 아니라 구매 스냅샷이
             # 이 사이트에서 읽은 상품명으로 대조하게 한다(실기 2026-09-27: ABC 주문서엔 영문명만 있어 198 이 막힘).

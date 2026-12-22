@@ -194,8 +194,6 @@ def _bridge_ready(bridge: BridgeClient) -> bool:
 
 
 def main() -> None:
-    # 마진 미달·확정 품절은 가격X·재고X 태그와 취소중으로 바꾼다(사용자 지시 2026-09-25, 2026-11-03 되돌림).
-    # 사무실 안전 범위일 때만 아래에서 막는다
     settings = load_settings()
     from samba_agent.queue.singleton import acquire_harness_lock
 
@@ -219,6 +217,13 @@ def main() -> None:
         settings.db_path, settings.root / 'office-safe-scope.json'
     )
     office_scoped = queue.allowed_job_ids is not None
+    # 한 작업만 처리하는 시험 실행(2026-12-22 Skydive 실기) — 다른 queued 작업은 건드리지 않고 그대로 둔다
+    _target_job = os.environ.get('SAMBA_TARGET_JOB_ID', '')
+    if _target_job:
+        if not _target_job.isdecimal():
+            raise RuntimeError('SAMBA_TARGET_JOB_ID 는 작업 번호(숫자)만')
+        queue.target_job_id = int(_target_job)
+        log.warning('지정 작업만 처리: %s', _target_job)
     if office_scoped:
         os.environ['SAMBA_NO_AUTO_CANCEL'] = '1'
         log.warning(
@@ -260,21 +265,9 @@ def main() -> None:
     # 모델명은 settings 에 없다 — llm.decide 의 상수(claude-sonnet-5) 를 그대로 쓴다
     decide = make_decide()
 
-    # 이행하지 못한 주문의 가격X·재고X 표시 — 삼바웨이브 API 로 태그를 읽고 앱 저장 스크립트로 버튼을 누른다
-    flag_bridge = bridge.scoped(['run_script'])
-    flagger = (
-        FlagMarker(
-            wave,
-            lambda name, args: (
-                flag_bridge.call(
-                    'run_script', name=name, args=json.dumps(args, ensure_ascii=False)
-                ).result
-            ),
-            on_cancelled=make_cancel_export(settings, wave),
-        )
-        if wave is not None and os.environ.get('SAMBA_NO_AUTO_CANCEL') != '1'
-        else None
-    )
+    # 기존 실패 코드와 Skydive의 HOLD/NONE은 취소 확정 근거가 아니다.
+    # 별도 확정 계약이 생기기 전에는 실행기·대행·접수에서 자동 취소 콜백을 등록하지 않는다.
+    flagger: FlagMarker | None = None
 
     # 조회 통로: 삼바웨이브 API 우선, 실패하면 앱 저장 스크립트
     _parse_order = parse_order_fn(wave, lookup_bridge)
@@ -292,6 +285,18 @@ def main() -> None:
     agents = build_agents(
         reg, agent_bridge, decide, wave, settings.compare_accounts_max, gift_only=office_scoped
     )
+    # SKYDIVE_OFF 파일이 있으면 Skydive 없이 기존 방식(하네스가 직접 비교·주문서·결제)으로 산다.
+    # GPT 한도를 다 써서 사장님이 전환 지시(2026-12-22). 파일을 지우고 다시 켜면 Skydive 방식으로 돌아간다
+    skydive_off = (settings.root / 'SKYDIVE_OFF').exists()
+    if skydive_off:
+        log.warning('기존 주문 방식으로 돈다 — Skydive 꺼짐(SKYDIVE_OFF)')
+    if not settings.dry_run and not skydive_off:
+        agents['payer'].skydive_required = True
+        agents['recorder'].skydive_required = True
+        for agent in agents.values():
+            if isinstance(agent, BuyerAgent):
+                agent.skydive_required = True
+                agent.skydive_retries = 2  # 화면이 삐끗하면 결제 전까지만 두 번 더
     if office_scoped:
         scoped_buyers = [a for a in agents.values() if isinstance(a, BuyerAgent)]
         scoped_buyers += [a.sibling for a in scoped_buyers if a.sibling is not None]
@@ -655,6 +660,7 @@ def main() -> None:
             cancel_confirmed=flagger.confirmed if flagger is not None else None,
             # 소싱처를 추정도 못 한 주문 — 샵마인·EMP 에서 판매자상품코드를 읽어 온다
             on_unlinked=make_lookup(settings),
+            allow_unlinked_cancel=False,
         )
         bot.intake = intake
 

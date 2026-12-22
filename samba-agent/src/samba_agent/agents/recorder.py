@@ -135,6 +135,15 @@ class RecorderAgent(AgentBase):
 
     def _record(self, a: Assignment) -> AgentResult:
         self.evidence = []
+        strict = not a.dry_run and (
+            getattr(self, 'skydive_required', False)
+            or 'skydive_reviewed' in a.handoff or 'skydive_request_id' in a.handoff
+        )
+        if strict:
+            from samba_agent.agents.skydive_receipt import check_record
+
+            check_record(a, self._wave, getattr(self, 'receipt_reader', None),
+                         getattr(self, 'receipt_verifier', None))
         margin = a.handoff.get('margin_pct')
         if isinstance(margin, int | float) and not isinstance(margin, bool) and margin <= 0:
             # 결제는 이미 끝났다 — 마진 판단은 결제 전(감독자, 포이즌 −3% 이상)이 한다. 여기서 기록을 거르면
@@ -142,7 +151,7 @@ class RecorderAgent(AgentBase):
             self.note('마진', f'{margin}% — 결제된 주문이라 기록한다')
         self.step('recorder: 저장할 값 정리')
         try:
-            memo_text = self.decide_once(
+            memo_text = 'Skydive 주문 영수증 대조' if strict else self.decide_once(
                 f'{a.rules}\n\n주문 {a.order.order_no}({a.order.source})의 메모 한 문장을 쓰라.',
                 Decision,
             ).choice
@@ -242,6 +251,12 @@ class RecorderAgent(AgentBase):
         # 교차 비교로 다른 사이트에서 샀으면 계정 아이디가 같아도 그 사이트 계정으로 적는다
         # (실기 2026-11-11 21315224549733299: SSG edelvise06 로 샀는데 롯데온 edelvise06 으로 기록)
         other_site = _source_site(buy_source) != _source_site(str(a.order.source))
+        if not a.dry_run and 'skydive_reviewed' in a.handoff:
+            if self._wave is not None and bought:
+                exact = self._wave.sourcing_account_id(_source_site(buy_source), bought, raise_transient=True)
+                if exact:
+                    return exact
+            raise AgentFailure('needs_ai', '실구매 계정 ID 미확인 — 기입 중단', FailReason.VERIFY_MISMATCH)
         if (
             bought
             and (bought != (a.order.account or '') or not a.order.account_id or other_site)
@@ -356,8 +371,21 @@ class RecorderAgent(AgentBase):
                 check=detail_check(sourcing_no),
             )
         except AgentFailure as e:
+            if 'skydive_reviewed' in a.handoff:
+                raise AgentFailure('needs_ai', '상세 원가 확인 실패 — 재결제 금지', FailReason.VERIFY_MISMATCH) from e
             self.note('실제 원가', mask_text(f'상세를 못 읽어 견적 원가로 기록({e.reason[:80]})'))
             return
+        if 'skydive_reviewed' in a.handoff:
+            from samba_agent.agents.skydive_receipt import check_detail, require
+
+            if str(a.handoff.get('buy_source') or a.order.source) == 'MUSINSA':
+                require(detail.get('paid') == a.handoff.get('paid') and detail.get('source_order_no') == sourcing_no
+                        and str(detail.get('product_no')) == str(a.handoff.get('product_no'))
+                        and str(detail.get('qty')) == str(a.order.qty)
+                        and detail.get('status') in ('결제 완료', '상품 준비 중', '배송 준비 중'))
+                require(self.receipt_verifier._identity_check(a, detail) == ([], []))
+            else:
+                check_detail(a, self.receipt_verifier, detail, sourcing_no, self.note)
         # 주문 상세의 '적립금 사용'은 보유 적립금 + 적립금 선할인 합계다. 선할인은 결제액을 이미 깎고 구매 적립도
         # 사라지므로 원가에 다시 더하지 않는다(사용자 2026-09-25) — 결제 직전 주문서에서 읽은 보유 적립금 사용액을 쓴다
         box = a.handoff.get('points_used')
@@ -422,6 +450,8 @@ class RecorderAgent(AgentBase):
             raise AgentFailure('needs_ai', '네이버 실제 결제수단·적립 미확인 — 원가 확정 보류, 재결제 금지', FailReason.VERIFY_MISMATCH)
         detail = with_art_site_reward(detail, a.handoff)
         cost = actual_cost(detail)
+        if 'skydive_reviewed' in a.handoff and (cost is None or cost <= 0):
+            raise AgentFailure('needs_ai', '실제 원가 미확인 — 재결제 금지', FailReason.VERIFY_MISMATCH)
         if cost is None:
             self.note('실제 원가', '결제액을 못 읽어 견적 원가로 기록')
             return
@@ -486,6 +516,9 @@ class RecorderAgent(AgentBase):
         덮어쓰지 않고 사람에게 넘긴다.
         """
         sourcing_no = str(values.get('source_order_no') or '').strip()
+        strict = 'skydive_reviewed' in a.handoff
+        if strict and (not sourcing_no or not self.read_actual_cost):
+            raise AgentFailure('needs_ai', '영수증 번호 또는 실제 원가 검증 누락', FailReason.VERIFY_MISMATCH)
         from samba_agent.ops import rexmonde_bundle
 
         if rexmonde_bundle.is_rexmonde(str(a.handoff.get('buy_source') or a.order.source)):
@@ -505,12 +538,29 @@ class RecorderAgent(AgentBase):
             raise AgentFailure('needs_ai', '기입할 소싱주문번호가 없다', FailReason.UNKNOWN)
         if self.read_actual_cost:
             self._apply_actual_cost(a, values, sourcing_no)
+        if strict:
+            from samba_agent.agents.skydive_receipt import reconcile_ledger, require
+
+            reconcile_ledger(a.order, values)
         self.step('recorder: 삼바웨이브 기입')
         # 결제는 이미 끝났다 — 삼바웨이브가 재배포 중이면(502·시간 초과) 기입만 여러 번 다시 한다.
         # 예전엔 한 번 실패하면 bridge_down 으로 넘어가 5분 뒤 작업이 처음부터 다시 돌아 두 번 결제됐다
         # (실기 2026-11-16 20261113101940550:001 무신사 네파: 202611161036150002·202611161053560002 중복 결제)
         for _try in range(9):
             try:
+                if strict:
+                    account_id = self._bought_account_id(a)
+                    current = self._wave.get_order(a.order.wave_key)
+                    current_ref = current.to_order_ref()
+                    require(current_ref.wave_id == a.order.wave_id and current_ref.order_no == a.order.order_no)
+                    require(current_ref.product_url == a.order.product_url and current_ref.qty == a.order.qty
+                            and current_ref.option == a.order.option and current_ref.source == a.order.source)
+                    require(current.status == 'pending' and not current.source_inferred)
+                    if current.sourcing_order_number:
+                        # 응답 유실 뒤 같은 기록을 다시 쓰지 않고 아래에서 되읽은 값을 대조한다.
+                        saved = current
+                        break
+                    require(not current.cost)
                 if _order_type_value(a.expected.get('order_type')) == 'kkadaegi':
                     # 삼바에 사람이 넣은 배송비(>0)는 보존. 0/없음이면 a.expected 값(까대기 2,300원, 포이즌·당근·eBay 는 0)
                     current = self._wave.get_order(a.order.wave_key)  # type: ignore[union-attr]
@@ -527,7 +577,7 @@ class RecorderAgent(AgentBase):
                     shipping_fee=float(values.get('shipping_fee') or 0),
                     # 주문계정은 실제로 산 계정이다 — 주문에 미리 잡힌 계정과 다를 수 있다(실기: buyer05 주문을
                     # 플레이북대로 buyer01 으로 삼). 못 찾으면 주문이 들고 온 값
-                    sourcing_account_id=self._bought_account_id(a),
+                    sourcing_account_id=account_id if strict else self._bought_account_id(a),
                     # 간단메모는 정해진 한 줄(계정·수단·실결제·원가) — LLM 문장을 싣지 않는다.
                     # 도착예정일이 3일을 넘으면 그 줄을 하나 더 붙인다(사용자 2026-09-30)
                     notes=wave_notes(a, values) + (f'\n{memo}' if (memo := _arrival_memo(a, values)) else ''),
@@ -555,6 +605,13 @@ class RecorderAgent(AgentBase):
 
         # 응답이 돌려주는 필드만 대조한다 — 목록 모델에 없는 값(소싱주문번호 등)은 확인할 수 없다.
         # PUT 이 200 이면 저장은 된 것이고, 다른 번호가 있었다면 409 로 막혔다
+        if strict:
+            saved_ref = saved.to_order_ref()
+            require(saved_ref.wave_id == a.order.wave_id and saved_ref.order_no == a.order.order_no)
+            require(saved_ref.product_url == a.order.product_url and saved_ref.qty == a.order.qty
+                    and saved_ref.option == a.order.option and saved_ref.source == a.order.source)
+            require(saved.sourcing_order_number == sourcing_no and saved.sourcing_account_id == account_id)
+            require(saved.cost == values['real_price'] and saved.shipping_fee == values['shipping_fee'])
         checked = wave_fields(saved)
         diffs = [
             f
@@ -574,15 +631,20 @@ class RecorderAgent(AgentBase):
             else '삼바웨이브 응답에 대조할 필드가 없다 — 기입 자체는 200 으로 확인',
         )
         # 교차 검증 장부 — 이 뒤로 삼바웨이브 값이 바뀌면(외부 덮어쓰기) 주기 점검이 잡는다
-        note_recorded(
-            a.order.order_no,
-            sourcing_no,
-            float(values.get('real_price') or 0),
-            float(values.get('shipping_fee') or 0),
-            str(a.handoff.get('account') or a.order.account or ''),
-            _source_site(str(a.handoff.get('buy_source') or a.order.source)),
-            wave_id=a.order.wave_id or '',
-        )
+        if strict:
+            bought_at = str(a.handoff.get('buy_source') or a.order.source)
+            reconcile_ledger(a.order, values, save=True,
+                             site=bought_at if _source_site(bought_at) != _source_site(str(a.order.source)) else None)
+        else:
+            note_recorded(
+                a.order.order_no,
+                sourcing_no,
+                float(values.get('real_price') or 0),
+                float(values.get('shipping_fee') or 0),
+                str(a.handoff.get('account') or a.order.account or ''),
+                _source_site(str(a.handoff.get('buy_source') or a.order.source)),
+                wave_id=a.order.wave_id or '',
+            )
         if self.mark_status:
             self._mark_waiting_ship(a, sourcing_no)
             # 이행이 끝난 뒤 판매가를 갱신한다(사용자 2026-09-25: 주문 이행 후 업데이트)

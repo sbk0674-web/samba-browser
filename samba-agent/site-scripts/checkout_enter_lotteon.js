@@ -10,8 +10,7 @@ if(ot.length>1&&!(await good())){for(let t of ot){await tabs.switch(t.id);await 
 let url=await page.url();
 if(!/orderSheet/.test(url))return F('no sheet');
 for(let i=0;i<6&&!/결제수단/.test((await GQ('결제수단')));i++){
-let c=await IO('계속하기');if(c<0)break;await PC(c);await S(2500);
-}
+let c=await IO('계속하기');if(c<0)break;await PC(c);await S(2500)}
 if(!/^(카카오페이|간편결제)$/.test(card)){let fu=await IO('전액사용');if(fu>=0){await PC(fu);await S(2500)}}
 let method=null;
 let mc=CC.find(c=>c.includes(card)||(card&&card.length>0&&c.replace('카드','').includes(card)));
@@ -20,9 +19,7 @@ await CT('신용카드');
 await S(600);
 let sel=await IO('카드를 선택해 주세요.');
 if(sel<0)return F('no card');
-await PC(sel);
-await S(600);
-await CT(mc);
+await PC(sel);await S(600);await CT(mc);
 method=mc;
 } else {
 let mp=SP.find(p=>p.includes(card)||(card&&card.length>0&&p.includes(card)));
@@ -87,7 +84,7 @@ try{let ra=(await GL('받는 분 주소로 보내기')).find(l=>/^\[\d+\] radio 
 if(ra&&!ON(ra)){await PC(PI(ra.slice(1)));await S(1500)}}catch(e){}
 if(args.gift&&!ON(((await GQ('받는 분 주소로 보내기')).match(/radio "받는 분 주소로[^\n]*/)||[''])[0]))return F('선물 주문서 아님');
 if(args.amount){let m=(await AT()).replace(/\s+/g,' ').match(/총 결제금액.{0,200}?총 ?\d+ ?건 ?([\d,]+)/);if(m&&+m[1].replace(/,/g,'')>args.amount+10)return F('결제액>견적')}let payId=await IO('결제하기');
-if(payId<0)return{ok:false,error:'결제하기?',method};
+if(payId<0)return{ok:0,error:'결제하기?',method};
 let K0=new Map((await TL()).map(t=>[t.id,t.url||''])),NV=async()=>/네이버/.test(method)?!/orderSheet/.test(await page.url())||(await TL()).some(t=>t.kind=='popup'&&/naver/.test(t.url)):/카카오/.test(method)&&(await TL()).some(t=>/kakaopay/.test(t.url)&&!/kakaopay/.test(K0.get(t.id)||''));
 await PC(payId);
 let LP=/dialog "L\.PAY 비밀번호/,DN=/order\/complete/,nv=0;for(let k=0;k<4;k++){
@@ -99,9 +96,9 @@ if(!h){let b=await Z('닫기',/button "닫기"/);if(b.length){await PC(Math.max(
 if(/OVERLAY: "[^"]*할인 결제수단으로만/.test(T)){let b=await Z('적용하기',/button "적용하기"/);if(b.length){await PC(Math.max(...b));await S(2500);h=1}}
 if(/OVERLAY: "혜택이 변경/.test(T)){await S(2500);continue}
 if(!h)break;
-let a=await IO('결제하기');if(a<0)break;await PC(a)}
-await S(3000);
-if(/OVERLAY: "[^"]*주문할인혜택/.test((await AT())))return{ok:false,error:'할인창',method};
+if(args.noRetry)break;let a=await IO('결제하기');if(a<0)break;await PC(a)}
+await S(3e3);
+if(/OVERLAY: "[^"]*주문할인혜택/.test(await AT()))return{ok:false,error:'할인창',method};
 if(/네이버페이/.test(method))return{ok:false,naver_card_required:true,error:'네이버 카드검증',method,receipt};
 try{let T=(await AT());if(/^URL: [^\n]*orderSheet/.test(T)){let m=T.match(/사업자등록번호[^\n]{0,25}입력해 ?주세요/);if(m)after='주문서 막힘:'+m[0];
 }}catch(e){}

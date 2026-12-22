@@ -157,6 +157,7 @@ class Intake:
         on_unfulfillable: Callable[[str, str], str | None] | None = None,
         cancel_confirmed: Callable[[str, str], bool] | None = None,
         on_unlinked: Callable[[str, str | None], str | None] | None = None,
+        allow_unlinked_cancel: bool = True,
     ) -> None:
         self._wave = wave
         self._queue = queue
@@ -165,6 +166,7 @@ class Intake:
         self._post_line = post_line
         self._days = days
         self._requester = requester
+        self._allow_unlinked_cancel = allow_unlinked_cancel
         # 한 바퀴에 새로 접수하는 상한 — 첫 기동 때 수십 건이 슬랙에 한꺼번에 쏟아지지 않게
         self._max_new = max_new
         # 수집 범위 — 비어 있으면 전부. 소싱처 id(대문자)로 비교한다
@@ -222,7 +224,7 @@ class Intake:
                 skipped_live += 1
                 continue
             self._ask_lookup(wave_order)
-            if self._cancel_unlinked(wave_order):
+            if self._allow_unlinked_cancel and self._cancel_unlinked(wave_order):
                 continue
             if wave_order.inferred_product_prefix and not (wave_order.source_site or '').strip():
                 # 상품명이 잘려 소싱처를 추정 못 한 주문 — 접두어 연결만 한 번 부탁하고 접수하지 않는다
@@ -302,7 +304,12 @@ class Intake:
                 detail = self._wave.get_order(job.key)
             except WaveError:
                 continue
-            if detail.to_order_ref().wave_key != job.key or not self._in_scope(detail) or rb.ineligible(detail):
+            if detail.to_order_ref().wave_key != job.key or not self._in_scope(detail):
+                continue
+            if detail.status == 'cancelling':
+                self._queue.settle_rexmonde_wait(self._queue.path, job.id, detail)
+                continue
+            if rb.ineligible(detail):
                 continue
             rb.intake_waiting(job, self._queue, self._post_new, now=now)
 

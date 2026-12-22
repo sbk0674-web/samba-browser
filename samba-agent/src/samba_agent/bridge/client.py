@@ -107,10 +107,13 @@ class BridgeClient:
         busy_wait_s: float = DEFAULT_BUSY_WAIT_S,
         client: httpx.Client | None = None,
         lane: str | None = None,
+        window: int | None = None,
     ) -> None:
         self._url = url.rstrip('/')
         # 레인(X-Samba-Lane) — 레인이 다르면 앱이 동시에 받는다(계정 동시 비교)
         self._lane = lane
+        # 창 번호(X-Samba-Window) — 없으면 기본 창. Skydive 가 주문서를 만든 창에서 그대로 결제할 때 쓴다
+        self._window = window
         self._token = token
         self._allowed = tuple(allowed)
         self._timeout_s = timeout_s
@@ -129,7 +132,14 @@ class BridgeClient:
             busy_wait_s=self._busy_wait_s,
             client=self._client,
             lane=self._lane,
+            window=self._window,
         )
+
+    def with_window(self, window: int | None) -> 'BridgeClient':
+        """같은 레인·허용 목록으로 창만 바꾼 사본."""
+        copy = self.scoped(self._allowed)
+        copy._window = window
+        return copy
 
     def with_lane(self, lane: str | None) -> 'BridgeClient':
         """같은 허용 목록으로 레인만 바꾼 사본. 만든 레인 이름은 등록부에 남긴다(탭 정리가 소유 레인으로 본다)."""
@@ -144,6 +154,7 @@ class BridgeClient:
             busy_wait_s=self._busy_wait_s,
             client=self._client,
             lane=lane,
+            window=self._window,
         )
 
     def supports_lanes(self) -> bool:
@@ -244,6 +255,8 @@ class BridgeClient:
         headers = {'X-Samba-Token': self._token, 'content-type': 'application/json'}
         if self._lane:
             headers['X-Samba-Lane'] = self._lane
+        if self._window is not None:
+            headers['X-Samba-Window'] = str(self._window)
         return headers
 
     @staticmethod

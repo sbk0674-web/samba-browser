@@ -670,6 +670,24 @@ def test_old_waiter_outside_pending_window_rechecked(tmp_path):
     assert q.get_by_id(job.id).state == 'done'
 
 
+def test_cancelled_stock_leaves_only_matching_unpaid_waiter(tmp_path):
+    q, job = _waiting_job(tmp_path, 31)
+    wave = FakeWave([row(1, TEKTON, 'SIZE 10', status='cancelling', action_tag='no_stock')])
+    detail = wave.get_order(job.key)
+    settle = JobQueue.settle_rexmonde_wait
+    for change in ({'id': 'ord_wrong'}, {'order_number': 'R2'}, {'status': 'cancel_requested'},
+                   {'action_tag': 'no_price'}, {'cost': 12000}, {'sourcing_order_number': 'existing'}):
+        assert not settle(q.path, job.id, detail.model_copy(update=change))
+    assert settle(q.path, job.id, detail)
+    assert not settle(q.path, job.id, detail)
+    assert q.get_by_id(job.id).state == 'cancelled'
+    assert not q.wake_rexmonde(job)
+    q2, job2 = _waiting_job(tmp_path / 'locked', 31)
+    q2._db.execute("INSERT INTO pay_attempts (order_no,at) VALUES ('R1','now')")
+    assert not settle(q2.path, job2.id, detail)
+    assert q2.get_by_id(job2.id).state == 'waiting'
+
+
 def test_local_skydive_target_cannot_fall_through_on_dry_run(reg, monkeypatch):
     wave = bundle_wave()
     ag, calls = make_buyer(reg, wave, {})
@@ -677,3 +695,107 @@ def test_local_skydive_target_cannot_fall_through_on_dry_run(reg, monkeypatch):
     result = ag._buy(assign(reg, wave, 'ord_1'))
     assert result.status == 'needs_ai' and 'Skydive' in result.reason
     assert not calls and not wave.recorded
+
+
+def test_main_skydive_cannot_fall_through_without_single_order_override(reg, monkeypatch):
+    from samba_agent.agents import skydive_enuri
+
+    wave = bundle_wave()
+    ag, calls = make_buyer(reg, wave, {})
+    ag.skydive_required = True
+    monkeypatch.delenv('SAMBA_SKYDIVE_ENURI_ORDER', raising=False)
+    seen = []
+
+    def review(buyer, assignment, model):
+        seen.append(assignment.order.wave_id)
+        return 'review-only'
+
+    monkeypatch.setattr(skydive_enuri, 'review', review)
+    a = assign(reg, wave, 'ord_1').model_copy(update={'dry_run': False})
+    # 2026-12-22 사장님 지시: Skydive 방식으로만 주문한다 — 살 차례가 된 묶음은 Skydive 비교로만 넘어간다
+    from samba_agent.agents import skydive_bundle
+
+    ag._buy_without_skydive = lambda *_: pytest.fail('예전 구매 경로 금지')
+    ag._rexmonde_bundle_buy = lambda *_: pytest.fail('Skydive 없이 묶음 구매 금지')
+    bundles = []
+    monkeypatch.setattr(skydive_bundle, 'buy_bundle', lambda buyer, a_, members, account: bundles.append([m.key for m in members]) or 'bundle')
+    assert ag._buy(a) == 'bundle' and [sorted(b) for b in bundles] == [['ord_1', 'ord_2']] and not seen
+    # 한 주문 지정 시험은 Skydive 만 — 기존 경로로 새지 않는다
+    monkeypatch.setenv('SAMBA_SKYDIVE_ENURI_ORDER', 'ord_1')
+    assert ag._buy(a) == 'review-only'
+    monkeypatch.setenv('SAMBA_SKYDIVE_ENURI_ORDER', 'ord_wrong')
+    assert ag._buy(a).status == 'needs_ai'
+    assert seen == ['ord_1']
+    assert {n for n, _ in calls} == {'rexmonde_price_read'} and not wave.recorded and not wave.cancelled
+
+
+@pytest.mark.parametrize('case', ['ok', 'trigger_held', 'other_held', 'dear', 'other_account'])
+def test_skydive_bundle_buys_only_when_every_order_is_approved(reg, monkeypatch, case):
+    from contextlib import contextmanager
+
+    from samba_agent.agents import skydive_bundle, skydive_enuri
+    from samba_agent.agents.contracts import AgentResult
+
+    wave = bundle_wave()
+    for r in wave.rows.values():
+        r['cost'] = None  # 안 산 주문은 원가 칸이 비어 있다(실기 2026-12-22)
+    ag, calls = make_buyer(reg, wave, {
+        'rexmonde_bundle_cart:cart': CART, 'rexmonde_basket_check': basket(), 'rexmonde_bundle_cart:read': form(ITEMS, 174080)})
+    ag.skydive_required = True
+    a = assign(reg, wave, 'ord_2').model_copy(update={'dry_run': False})
+    compared, kept = [], []
+
+    def review(buyer, one, model, *, trigger=None):
+        key = one.order.wave_key
+        compared.append(key)
+        assert trigger.wave_key == 'ord_2' and model == ''
+        if (case, key) in (('trigger_held', 'ord_2'), ('other_held', 'ord_1')):
+            return AgentResult(status='needs_ai', reason='Skydive HOLD', fail_reason=FailReason.VERIFY_MISMATCH)
+        seen = {'ord_1': 94080, 'ord_2': 80000}[key] - (1 if case == 'dear' else 0)
+        return AgentResult(status='ok', reason='ok', payload={
+            'account': 'second' if case == 'other_account' else 'rexmode', 'seen': seen, 'skydive_request_id': key[-1] * 32, 'skydive': {'id': key}})
+
+    @contextmanager
+    def lane(buyer, rid):
+        assert rid == '2' * 32
+        yield kept
+
+    monkeypatch.setattr(skydive_enuri, 'review', review)
+    monkeypatch.setattr(skydive_enuri, '_checkout_tabs', lane)
+    carts = lambda: [n for n, _ in calls if n == 'rexmonde_bundle_cart']  # noqa: E731
+    if case == 'ok':
+        got = ag._buy(a)
+        assert got.status == 'ok' and got.payload['skydive_request_id'] == '2' * 32 and got.payload['skydive_reviewed'] is True
+        assert compared == ['ord_2', 'ord_1'] and kept == [got.payload['order_tab']]
+        assert ag.skydive_choice[:4] == ('2' * 32, 'ord_2', 'rexmode', 174080) and ag.skydive_bundle == {'ord_1', 'ord_2'}
+        # 결제 직전 — 묶음의 다른 주문이 그새 팔리거나 취소되면 결제하지 않는다
+        skydive_bundle.check_members(ag, a.order, got.payload)
+        with pytest.raises(ValueError):
+            skydive_bundle.check_members(ag, a.order, got.payload)  # 승인은 한 번만 쓴다
+        ag.skydive_bundle = frozenset({'ord_1', 'ord_2'})
+        wave.rows['ord_1']['sourcing_order_number'] = '1342090623'
+        with pytest.raises(ValueError):
+            skydive_bundle.check_members(ag, a.order, got.payload)
+        return
+    if case in ('trigger_held', 'other_account'):
+        got = ag._buy(a)
+        assert got.status == 'needs_ai' and compared == ['ord_2'] and not carts()
+    else:
+        with pytest.raises(AgentFailure, match='150,000원' if case == 'other_held' else '비쌈'):
+            ag._buy(a)
+        assert bool(carts()) is (case == 'dear') and not kept
+        posted = []
+        rb.flush_alerts(posted.append)
+        assert posted
+    assert getattr(ag, 'skydive_choice', None) is None and not wave.cancelled and not wave.recorded
+
+
+def test_main_skydive_keeps_small_bundle_waiting(reg, monkeypatch):
+    """합계가 150,000원이 안 되면 '멈춤'으로 떨어지지 않고 다음 날로 넘어간다(2026-12-22 8906·8918)."""
+    monkeypatch.delenv('SAMBA_SKYDIVE_ENURI_ORDER', raising=False)
+    wave = FakeWave([row(1, TEKTON, 'SIZE 10')])
+    ag, _ = make_buyer(reg, wave, {})
+    ag.skydive_required = True
+    with pytest.raises(AgentFailure, match='이월') as waited:
+        ag._buy(assign(reg, wave, 'ord_1').model_copy(update={'dry_run': False}))
+    assert waited.value.fail_reason is FailReason.REXMONDE_WAIT

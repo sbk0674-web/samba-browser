@@ -123,13 +123,16 @@ class JobQueue:
 
     def __init__(self, path: Path) -> None:
         self.allowed_job_ids: frozenset[int] | None = None
+        # 로컬 단건 실행기는 정상 재시도도 같은 작업만 집는다. 사무실 제한과 함께 적용한다.
+        self.target_job_id: int | None = None
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         # 여러 연결이 동시에 BEGIN IMMEDIATE 로 부딪히면 즉시 실패하지 않고
         # 앞선 트랜잭션이 끝날 때까지 기다린다
-        self._db.execute('PRAGMA busy_timeout=5000')
+        # 5초면 밖에서 장부를 읽는 동안 결과 기록이 실패해 작업이 running 으로 남았다(실기 2026-12-22 8977)
+        self._db.execute('PRAGMA busy_timeout=30000')
         self._migrate_legacy()
         self._db.executescript(_SCHEMA)
         self._db.execute(pay_guard.SCHEMA_SQL)  # 결제 시도 기록 표(중복 결제 구조 방지)
@@ -285,6 +288,9 @@ class JobQueue:
                     return None
                 scope_args = tuple(self.allowed_job_ids)
                 scope_sql = 'AND attempts=0 AND id IN (' + ','.join('?' for _ in scope_args) + ') '
+            if self.target_job_id is not None:
+                scope_sql += 'AND id=? '
+                scope_args += (self.target_job_id,)
             # 먼저 살 날짜(사용자 2026-11-16 "16일부터 다 구매하고 예전 거") — 폴더의 queue_priority.json
             # {"since": "2026-11-15T15:00:00+00:00"} 이 있으면 그 시각 이후에 받은 주문을 먼저, 그 안에서는 오래된 순.
             # 파일이 없거나 읽지 못하면 예전처럼 가장 오래된 주문부터
@@ -362,6 +368,54 @@ class JobQueue:
             'UPDATE jobs SET harness_version=?, updated_at=? WHERE id=?',
             (version, _now(), job_id),
         )
+
+    def resume_unsubmitted_comparison(self, job_id: int, order, request_ids: tuple[str, ...]) -> Job:
+        """로컬 단건 요청 전용. 모든 실행이 수신 준비 전에 종료됐을 때만 이어간다."""
+        return self._resume_comparison(job_id, order, request_ids, None)
+
+    def review_rejected_response(self, job_id: int, order, request_ids: tuple[str, ...],
+                                 rejected_id: str) -> Job:
+        """관리자가 직접 지정한 수신 거부 건에 한정한다. 자동 재시도에서는 호출하지 않는다."""
+        if not rejected_id or rejected_id in request_ids:
+            raise ValueError('재판단 대상 누락')
+        return self._resume_comparison(job_id, order, request_ids, rejected_id)
+
+    def _resume_comparison(self, job_id, order, request_ids, rejected_id):
+        import hashlib
+
+        from samba_agent.agents.skydive_enuri import _before_receiver_ready, _rejected_response
+
+        if (self.target_job_id != job_id or self.allowed_job_ids is not None or not order.wave_id
+                or len(request_ids) not in (2, 3) or len(set(request_ids)) != len(request_ids)
+                or not self.path.samefile(pay_guard.DEFAULT_DB)):
+            raise ValueError('비교 재개 범위 불일치')
+        root = Path.home() / 'workspace' / '_작업중' / 'Samba-Skydive'
+        key = hashlib.sha256(order.wave_key.encode()).hexdigest()
+        reservation = self.path.parent / '.skydive-once' / key
+        with self._immediate():
+            if self._db.execute(
+                'SELECT 1 FROM pay_attempts WHERE order_no=? OR wave_id=?',
+                (order.order_no, order.wave_id),
+            ).fetchone() or self._db.execute("SELECT 1 FROM jobs WHERE state='running'").fetchone():
+                raise ValueError('기존 시도 또는 실행 중 작업')
+            expected = len(request_ids) + int(rejected_id is not None)
+            if len(list(reservation.parent.glob(key + '*'))) != expected:
+                raise ValueError('다른 예약 존재')
+            for request_id in request_ids:
+                reservation = _before_receiver_ready(root, reservation, request_id)
+            if rejected_id is not None:
+                reservation = _rejected_response(root, reservation, rejected_id)
+            if reservation.exists():
+                raise ValueError('이미 재개된 비교')
+            updated = self._db.execute(
+                "UPDATE jobs SET state='queued', attempts=attempts+1, updated_at=? "
+                "WHERE id=? AND order_no=? AND wave_id=? AND requester='intake' "
+                "AND state='needs_ai' AND attempts=? AND step IS NULL AND options='{}'",
+                (_now(), job_id, order.order_no, order.wave_id, expected - 1),
+            )
+            if updated.rowcount != 1:
+                raise ValueError('비교 이력 불일치')
+            return self._job(self._by_id(job_id))
 
     def retry(self, job_id: int) -> Job:
         """`이어서` — 실패·사람 넘김 건을 다시 큐에 넣는다. 상한을 넘으면 거부한다."""
@@ -504,6 +558,25 @@ class JobQueue:
             "SELECT * FROM jobs WHERE state='waiting' AND error='rexmonde_wait' ORDER BY id"
         ).fetchall()
         return [self._job(r) for r in rows]
+
+    @staticmethod
+    def settle_rexmonde_wait(path: Path, job_id: int, detail) -> bool:
+        """웨이브에서 품절 취소중인 미결제 행만 묶음 대기에서 제외한다. 실행기 복구는 하지 않는다."""
+        if not (
+            detail.id and detail.order_number and detail.source_site == 'REXMONDE'
+            and detail.status == 'cancelling' and 'no_stock' in detail.flags
+            and 'no_price' not in detail.flags and not detail.sourcing_order_number and not detail.cost
+        ):
+            return False
+        uri = path.resolve(strict=True).as_uri() + '?mode=rw'
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db, db:
+            return db.execute(
+                "UPDATE jobs SET state='cancelled', error='no_stock', updated_at=? "
+                "WHERE id=? AND wave_id=? AND order_no=? AND state='waiting' AND error='rexmonde_wait' "
+                "AND attempts=0 AND step IS NULL AND assignee_agent IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM pay_attempts p WHERE p.wave_id=jobs.wave_id OR p.order_no=jobs.order_no)",
+                (_now(), job_id, detail.id, detail.order_number),
+            ).rowcount == 1
 
     def wake_rexmonde(self, job: Job) -> bool:
         """읽은 뒤 상태가 바뀐 주문은 되살리지 않는다."""

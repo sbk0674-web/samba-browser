@@ -20,6 +20,7 @@ namespace SkydiveBridge
         }
 
         internal bool Visible() { return Desktop.StillVisible(window,pid); }
+        internal bool InScope() { return Desktop.InScope(pid); }
 
         internal sealed class View
         {
@@ -38,7 +39,8 @@ namespace SkydiveBridge
             {
                 if (Voice) return "voice_active";
                 if (Stop != null) return "busy";
-                if (SavedDraft || Send != null) return "draft_present";
+                if (SavedDraft || (Send != null && (Editor == null || Send.CurrentIsEnabled != 0)))
+                    return "draft_present";
                 if (Editor != null) return String.IsNullOrEmpty(Value().CurrentValue) ? "ready" : "draft_present";
                 return Rest != null ? "collapsed" : "controls_unavailable";
             }
@@ -75,13 +77,14 @@ namespace SkydiveBridge
             return v;
         }
 
-        void Invoke(IUIAutomationElement button)
+        void Invoke(IUIAutomationElement button, bool stopping=false)
         {
             Desktop.CheckWindow(window, pid);
             if (button.CurrentProcessId != pid || button.CurrentIsEnabled == 0 || button.CurrentIsOffscreen != 0)
                 throw new BridgeError("button_unavailable");
             var action = button.GetCurrentPattern(10000) as IUIAutomationInvokePattern;
             if (action == null) throw new BridgeError("button_not_invokable");
+            if (!stopping) Desktop.BeforeInput(pid);
             action.Invoke();
         }
 
@@ -106,6 +109,8 @@ namespace SkydiveBridge
         // immediately before the single key pair. Do not retry an uncertain send.
         void Enter(View view, string message, WaitHandle cancel, Result report)
         {
+            // Guard just the global Enter key injection, not the entire order.
+            uint checkedAt = Desktop.InputTick();
             var info = new GuiThreadInfo { Size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
             if (view.Editor.CurrentHasKeyboardFocus == 0 || view.Editor.CurrentIsOffscreen != 0
                 || view.Editor.CurrentIsEnabled == 0 || view.SavedDraft)
@@ -121,15 +126,18 @@ namespace SkydiveBridge
             if (cancel.WaitOne(0)) throw new BridgeError("cancelled_before_send");
             if (Desktop.GetForegroundWindow() != window) throw new BridgeError("focus_denied");
             Trial.CheckExpiry();
+            Desktop.BeforeInput(pid);
             report.attempted = true;
-            Desktop.PressEnter(window);
+            Desktop.PressEnter(window, checkedAt);
         }
 
         internal void Submit(string message, WaitHandle cancel, Result report)
         {
             if (cancel.WaitOne(0)) throw new BridgeError("cancelled");
+            if (!InScope()) throw new BridgeError("desktop_changed");
             var view = Read();
             string state = view.State();
+            // UIA targets only the verified native composer. Never activate a window.
             if (state == "collapsed")
             {
                 Invoke(view.Rest);
@@ -142,34 +150,70 @@ namespace SkydiveBridge
                 } while ((state == "collapsed" || state == "controls_unavailable") && clock.ElapsedMilliseconds < 2500);
             }
             var settle=Stopwatch.StartNew();
-            int empty=0;
+            int empty=0, collapsed=0;
+            const int StableSamples=4;
+            bool reopened=false;
+            bool focused=false, sawDraft=false;
             IUIAutomationElement editor=null;
             while(settle.ElapsedMilliseconds<14000) {
-                if(cancel.WaitOne(155)) throw new BridgeError("cancelled_before_send");
+                if(cancel.WaitOne(100)) throw new BridgeError("cancelled_before_send");
+                if(!InScope()) throw new BridgeError("desktop_changed");
                 view=Read();
                 if(view.Voice || view.Stop!=null) throw new BridgeError("session_changed");
-                if(view.SavedDraft) throw new BridgeError("saved_draft");
-                if(view.Editor!=null && !String.IsNullOrEmpty(view.Value().CurrentValue))
-                    throw new BridgeError("nonempty_draft");
-                if(view.State()!="ready") { empty=0; editor=null; continue; }
-                if(editor==null || ui.CompareElements(view.Editor,editor)==0) {
-                    editor=view.Editor;
-                    empty=0;
-                    if(SupportsEnter(editor) && Desktop.GetForegroundWindow()!=window) Desktop.Activate(window,pid);
-                    if(editor.CurrentIsKeyboardFocusable!=0) editor.SetFocus();
+                string current=view.State();
+                // Windows may collapse the composer as the app finishes launching.
+                // Only re-open a stable empty Rest view, before touching any text.
+                if(current=="collapsed" && view.Editor==null && view.Send==null &&
+                   !sawDraft && !reopened && !report.attempted && !report.submitted) {
+                    if(++collapsed>=6) {
+                        Trial.CheckExpiry();
+                        reopened=true;
+                        var rest=Read();
+                        if(rest.State()=="collapsed" && rest.Editor==null && rest.Send==null)
+                            Invoke(rest.Rest);
+                    }
+                } else collapsed=0;
+                if(current!="ready") {
+                    if(current=="draft_present") sawDraft=true;
+                    empty=0; editor=null; focused=false;
                     continue;
                 }
-                if(++empty>=10)break;
+                if(editor==null || ui.CompareElements(view.Editor,editor)==0) {
+                    editor=view.Editor;
+                    empty=0; focused=false;
+                    continue;
+                }
+                if(++empty<StableSamples)continue;
+                if(!focused) {
+                    Desktop.BeforeInput(pid);
+                    if(Desktop.GetForegroundWindow()==window && editor.CurrentIsKeyboardFocusable!=0) editor.SetFocus();
+                    empty=0; focused=true;
+                    continue;
+                }
+                break;
             }
-            if(empty<10 || editor==null) throw new BridgeError("not_ready");
+            if(!focused || empty<StableSamples || editor==null) {
+                if (view.SavedDraft) throw new BridgeError("saved_draft_visible");
+                if (view.Editor!=null && !String.IsNullOrEmpty(view.Value().CurrentValue))
+                    throw new BridgeError("editor_not_empty");
+                if (view.Send!=null && view.Send.CurrentIsEnabled!=0)
+                    throw new BridgeError("send_already_enabled");
+                throw new BridgeError(sawDraft ? "unstable_editor" : "not_ready");
+            }
+            view=Read();
+            if(view.State()!="ready" || view.Editor==null || ui.CompareElements(editor,view.Editor)==0
+                || view.Editor.CurrentProcessId!=pid || view.Editor.CurrentIsEnabled==0 || view.Editor.CurrentIsOffscreen!=0)
+                throw new BridgeError("focus_denied");
             var value=view.Value();
             if(!String.IsNullOrEmpty(value.CurrentValue)) throw new BridgeError("draft_present");
             Trial.CheckExpiry();
+            Desktop.BeforeInput(pid);
             value.SetValue(message);
             var timer = Stopwatch.StartNew();
             do
             {
                 if (cancel.WaitOne(80)) throw new BridgeError("cancelled_before_send");
+                if (!InScope()) throw new BridgeError("desktop_changed");
                 view = Read();
                 if (view.Voice || view.Stop != null) throw new BridgeError("session_changed");
                 if (view.Editor==null) throw new BridgeError("editor_gone");
@@ -185,6 +229,7 @@ namespace SkydiveBridge
                 {
                     if (timer.ElapsedMilliseconds < 400 || !SupportsEnter(editor)) continue;
                     Desktop.Verify(pid);
+                    if(Desktop.GetForegroundWindow()!=window) throw new BridgeError("native_send_unavailable");
                     Enter(view, message, cancel, report);
                     report.submitted = true;
                     return;
@@ -208,7 +253,7 @@ namespace SkydiveBridge
             Desktop.Verify(pid);
             var v = Read();
             if (v.Stop == null || v.Voice) return false;
-            Invoke(v.Stop);
+            Invoke(v.Stop, stopping:true);
             return true;
         }
     }

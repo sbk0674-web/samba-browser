@@ -13,6 +13,8 @@ from samba_agent.supervisor.state import RunState
 
 # 구매 결과에서 다음 단계가 일하는 데 필요한 값 — 대조용이 아니라 인계용이다
 BUYER_HANDOFF_FIELDS = (
+    'skydive_reviewed',
+    'skydive_request_id',
     # Verifier must use the buyer's actual shipping kind, just as Recorder does.
     'order_type',
     'card',
@@ -75,7 +77,8 @@ def _handoff(state: RunState, agent: str = '') -> dict[str, object]:
     for name, r in state.get('results', {}).items():
         if name.startswith('buyer.'):
             out.update({f: r.payload.get(f) for f in BUYER_HANDOFF_FIELDS})
-            if agent == 'verifier':
+            # 기록 단계도 Skydive 영수증 대조에서 같은 주소 검사를 한다(실기 2026-12-22 8973 롯데온: 맞는 주소인데 기록이 막혔다)
+            if agent in ('verifier', 'recorder'):
                 # 구매가 확정한 도로명 열쇠 — 결제 뒤 주문내역이 도로명이면 지번 고객 주소와 같은 곳인지 본다.
                 # 결제 단계에는 넘기지 않는다(지번 열쇠를 도로명 주문서와 맞대 잘못 멈출 수 있다). 실기 2026-12-07 762033167171603
                 out.update({f: r.payload.get(f) for f in VERIFIER_ONLY_HANDOFF_FIELDS})

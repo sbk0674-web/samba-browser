@@ -362,6 +362,7 @@ class WaveOrder(BaseModel):
             order_no=self.order_number,
             # 행 id — 같은 상품주문번호의 다른 행(다른 사이즈)과 구분해 조회·기입한다
             wave_id=(self.id or '').strip() or None,
+            wave_status=(self.status or '').strip().lower(),
             source=self.source_site or '',
             seller=seller,
             sku=sku,
@@ -734,6 +735,16 @@ class WaveClient:
         """29CM 쿠키 한 줄을 서버에 보낸다. 로그인 안 되는 쿠키면 서버가 422(WaveError.status)."""
         body = self._request('POST', '/29cm/cookie', json={'cookie': cookie})
         return body if isinstance(body, dict) else {}
+
+    def has_order_memo(self, wave_id: str, order_no: str, line: str) -> bool:
+        """행과 상품주문번호를 함께 확인하고 다른 메모 본문은 반환하지 않는다."""
+        if not wave_id or not order_no or not line:
+            return False
+        body = self._request('GET', f'/orders/{wave_id}')
+        return (
+            body.get('id') == wave_id and body.get('order_number') == order_no
+            and (body.get('notes') or '').count(line) == 1
+        )
 
     def add_memo(self, order_no: str, line: str) -> bool:
         """주문 메모에 한 줄을 덧붙인다(상태·소싱 값은 그대로). 새로 붙였으면 True, 이미 같은 줄이 있으면 False.
