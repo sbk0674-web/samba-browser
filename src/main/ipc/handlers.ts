@@ -27,7 +27,13 @@ import {
 } from 'electron'
 import { join } from 'node:path'
 import { mkdirSync, readdirSync, writeFileSync } from 'node:fs'
-import { profileNames } from '../../shared/profiles'
+import {
+  profileDirsOf,
+  profileNames,
+  sameProfile,
+  type ProfileDeleteResult
+} from '../../shared/profiles'
+import { DeletedProfiles } from '../browser/deleted-profiles'
 import { PHONE_SYNC_KEYS, PhoneRegistrySync } from '../phone/registry-sync'
 import { declareKeymasterBaseline } from '../sync/authority'
 import * as os from 'node:os'
@@ -618,13 +624,21 @@ export function registerIpc(
     vault.dispose()
   })
 
+  const dirPrefix = (): string => workspace.partitionPrefix().replace(/^persist:/, '')
+  const deletedProfiles = new DeletedProfiles(app.getPath('userData'), (p) => shell.trashItem(p))
+
   // 팝업(결제창·주소 검색창)까지 함께 돌려준다 — 사이드바가 "팝업" 배지로 보여 준다
   handleFromRendererWin(IPC.tabList, (w) => w.tabs.listAll())
   handleFromRendererWin(
     IPC.tabCreate,
-    (w, o: { url?: string; profile?: string; mobile?: boolean }) =>
+    (w, o: { url?: string; profile?: string; mobile?: boolean }) => {
+      // 지우기로 한 프로필을 사람이 다시 열면 다음 시작 때 지우지 않는다
+      if (o.profile) {
+        deletedProfiles.restore(profileDirsOf(deletedProfiles.pending(), dirPrefix(), o.profile))
+      }
       // 화면에서 사람이 연 탭 — 바깥 자동화가 닫지 못하게 표시한다
-      w.tabs.create({ ...o, user: true })
+      return w.tabs.create({ ...o, user: true })
+    }
   )
   // 팝업 id 로도 닫기·전환이 되게 대상(탭+팝업) 경로로 보낸다
   handleFromRendererWin(IPC.tabClose, (w, id: string) => w.tabs.closeTarget(id))
@@ -651,24 +665,43 @@ export function registerIpc(
     windows.create({ openTab: true })
   })
   // 프로필 메뉴용 목록 — 이 작업공간에서 한 번이라도 쓴 프로필(세션 폴더)과 지금 열린 탭의 프로필
-  handleFromRenderer(IPC.profileList, () => {
-    const dirPrefix = workspace.partitionPrefix().replace(/^persist:/, '')
-    let dirs: string[] = []
+  const partitionDirs = (): string[] => {
     try {
-      dirs = readdirSync(join(app.getPath('userData'), 'Partitions'), { withFileTypes: true })
+      return readdirSync(join(app.getPath('userData'), 'Partitions'), { withFileTypes: true })
         .filter((d) => d.isDirectory())
         .map((d) => d.name)
     } catch {
       // 아직 프로필 탭을 연 적이 없으면 폴더가 없다
+      return []
     }
+  }
+  const listProfiles = (): string[] => {
+    const removed = new Set(deletedProfiles.pending())
     return profileNames(
-      dirs,
-      dirPrefix,
+      partitionDirs().filter((d) => !removed.has(d)),
+      dirPrefix(),
       windows
         .allTabLists()
         .flat()
         .map((t) => t.profile)
     )
+  }
+  handleFromRenderer(IPC.profileList, listProfiles)
+  // 프로필 메뉴의 X — 그 프로필의 탭을 닫고 세션 폴더를 휴지통으로 보낸다
+  handleFromRenderer(IPC.profileDelete, (profile: string): ProfileDeleteResult => {
+    if (!listProfiles().includes(profile)) throw new Error('profile not found')
+    const open = windows.all().map((entry) => ({
+      entry,
+      tabs: entry.tabs.listAll().filter((t) => sameProfile(t.profile, profile))
+    }))
+    // 자동화(하네스·AI)가 쓰는 탭이나 결제창 같은 팝업이 열려 있으면 하던 일을 끊지 않는다
+    if (open.some((o) => o.tabs.some((t) => !o.entry.tabs.isUserTab(t.id)))) return 'busy'
+    for (const { entry, tabs } of open) {
+      for (const t of tabs) entry.tabs.close(t.id)
+      if (tabs.length > 0 && entry.tabs.list().length === 0) entry.tabs.create({ user: true })
+    }
+    const dirs = profileDirsOf(partitionDirs(), dirPrefix(), profile)
+    return deletedProfiles.remove(dirs) ? 'deleted' : 'pending'
   })
   handleFromRendererWin(IPC.layoutSet, (w, l: Layout) => w.tabs.setLayout(l))
 

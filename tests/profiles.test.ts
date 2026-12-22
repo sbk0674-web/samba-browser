@@ -23,6 +23,10 @@ describe('profileNames', () => {
 })
 
 describe('profileNames — 폴더 이름 인코딩', () => {
+  it('소문자로 만들어진 폴더와 대문자가 든 열린 탭 이름을 하나로 합친다', () => {
+    expect(profileNames(['ws1-godbs'], 'ws1-', ['GodBs'])).toEqual(['GodBs'])
+  })
+
   it('퍼센트 인코딩된 한글 폴더 이름을 풀어 열린 탭의 이름과 하나로 합친다', () => {
     expect(
       profileNames(['ws1-%EC%83%88%ED%94%84%EB%A1%9C%ED%95%841'], 'ws1-', ['새프로필1'])

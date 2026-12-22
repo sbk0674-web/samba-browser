@@ -284,6 +284,11 @@
     "profileDefault": "Default profile",
     "profileNamePlaceholder": "New profile name",
     "profileCreate": "Open in new profile",
+    "profileDelete": "Delete profile",
+    "profileDeleteAsk": "Delete {{profile}}?",
+    "profileDeleteYes": "Delete",
+    "profileDeleteNo": "Cancel",
+    "profileDeleteBusy": "An automated task is using it. Try again when it finishes",
     "profileInvalid": "Use letters, digits, Korean and . _ @ - only, up to {{max}} characters"
   },
   "newtab": {

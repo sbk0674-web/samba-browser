@@ -67,6 +67,7 @@ import {
   type NotifyChannel,
   type NotifySendResult
 } from '../shared/ipc'
+import type { ProfileDeleteResult } from '../shared/profiles'
 import type { AgentImage } from '../shared/agent-image'
 import type {
   DaangnAccountDto,
@@ -174,6 +175,9 @@ const api = {
       invoke(IPC.tabAdopt, id, toIndex),
     /** 이 작업공간에서 쓴 프로필(계정별 세션) 이름 목록 — 기본 프로필은 빠져 있다 */
     profiles: (): Promise<IpcResult<string[]>> => invoke(IPC.profileList),
+    /** 프로필을 지운다(그 프로필의 탭을 닫고 세션 폴더를 휴지통으로) */
+    deleteProfile: (profile: string): Promise<IpcResult<ProfileDeleteResult>> =>
+      invoke(IPC.profileDelete, profile),
     onUpdated: (cb: (tabs: TabInfo[]) => void): (() => void) => {
       const h = (_: unknown, tabs: TabInfo[]): void => cb(tabs)
       ipcRenderer.on(IPC.tabUpdated, h)

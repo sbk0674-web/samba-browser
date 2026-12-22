@@ -16,6 +16,7 @@ export const IPC = {
   tabAdopt: 'tab:adopt', // 다른 창의 탭을 이 창의 탭 바 자리로 옮긴다
   windowNew: 'window:new', // 같은 계정·같은 데이터로 새 창
   profileList: 'profile:list',
+  profileDelete: 'profile:delete', // 프로필(계정별 로그인 세션)을 휴지통으로 보낸다
   tabUpdated: 'tab:updated', // main → renderer 이벤트
   layoutSet: 'layout:set',
   agentRun: 'agent:run',

@@ -284,6 +284,11 @@
     "profileDefault": "기본 프로필",
     "profileNamePlaceholder": "새 프로필 이름",
     "profileCreate": "새 프로필로 열기",
+    "profileDelete": "프로필 지우기",
+    "profileDeleteAsk": "{{profile}} 지울까요?",
+    "profileDeleteYes": "지우기",
+    "profileDeleteNo": "취소",
+    "profileDeleteBusy": "자동 작업이 쓰는 중이라 못 지웠어요. 끝난 뒤 다시 눌러 주세요",
     "profileInvalid": "영문·숫자·한글과 . _ @ - 만, {{max}}자까지 쓸 수 있습니다"
   },
   "newtab": {

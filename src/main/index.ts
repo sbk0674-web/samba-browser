@@ -1,5 +1,6 @@
 import { join } from 'node:path'
-import { app, crashReporter } from 'electron'
+import { app, crashReporter, shell } from 'electron'
+import { DeletedProfiles } from './browser/deleted-profiles'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import { createMainWindow } from './window'
 import { TabManager } from './browser/tab-manager'
@@ -138,6 +139,8 @@ app
         ? { devServerUrl: process.env['ELECTRON_RENDERER_URL'] }
         : {})
     })
+    // 지난번에 지운 프로필의 세션 폴더를 휴지통으로 — 프로필을 하나라도 열기 전에 해야 폴더가 옮겨진다
+    new DeletedProfiles(app.getPath('userData'), (p) => shell.trashItem(p)).purgeOnStart()
     // 창 여러 개(크롬처럼 새 창·탭 분리). 첫 창을 먼저 만들고, IPC 배선은 창을 모르는 WindowManager 에 건다
     windows = new WindowManager({
       createWindow: (position) => createMainWindow(position),

@@ -24,6 +24,25 @@ function decodeDirName(name: string): string {
   }
 }
 
+/** 같은 세션 폴더를 쓰는 이름인가 — 크로미움이 폴더 이름을 소문자로 만들어 'Abc' 와 'abc' 는 같은 프로필이다 */
+export function sameProfile(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase()
+}
+
+/** 이 작업공간에서 그 프로필이 쓰는 세션 폴더 이름들(보통 하나) */
+export function profileDirsOf(
+  partitionDirs: readonly string[],
+  dirPrefix: string,
+  profile: string
+): string[] {
+  return partitionDirs.filter(
+    (d) => d.startsWith(dirPrefix) && sameProfile(decodeDirName(d.slice(dirPrefix.length)), profile)
+  )
+}
+
+/** 프로필 지우기 결과 — deleted: 지움, pending: 목록에서 뺐고 폴더는 다음 시작 때, busy: 자동화가 쓰는 중이라 안 지움 */
+export type ProfileDeleteResult = 'deleted' | 'pending' | 'busy'
+
 /**
  * 파티션 폴더 이름과 열린 탭의 프로필에서 사용자에게 보여 줄 프로필 목록을 만든다.
  * - dirPrefix: 지금 작업공간의 폴더 접두사(`ws1-`). 다른 작업공간·E2E 폴더는 뺀다
@@ -34,13 +53,15 @@ export function profileNames(
   dirPrefix: string,
   openProfiles: readonly string[] = []
 ): string[] {
-  const names = new Set<string>()
+  const names = new Map<string, string>()
   for (const dir of partitionDirs) {
     if (dirPrefix && !dir.startsWith(dirPrefix)) continue
-    names.add(decodeDirName(dir.slice(dirPrefix.length)))
+    const name = decodeDirName(dir.slice(dirPrefix.length))
+    names.set(name.toLowerCase(), name)
   }
-  for (const p of openProfiles) names.add(p)
-  return [...names]
+  // 열린 탭의 이름이 사람이 지은 원래 대소문자다 — 소문자 폴더 이름과 두 줄로 나오지 않게 하나로 합친다
+  for (const p of openProfiles) names.set(p.toLowerCase(), p)
+  return [...names.values()]
     .filter((n) => n && n !== DEFAULT_PROFILE_NAME && !INTERNAL_PROFILE.test(n))
     .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }))
 }

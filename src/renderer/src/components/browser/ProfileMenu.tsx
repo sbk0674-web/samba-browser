@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type React from 'react'
 import { useTranslation } from 'react-i18next'
-import { AppWindow, Plus, Users } from 'lucide-react'
+import { AppWindow, Plus, Users, X } from 'lucide-react'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import { Input } from '@renderer/components/ui/input'
 import { useOverlayStore } from '@renderer/stores/overlayStore'
@@ -18,6 +18,8 @@ export function ProfileMenu(): React.JSX.Element {
   const [profiles, setProfiles] = useState<string[]>([])
   const [name, setName] = useState('')
   const [error, setError] = useState<string | null>(null)
+  // 지울지 묻고 있는 프로필
+  const [asking, setAsking] = useState<string | null>(null)
 
   // 열려 있는 동안에는 네이티브 웹뷰를 접는다 — 접지 않으면 팝오버가 그 아래로 가려져 안 보인다
   const setWebviewHidden = useOverlayStore((s) => s.setWebviewHidden)
@@ -32,6 +34,7 @@ export function ProfileMenu(): React.JSX.Element {
     if (!next) return
     setName('')
     setError(null)
+    setAsking(null)
     void window.samba.tabs.profiles().then((r) => {
       if (r.ok) setProfiles(r.data)
       else setError(r.error)
@@ -41,6 +44,16 @@ export function ProfileMenu(): React.JSX.Element {
   const openIn = (profile: string): void => {
     setOpen(false)
     void window.samba.tabs.create({ profile })
+  }
+
+  const deleteProfile = (profile: string): void => {
+    setAsking(null)
+    setError(null)
+    void window.samba.tabs.deleteProfile(profile).then((r) => {
+      if (!r.ok) setError(r.error)
+      else if (r.data === 'busy') setError(t('tab.profileDeleteBusy'))
+      else setProfiles((prev) => prev.filter((p) => p !== profile))
+    })
   }
 
   const createProfile = (): void => {
@@ -85,9 +98,39 @@ export function ProfileMenu(): React.JSX.Element {
             color={null}
             onClick={() => openIn(DEFAULT_PROFILE_NAME)}
           />
-          {profiles.map((p) => (
-            <ProfileRow key={p} label={p} color={profileColor(p)} onClick={() => openIn(p)} />
-          ))}
+          {profiles.map((p) =>
+            asking === p ? (
+              <div key={p} className="flex items-center gap-1 rounded-md bg-black/5 px-2 py-1">
+                <span className="min-w-0 flex-1 truncate text-[12.5px]" title={p}>
+                  {t('tab.profileDeleteAsk', { profile: p })}
+                </span>
+                <button
+                  onClick={() => deleteProfile(p)}
+                  className="shrink-0 rounded px-1.5 py-0.5 text-[12px] text-red-600 hover:bg-black/5"
+                >
+                  {t('tab.profileDeleteYes')}
+                </button>
+                <button
+                  onClick={() => setAsking(null)}
+                  className="shrink-0 rounded px-1.5 py-0.5 text-[12px] text-[var(--text2)] hover:bg-black/5"
+                >
+                  {t('tab.profileDeleteNo')}
+                </button>
+              </div>
+            ) : (
+              <div key={p} className="flex items-center">
+                <ProfileRow label={p} color={profileColor(p)} onClick={() => openIn(p)} />
+                <button
+                  title={t('tab.profileDelete')}
+                  aria-label={`${t('tab.profileDelete')} ${p}`}
+                  onClick={() => setAsking(p)}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text3)] hover:bg-black/5 hover:text-red-600"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )
+          )}
         </div>
         <form
           className="mt-1 flex items-center gap-1.5 border-t border-[var(--line)] px-1 pt-2"
@@ -128,7 +171,7 @@ function ProfileRow(props: {
   return (
     <button
       onClick={props.onClick}
-      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px] hover:bg-black/5"
+      className="flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px] hover:bg-black/5"
     >
       <span
         className="h-2.5 w-2.5 shrink-0 rounded-full border border-[var(--line)]"
