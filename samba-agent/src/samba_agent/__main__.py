@@ -68,6 +68,7 @@ from samba_agent.ops.ssg_gift_repair import GiftScreenRepairer
 from samba_agent.ops.tracing import configure_tracing
 from samba_agent.queue.db import Job, JobQueue
 from samba_agent.queue.intake import Intake
+from samba_agent.queue.kakao_unpaid import make_order_list_reader
 from samba_agent.queue.orders import LOOKUP_TOOLS, parse_order_fn
 from samba_agent.queue.tabs import TAB_TOOLS, TabJanitor
 from samba_agent.queue.worker import Worker, WorkerDeps
@@ -661,6 +662,7 @@ def main() -> None:
             # 소싱처를 추정도 못 한 주문 — 샵마인·EMP 에서 판매자상품코드를 읽어 온다
             on_unlinked=make_lookup(settings),
             allow_unlinked_cancel=False,
+            read_lotteon_orders=make_order_list_reader(bridge),
         )
         bot.intake = intake
 

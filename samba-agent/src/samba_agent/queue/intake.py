@@ -22,6 +22,7 @@ from pathlib import Path
 
 from samba_agent.agents.contracts import OrderRef
 from samba_agent.failures import FailReason
+from samba_agent.queue import kakao_unpaid
 from samba_agent.queue.db import JobQueue
 from samba_agent.wave.client import WaveClient, WaveError, WaveOrder, flag_text
 
@@ -158,6 +159,7 @@ class Intake:
         cancel_confirmed: Callable[[str, str], bool] | None = None,
         on_unlinked: Callable[[str, str | None], str | None] | None = None,
         allow_unlinked_cancel: bool = True,
+        read_lotteon_orders: Callable[[str], str] | None = None,
     ) -> None:
         self._wave = wave
         self._queue = queue
@@ -167,6 +169,8 @@ class Intake:
         self._days = days
         self._requester = requester
         self._allow_unlinked_cancel = allow_unlinked_cancel
+        # 롯데온 계정 → 주문내역 글. 카카오페이 미승인 주문을 다시 요청하기 전에 정말 안 샀는지 본다
+        self._read_lotteon_orders = read_lotteon_orders
         # 한 바퀴에 새로 접수하는 상한 — 첫 기동 때 수십 건이 슬랙에 한꺼번에 쏟아지지 않게
         self._max_new = max_new
         # 수집 범위 — 비어 있으면 전부. 소싱처 id(대문자)로 비교한다
@@ -609,7 +613,7 @@ class Intake:
 
         다시 넣지 않는 경우: 1시간이 안 지남 · 결제 성공 기록이 있음(또는 못 읽음) · 삼바에 매입번호가 이미 있거나
         취소된 주문 · 삼바 조회 실패.
-        결제창은 미승인 때 닫고 결제 완료 화면이 없는 것을 확인한 뒤에 멈춘 건이라(payer) 다시 사도 중복 결제가 아니다.
+        결제 시도 기록이 잠겨 있으면 롯데온 주문내역에서 안 산 것이 확실할 때만 풀고 다시 넣는다(사장님 2026-12-23).
         """
         try:
             idle = datetime.now(UTC) - datetime.fromisoformat(job.updated_at)
@@ -626,11 +630,33 @@ class Intake:
             return False
         if getattr(order, 'sourcing_order_number', None) or getattr(order, 'status', '') in ('cancelling', 'cancelled'):
             return False
+        if not self._release_unpaid_kakao(job, order):
+            return False
         self._reset_checkpoints(job.id)
         round_no = self._queue.requeue_kakao_unapproved(job.id)
         if round_no:
             log.info('카카오페이 미승인 주문을 1시간 뒤 다시 큐에 넣었다(%d번째): %s', round_no, job.order_no)
         return bool(round_no)
+
+    def _release_unpaid_kakao(self, job, order) -> bool:
+        """잠긴 결제 시도가 없거나 미결제를 확인해 풀었으면 True. 모르면 잠근 채 다음 주기에 다시 본다."""
+        path = getattr(self._queue, 'path', None)
+        if path is None:
+            return True
+        reader = self._read_lotteon_orders
+        if getattr(order, 'order_type', None) == 'gift':
+            reader = None  # 선물 주문이 주문내역에 같은 모양으로 보이는지 확인된 적이 없다
+        if any(j.state == 'running' for j in self._queue.live()):
+            return False  # 주문이 도는 동안에는 삼바 브라우저에 탭을 열지 않는다
+        try:
+            ok, why = kakao_unpaid.release_if_unpaid(job, path, reader)
+        except Exception as exc:  # noqa: BLE001 — 못 읽으면 결제 여부를 모르니 잠금을 유지한다
+            ok, why = False, f'주문내역 읽기 실패: {type(exc).__name__}'
+        if not ok:
+            log.warning('카카오 미승인 재큐 보류: %s %s', job.order_no, why)
+        elif why:
+            log.info('카카오 미승인 결제 잠금 해제: %s %s', job.order_no, why)
+        return ok
 
     def _reset_checkpoints(self, job_id: int) -> None:
         """그 작업의 체크포인트를 지워 처음(견적)부터 다시 돌게 한다. 못 지우면 이어서 돈다."""
