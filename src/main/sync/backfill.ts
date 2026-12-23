@@ -21,7 +21,7 @@ import type { Db } from '../db/client'
 import { accounts, bookmarks, chatMessages, chats, syncOutbox, vaultItems } from '../db/schema'
 import { SYNCED_SETTING_KEYS, VAULT_KEY_SYNC_KEYS, type SyncTable } from '../../shared/sync'
 import { SyncLocal } from './local'
-import { settingUpdatedAtKey } from './outbox'
+import { playbookUploadBlockedKey, settingUpdatedAtKey } from './outbox'
 import type { WorkspaceRef } from './push'
 import { DEFAULT_WORKSPACE_REMOTE_ID } from './workspace-id'
 
@@ -146,6 +146,9 @@ export function backfillSettings(
   }
 
   for (const key of SYNCED_SETTING_KEYS) {
+    // 거부한 서버 목록은 수정 시각이 없어도 서버에 이미 존재한다.
+    if (key === 'playbooks' && local.getState(playbookUploadBlockedKey(workspace.remoteId)))
+      continue
     // 로컬에서 바꾼 적이 있거나(훅이 찍었다) 풀로 내려왔다면 건드리지 않는다
     if (local.getStateNumber(settingUpdatedAtKey(key)) !== null) continue
     add(key)

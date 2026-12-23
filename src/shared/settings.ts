@@ -23,7 +23,7 @@ import {
 import { isDiscordWebhook, isSlackWebhook, isTelegramChatId, isTelegramToken } from './notify'
 import { isSupabaseAnonKey, isSupabaseProjectUrl } from './sync'
 import { isHttpUrl, isInternalUrl, NEW_TAB_URL } from './url'
-import { playbookListSchema, type PlaybookDto } from './playbook'
+import { salvagePlaybooks, type PlaybookDto } from './playbook'
 import { RECOMMEND_MAX, type DismissedRecommendation } from './activity-patterns'
 
 // 도구 호출 상한 허용 범위
@@ -499,8 +499,11 @@ export const settingsSchema = z.object({
     .catch({ ...DEFAULT_CAPTURE_SHORTCUTS })
     .transform((v): CaptureShortcuts => mergeCaptureShortcuts(v)),
   // === 캡처 끝 ================================================================
-  // === 자동화 플레이북 — 한 칸이라도 깨지면 목록 전체를 비운다(저장소가 내장을 다시 채운다) ===
-  playbooks: playbookListSchema.catch(() => []),
+  // === 자동화 플레이북 — 깨진 항목만 버린다(목록 전체를 비우면 저장소가 내장 1개로 채워 서버를 덮어쓴다) ===
+  playbooks: z
+    .unknown()
+    .transform(salvagePlaybooks)
+    .catch(() => []),
   // === 활동 기록·추천 — 깨진 값은 통째로 비운다(기록은 복구할 가치가 낮다) ====
   activityRecording: z.boolean().catch(DEFAULT_SETTINGS.activityRecording),
   siteMemoryEnabled: z.boolean().catch(DEFAULT_SETTINGS.siteMemoryEnabled),

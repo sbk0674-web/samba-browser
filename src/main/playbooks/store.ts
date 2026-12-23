@@ -80,12 +80,14 @@ export class PlaybookStore {
     return { ...schedule, ownerDeviceId: this.device.id, ownerDeviceName: this.device.name }
   }
 
-  /** 저장된 플레이북 전체(내장 포함). 내장이 빠져 있으면 채워서 저장까지 한다 */
+  /**
+   * 저장된 플레이북 전체(내장 포함). 내장이 빠져 있으면 채워서 돌려줄 뿐 **저장하지 않는다**.
+   * 예전에는 채운 목록을 곧바로 저장했는데, 저장은 "사용자가 고친 것"으로 기록돼 더 새로운 수정 시각으로
+   * 서버에 올라갔다. 막 켠 PC(또는 목록이 깨져 비어 버린 PC)가 이 목록(내장 1개)으로 서버와
+   * 모든 PC 의 플레이북을 덮어쓰는 사고가 반복됐다(2026-12-15~21). 저장은 사용자가 실제로 고칠 때만 한다
+   */
   list(): PlaybookDto[] {
-    const stored = this.settings.get().playbooks
-    const merged = withBuiltins(stored, this.now())
-    if (merged.length !== stored.length) return this.save(merged)
-    return merged
+    return withBuiltins(this.settings.get().playbooks, this.now())
   }
 
   /** 새로 만들거나(id 없음) 기존 것을 고친다. 없는 id 를 주면 null */

@@ -179,6 +179,11 @@ export function settingUpdatedAtKey(key: string): string {
   return `settings:${key}:updatedAt`
 }
 
+/** 거부한 서버 목록은 커서가 지나가도 다음 정상 목록을 볼 때까지 전송을 보류한다. */
+export function playbookUploadBlockedKey(workspaceRemoteId: string): string {
+  return `settings:playbooks:uploadBlocked:${workspaceRemoteId}`
+}
+
 // 표·연산 이름이 우리가 아는 값이 아니면(옛 버전·손상) 조용히 버린다 — 전송 경로를 더럽히지 않는다
 function toOutboxRow(r: typeof syncOutbox.$inferSelect): OutboxRow[] {
   if (!isSyncTable(r.table) || !isSyncOp(r.op)) return []

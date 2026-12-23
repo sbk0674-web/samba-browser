@@ -20,9 +20,10 @@ import {
   type VaultItemSyncRow
 } from './mappers'
 import type { PullCursor } from './backend'
-import { settingUpdatedAtKey } from './outbox'
+import { playbookUploadBlockedKey, settingUpdatedAtKey } from './outbox'
 import { isVaultKeySyncKey, SYNCED_SETTING_KEYS, type VaultKeySyncKey } from '../../shared/sync'
 import { parseSettings, type Settings } from '../../shared/settings'
+import { playbookListSchema } from '../../shared/playbook'
 import type { PushDeps } from './push'
 
 export type PullDeps = PushDeps
@@ -686,7 +687,8 @@ async function pullSettings(
   limit: number,
   result: PullResult
 ): Promise<Seen> {
-  const rows = await deps.backend.selectKeyed('settings_sync', cursor, workspaceOf(deps), limit)
+  const workspaceId = workspaceOf(deps)
+  const rows = await deps.backend.selectKeyed('settings_sync', cursor, workspaceId, limit)
   const seen: { updatedAt: number; id: string }[] = []
   // 마스터 키 재료는 세 키가 다 모여야 심을 수 있다 — 먼저 모아 두고 끝에서 한 번에 적용한다
   const keyMaterial: Partial<Record<VaultKeySyncKey, string>> = {}
@@ -705,6 +707,17 @@ async function pullSettings(
       continue
     }
     if (!isSyncedSettingKey(remote.key)) continue
+    // 로컬 수정 시각이 더 새로워도 서버 목록이 깨져 있으면 대기 중인 전송까지 보류한다.
+    // 수정 시각과 별도로 기록해야 첫 동기화가 이 키를 서버에 없는 것으로 오인하지 않는다.
+    if (remote.key === 'playbooks') {
+      const blockedKey = playbookUploadBlockedKey(workspaceId)
+      if (!playbookListSchema.safeParse(remote.value).success) {
+        local.setState(blockedKey, '1')
+        console.warn('동기화: 서버 플레이북 목록이 유효하지 않아 받기와 보내기를 보류합니다')
+        continue
+      }
+      if (local.getState(blockedKey)) local.deleteState(blockedKey)
+    }
     // 설정은 config.json 에 있어 행 단위 수정 시각이 없다. sync_state 에 키별로 따로 적어 둔다
     const localUpdatedAt = local.getStateNumber(settingUpdatedAtKey(remote.key)) ?? 0
     if (remote.updatedAt <= localUpdatedAt) {

@@ -9,6 +9,7 @@ import { auditLog, bookmarks } from '../src/main/db/schema'
 import { VaultService } from '../src/main/vault/service'
 import { SyncOutbox, createOutboxRecorder, settingUpdatedAtKey } from '../src/main/sync/outbox'
 import { SyncLocal } from '../src/main/sync/local'
+import { backfillSettings } from '../src/main/sync/backfill'
 import { pushAll, type PushDeps, type SettingsAccess } from '../src/main/sync/push'
 import {
   pullAll,
@@ -25,7 +26,7 @@ import { encrypt } from '../src/main/vault/crypto'
 import { BookmarkRepo } from '../src/main/bookmarks/repo'
 import { createFakeBackend, FAKE_USER_ID, type FakeBackend } from './stubs/fake-backend'
 import { DEFAULT_SETTINGS, type Settings } from '../src/shared/settings'
-import type { RemoteRow } from '../src/main/sync/backend'
+import type { RemoteKeyedRow, RemoteRow } from '../src/main/sync/backend'
 
 const MASTER = 'master-pass-1234'
 const SECRET = 'sup3rs3cret!'
@@ -520,6 +521,121 @@ describe('pullAll', () => {
     local.setStateNumber('pullCursor', 0)
     await pullAll(deps)
     expect(deps.settings.get().language).toBe('en')
+  })
+
+  it('규칙에 어긋난 항목이 든 플레이북 목록은 받지 않고 로컬을 지킨다', async () => {
+    const good = {
+      id: 'p1',
+      name: '내 절차',
+      triggers: ['t'],
+      instructions: 'x',
+      enabled: true,
+      updatedAt: 1
+    }
+    deps.settings.set({ playbooks: [good] })
+    backend.seedKeyed('settings_sync', [
+      {
+        user_id: FAKE_USER_ID,
+        workspace_id: WORKSPACE,
+        key: 'playbooks',
+        // 이름이 상한(60자)을 넘는 항목 하나 — 예전에는 목록 전체가 [] 로 바뀌었다
+        value: [good, { ...good, id: 'p2', name: 'a'.repeat(61) }],
+        updated_at: new Date(2_000_000).toISOString(),
+        deleted_at: null
+      }
+    ])
+
+    const result = await pullAll(deps)
+
+    expect(result.applied).toBe(0)
+    expect(deps.settings.get().playbooks.map((p) => p.id)).toEqual(['p1'])
+    expect(local.getStateNumber(settingUpdatedAtKey('playbooks'))).toBeNull()
+  })
+
+  it('첫 동기화와 다음 주기에도 거부한 서버 목록을 빈 로컬 목록으로 덮지 않는다', async () => {
+    const good = {
+      id: 'cs',
+      name: 'CS 응대',
+      triggers: [],
+      instructions: '가'.repeat(47_290),
+      enabled: true,
+      updatedAt: 1
+    }
+    const remote = {
+      user_id: FAKE_USER_ID,
+      workspace_id: WORKSPACE,
+      key: 'playbooks',
+      value: [good, { ...good, id: 'broken', name: '' }],
+      updated_at: new Date(2_000_000).toISOString(),
+      deleted_at: null
+    }
+    backend.seedKeyed('settings_sync', [remote])
+    const server = (): RemoteKeyedRow | undefined =>
+      backend.keyedRows('settings_sync').find((row) => row.key === 'playbooks')
+    for (let i = 0; i < 2; i++) {
+      await pullAll(deps)
+      backfillSettings(db, deps.workspace(), vault)
+      await pushAll(deps)
+      expect(server()).toEqual(remote)
+      expect(local.getStateNumber(settingUpdatedAtKey('playbooks'))).toBeNull()
+    }
+    expect(backend.keyedRows('settings_sync').some((row) => row.key === 'language')).toBe(true)
+
+    // 서버가 고쳐지면 긴 본문도 온전히 받고, 그 뒤의 로컬 편집은 정상 전송한다.
+    backend.seedKeyed('settings_sync', [
+      { ...remote, value: [good], updated_at: new Date(Date.now() + 1000).toISOString() }
+    ])
+    await pullAll(deps)
+    expect(deps.settings.get().playbooks).toEqual([good])
+    const edited = { ...good, name: '수정' }
+    deps.settings.set({ playbooks: [edited] })
+    outbox.record('settings', 'playbooks', 'upsert')
+    await pushAll(deps)
+    expect(server()?.value).toEqual([edited])
+  })
+
+  it('서버 목록이 깨져 있으면 이미 대기 중인 플레이북도 전송하지 않는다', async () => {
+    const remote = {
+      user_id: FAKE_USER_ID,
+      workspace_id: WORKSPACE,
+      key: 'playbooks',
+      value: [null],
+      updated_at: new Date(2_000_000).toISOString(),
+      deleted_at: null
+    }
+    backend.seedKeyed('settings_sync', [remote])
+    createOutboxRecorder(db, outbox, () => 1)('settings', 'playbooks', 'upsert')
+    await pullAll(deps)
+    await pushAll(deps)
+    expect(backend.keyedRows('settings_sync').find((row) => row.key === 'playbooks')).toEqual(
+      remote
+    )
+    expect(outbox.pendingFor('settings').some((row) => row.rowId === 'playbooks')).toBe(true)
+  })
+
+  it('정상인 플레이북 목록은 그대로 받는다', async () => {
+    const rows = ['p1', 'p2'].map((id) => ({
+      id,
+      name: id,
+      triggers: [],
+      instructions: 'x',
+      enabled: true,
+      updatedAt: 1
+    }))
+    backend.seedKeyed('settings_sync', [
+      {
+        user_id: FAKE_USER_ID,
+        workspace_id: WORKSPACE,
+        key: 'playbooks',
+        value: rows,
+        updated_at: new Date(2_000_000).toISOString(),
+        deleted_at: null
+      }
+    ])
+
+    await pullAll(deps)
+
+    expect(deps.settings.get().playbooks.map((p) => p.id)).toEqual(['p1', 'p2'])
   })
 
   it('동기화 대상이 아닌 설정 키는 무시한다', async () => {
