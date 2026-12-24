@@ -27,6 +27,7 @@ import { BookmarkRepo } from '../src/main/bookmarks/repo'
 import { createFakeBackend, FAKE_USER_ID, type FakeBackend } from './stubs/fake-backend'
 import { DEFAULT_SETTINGS, type Settings } from '../src/shared/settings'
 import type { RemoteKeyedRow, RemoteRow } from '../src/main/sync/backend'
+import type { PlaybookDto } from '../src/shared/playbook'
 
 const MASTER = 'master-pass-1234'
 const SECRET = 'sup3rs3cret!'
@@ -636,6 +637,49 @@ describe('pullAll', () => {
     await pullAll(deps)
 
     expect(deps.settings.get().playbooks.map((p) => p.id)).toEqual(['p1', 'p2'])
+  })
+
+  const playbookRow = (id: string, builtin?: boolean): PlaybookDto => ({
+    id,
+    name: id,
+    triggers: [],
+    instructions: 'x',
+    enabled: true,
+    updatedAt: 1,
+    ...(builtin ? { builtin } : {})
+  })
+  const playbookRemote = (value: PlaybookDto[]): RemoteKeyedRow => ({
+    user_id: FAKE_USER_ID,
+    workspace_id: WORKSPACE,
+    key: 'playbooks',
+    value,
+    updated_at: new Date(Date.now() + 1000).toISOString(),
+    deleted_at: null
+  })
+
+  it('내장만 남은 서버 목록은 직접 만든 플레이북을 지우지 못하고 로컬 목록이 다시 올라간다', async () => {
+    const own = [playbookRow('p1'), playbookRow('p2')]
+    deps.settings.set({ playbooks: own })
+    const remote = playbookRemote([playbookRow('builtin', true)])
+    backend.seedKeyed('settings_sync', [remote])
+
+    const result = await pullAll(deps)
+    await pushAll(deps)
+
+    expect(result.applied).toBe(0)
+    expect(deps.settings.get().playbooks.map((p) => p.id)).toEqual(['p1', 'p2'])
+    const server = backend.keyedRows('settings_sync').find((row) => row.key === 'playbooks')
+    expect(server?.value).toEqual(own)
+    expect(Date.parse(String(server?.updated_at))).toBeGreaterThan(Date.parse(remote.updated_at))
+  })
+
+  it('직접 만든 것이 하나뿐일 때의 내장만 든 목록은 정상 삭제로 보고 받는다', async () => {
+    deps.settings.set({ playbooks: [playbookRow('p1')] })
+    backend.seedKeyed('settings_sync', [playbookRemote([playbookRow('builtin', true)])])
+
+    await pullAll(deps)
+
+    expect(deps.settings.get().playbooks.map((p) => p.id)).toEqual(['builtin'])
   })
 
   it('동기화 대상이 아닌 설정 키는 무시한다', async () => {
