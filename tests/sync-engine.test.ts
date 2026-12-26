@@ -7,7 +7,16 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { openDatabase, type Db } from '../src/main/db/client'
 import { VaultService } from '../src/main/vault/service'
 import { SyncOutbox, createOutboxRecorder } from '../src/main/sync/outbox'
-import { SyncEngine, SyncEngineHolder, SYNC_POLL_INTERVAL_MS, REALTIME_DEBOUNCE_MS, LIVE_FULL_PULL_INTERVAL_MS, EGRESS_DAILY_BUDGET_BYTES } from '../src/main/sync/engine'
+import { playbookUploadBlockedKey } from '../src/main/sync/outbox'
+import { SyncLocal } from '../src/main/sync/local'
+import {
+  SyncEngine,
+  SyncEngineHolder,
+  SYNC_POLL_INTERVAL_MS,
+  REALTIME_DEBOUNCE_MS,
+  LIVE_FULL_PULL_INTERVAL_MS,
+  EGRESS_DAILY_BUDGET_BYTES
+} from '../src/main/sync/engine'
 import type { SettingsAccess } from '../src/main/sync/push'
 import { createFakeBackend, FAKE_USER_ID, type FakeBackend } from './stubs/fake-backend'
 import { SYNC_TABLES, type SyncStatus } from '../src/shared/sync'
@@ -76,6 +85,14 @@ describe('SyncEngine', () => {
 
     expect(backend.calls.select).toBeGreaterThan(0)
     expect(engine.status().online).toBe(true)
+  })
+
+  it('플레이북 충돌이 남아 있는 동안 사용자에게 알린다', () => {
+    const local = new SyncLocal(db)
+    local.setState(playbookUploadBlockedKey(WORKSPACE), 'conflict')
+    expect(engine.status().lastError).toContain('플레이북')
+    local.deleteState(playbookUploadBlockedKey(WORKSPACE))
+    expect(engine.status().lastError).toBeUndefined()
   })
 
   it('60초마다 한 번씩 더 돈다', async () => {

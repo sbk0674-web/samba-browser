@@ -27,6 +27,7 @@ import { BookmarkRepo } from '../src/main/bookmarks/repo'
 import { createFakeBackend, FAKE_USER_ID, type FakeBackend } from './stubs/fake-backend'
 import { DEFAULT_SETTINGS, type Settings } from '../src/shared/settings'
 import type { RemoteKeyedRow, RemoteRow } from '../src/main/sync/backend'
+import type { PlaybookDto } from '../src/shared/playbook'
 
 const MASTER = 'master-pass-1234'
 const SECRET = 'sup3rs3cret!'
@@ -636,6 +637,53 @@ describe('pullAll', () => {
     await pullAll(deps)
 
     expect(deps.settings.get().playbooks.map((p) => p.id)).toEqual(['p1', 'p2'])
+  })
+
+  const playbookRow = (id: string, builtin?: boolean): PlaybookDto => ({
+    id,
+    name: id,
+    triggers: [],
+    instructions: 'x',
+    enabled: true,
+    updatedAt: 1,
+    ...(builtin ? { builtin } : {})
+  })
+  const playbookRemote = (value: PlaybookDto[]): RemoteKeyedRow => ({
+    user_id: FAKE_USER_ID,
+    workspace_id: WORKSPACE,
+    key: 'playbooks',
+    value,
+    updated_at: new Date(Date.now() + 1000).toISOString(),
+    deleted_at: null
+  })
+
+  it('삭제 여부가 불명확하면 로컬과 서버 목록을 모두 보존한다', async () => {
+    const own = [playbookRow('p1'), playbookRow('p2')]
+    deps.settings.set({ playbooks: own })
+    const remote = playbookRemote([playbookRow('builtin', true)])
+    backend.seedKeyed('settings_sync', [remote])
+    // 로컬 수정이 이미 대기 중이어도 서버의 삭제를 오래된 목록으로 덮지 않는다.
+    outbox.record('settings', 'playbooks', 'upsert')
+    local.setStateNumber(settingUpdatedAtKey('playbooks'), Date.parse(remote.updated_at) + 1)
+
+    const result = await pullAll(deps)
+    await pushAll(deps)
+
+    expect(result.applied).toBe(0)
+    expect(deps.settings.get().playbooks.map((p) => p.id)).toEqual(['p1', 'p2'])
+    const server = backend.keyedRows('settings_sync').find((row) => row.key === 'playbooks')
+    expect(server?.value).toEqual(remote.value)
+    expect(server?.updated_at).toBe(remote.updated_at)
+    expect(outbox.pendingFor('settings').some((row) => row.rowId === 'playbooks')).toBe(true)
+  })
+
+  it('직접 만든 것이 하나뿐일 때의 내장만 든 목록은 정상 삭제로 보고 받는다', async () => {
+    deps.settings.set({ playbooks: [playbookRow('p1')] })
+    backend.seedKeyed('settings_sync', [playbookRemote([playbookRow('builtin', true)])])
+
+    await pullAll(deps)
+
+    expect(deps.settings.get().playbooks.map((p) => p.id)).toEqual(['builtin'])
   })
 
   it('동기화 대상이 아닌 설정 키는 무시한다', async () => {

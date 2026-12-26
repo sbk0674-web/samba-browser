@@ -716,6 +716,13 @@ async function pullSettings(
         console.warn('동기화: 서버 플레이북 목록이 유효하지 않아 받기와 보내기를 보류합니다')
         continue
       }
+      if (wipesOwnPlaybooks(deps, remote.value)) {
+        // 빈 목록은 손상과 정상 삭제를 구별할 수 없다. 양쪽을 보존하고 확인을 기다린다.
+        local.setState(blockedKey, 'conflict')
+        console.warn('동기화: 플레이북 삭제 여부를 확인할 수 없어 동기화를 보류합니다')
+        result.conflicts += 1
+        continue
+      }
       if (local.getState(blockedKey)) local.deleteState(blockedKey)
     }
     // 설정은 config.json 에 있어 행 단위 수정 시각이 없다. sync_state 에 키별로 따로 적어 둔다
@@ -733,6 +740,17 @@ async function pullSettings(
 
   applyVaultKeyMaterial(deps, local, keyMaterial, keyMaterialAt, result)
   return seen
+}
+
+/**
+ * 빈 상태의 PC 가 올린 "내장만 든 목록" 은 형식이 멀쩡해 검사를 통과한다.
+ * 직접 만든 플레이북이 둘 이상인데 한 번에 다 사라지는 목록만 막는다 —
+ * 정상 삭제일 수도 있으므로 로컬 목록을 서버에 다시 올리지는 않는다.
+ */
+function wipesOwnPlaybooks(deps: PullDeps, value: unknown): boolean {
+  const incoming = playbookListSchema.safeParse(value)
+  if (!incoming.success || incoming.data.some((row) => row.builtin !== true)) return false
+  return deps.settings.get().playbooks.filter((row) => row.builtin !== true).length >= 2
 }
 
 /**
