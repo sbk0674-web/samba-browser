@@ -10,6 +10,7 @@ import { SyncLocal } from './local'
 import { remoteTableOf } from './mappers'
 import { LAST_PULLED_AT_KEY, pullAll, type PullResult } from './pull'
 import { pushAll, type PushDeps } from './push'
+import { playbookUploadBlockedKey } from './outbox'
 
 // 폴링은 Realtime 이 못 받은 변경을 줍는 보험이다 — 1분 폴링이 PC 여러 대에서 돌며 Supabase 무료 한도(Egress·Log)를
 // 넘겼다(2026-10-06, 10/8 제한 예고). Realtime(publication 등록) 뒤로는 5분이면 충분하다
@@ -170,11 +171,20 @@ export class SyncEngine {
   }
 
   status(): SyncStatus {
+    const playbookConflict =
+      this.local.getState(playbookUploadBlockedKey(this.deps.workspace().remoteId)) === 'conflict'
     return {
       online: this.online,
       pending: this.deps.outbox.count(),
       lastPulledAt: this.local.getStateNumber(LAST_PULLED_AT_KEY),
-      ...(this.lastError === undefined ? {} : { lastError: this.lastError })
+      ...(this.lastError !== undefined
+        ? { lastError: this.lastError }
+        : playbookConflict
+          ? {
+              lastError:
+                '플레이북 목록이 다른 PC와 달라 동기화를 보류했습니다. 두 PC의 목록을 확인해 주세요.'
+            }
+          : {})
     }
   }
 
